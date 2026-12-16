@@ -501,3 +501,32 @@ def test_discord_notifier_redacts_webhook_url_and_closes_owned_session(
     # Owned session should be closed when exiting context manager
     with ss.DiscordNotifier(webhook_url=secret_url, dry_run=True) as owned_notifier:
         assert owned_notifier.send_embed({"title": "dry"}) is True
+
+
+def test_scanner_defaults_respect_env_watchlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "spy, amd, nvda")
+    cfg = ss.ScannerConfig()
+    args = ss.parse_args([])
+
+    assert cfg.watchlist == ("SPY", "AMD", "NVDA")
+    assert args.symbols == ["SPY", "AMD", "NVDA"]
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, None),
+        (True, None),
+        (False, None),
+        (complex(1.0, 2.0), None),
+        (float("nan"), None),
+        (float("inf"), None),
+        ("not-a-number", None),
+        ("", None),
+        ("123.45", 123.45),
+        (100, 100.0),
+        (np.float64(99.5), 99.5),
+    ],
+)
+def test_coerce_optional_float_edge_cases(raw_value: object, expected: float | None) -> None:
+    assert ss._coerce_optional_float(raw_value) == expected

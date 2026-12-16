@@ -35,6 +35,7 @@ matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.patches as mpatches  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.axes import Axes  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +240,7 @@ class _FittedHMMState:
     """Frozen HMM parameters and causal forward filter state from a training window."""
 
     model: GaussianHMM
+    covars: np.ndarray
     covariance_type: str
     scaler_mean: np.ndarray
     scaler_std: np.ndarray
@@ -254,7 +256,7 @@ class _FittedHMMState:
         log_emit = _gaussian_emission_log_probs(
             scaled_obs,
             self.model.means_,
-            self.model.covars_,
+            self.covars,
             self.covariance_type,
         )
         log_post = np.log(prior) + log_emit
@@ -301,7 +303,8 @@ class HMMRegimeFilter:
 
     def compute_features(self, close: pd.Series) -> pd.DataFrame:
         """Compute causal log-return and rolling volatility features from close prices."""
-        log_ret = np.log(close / close.shift(1))
+        ratio = (close / close.shift(1)).to_numpy(dtype=float)
+        log_ret = pd.Series(np.log(ratio), index=close.index, dtype=float)
         rolling_vol = log_ret.rolling(
             window=self.vol_window, min_periods=self.vol_window
         ).std()
@@ -336,8 +339,9 @@ class HMMRegimeFilter:
             except (ValueError, np.linalg.LinAlgError) as exc:
                 logger.debug("GaussianHMM(%s) fit failed, retrying fallback: %s", cov_type, exc)
 
-        if model is None:
+        if model is None or model.covars_ is None:
             raise RuntimeError("Failed to fit GaussianHMM on training window.")
+        covars = np.asarray(model.covars_, dtype=float)
 
         # Map hidden states deterministically using training-window statistics only:
         # Canonical 0 = lowest volatility (Calm Growth), 1 = medium (Noisy), 2 = highest (High-Vol).
@@ -362,7 +366,7 @@ class HMMRegimeFilter:
         # Initialize causal forward filter belief alpha over the training slice itself.
         start_prior = np.maximum(model.startprob_, 1e-300)
         log_emit_0 = _gaussian_emission_log_probs(
-            train_scaled[0], model.means_, model.covars_, cov_type_used
+            train_scaled[0], model.means_, covars, cov_type_used
         )
         log_alpha = np.log(start_prior) + log_emit_0
         alpha = np.exp(log_alpha - _logsumexp_1d(log_alpha))
@@ -370,7 +374,7 @@ class HMMRegimeFilter:
         for obs in train_scaled[1:]:
             prior = np.maximum(alpha @ model.transmat_, 1e-300)
             log_emit = _gaussian_emission_log_probs(
-                obs, model.means_, model.covars_, cov_type_used
+                obs, model.means_, covars, cov_type_used
             )
             log_post = np.log(prior) + log_emit
             log_norm = _logsumexp_1d(log_post)
@@ -378,6 +382,7 @@ class HMMRegimeFilter:
 
         return _FittedHMMState(
             model=model,
+            covars=covars,
             covariance_type=cov_type_used,
             scaler_mean=scaler_mean,
             scaler_std=scaler_std,
@@ -414,11 +419,8 @@ class HMMRegimeFilter:
             if valid_count < self.min_train_bars:
                 continue
 
-            should_retrain = (
-                fitted_state is None
-                or (valid_count - self.min_train_bars) % self.retrain_interval == 0
-            )
-            if should_retrain:
+            retrain_due = (valid_count - self.min_train_bars) % self.retrain_interval == 0
+            if fitted_state is None or retrain_due:
                 if self.window_type == "rolling":
                     train_idx = valid_indices[-self.rolling_window :]
                 else:
@@ -924,7 +926,7 @@ def format_ab_report(result: ABComparisonResult) -> str:
     return "\n".join(lines)
 
 
-def _shade_hmm_regimes(ax: plt.Axes, timestamps: pd.DatetimeIndex, regimes: np.ndarray) -> None:
+def _shade_hmm_regimes(ax: Axes, timestamps: pd.DatetimeIndex, regimes: np.ndarray) -> None:
     """Draw contiguous colored background regions representing HMM regimes."""
     if len(timestamps) == 0:
         return
@@ -970,7 +972,11 @@ def plot_backtest_results(
         resolved_path.parent.mkdir(parents=True, exist_ok=True)
 
     eval_df = result.aligned_df.iloc[result.eval_start_idx :]
-    ts = eval_df.index
+    ts = (
+        eval_df.index
+        if isinstance(eval_df.index, pd.DatetimeIndex)
+        else pd.DatetimeIndex(eval_df.index)
+    )
     # Display the regime[t-1] state that governed decisions at each bar t.
     decision_regimes = result.aligned_df["regime"].shift(1).iloc[result.eval_start_idx :].fillna(-1).to_numpy(dtype=int)
 

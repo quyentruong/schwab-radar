@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -60,6 +61,22 @@ def test_load_config_from_env_missing_keys_raises(tmp_path: Path, monkeypatch: p
 
     with pytest.raises(dl.ConfigurationError):
         dl.load_config_from_env(env_file)
+
+
+def test_load_default_watchlist_from_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "OUTER_SHOULD_NOT_BLOCK_ENV_PATH")
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEFAULT_WATCHLIST=nvda, aapl SPY, nvda\nAPP_KEY=should_not_pollute\n", encoding="utf-8")
+    monkeypatch.delenv("APP_KEY", raising=False)
+    assert dl.load_default_watchlist(env_file) == ("NVDA", "AAPL", "SPY")
+    assert "APP_KEY" not in os.environ
+
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "  ,  ")
+    assert dl.load_default_watchlist() == dl.FALLBACK_WATCHLIST
+
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "tsla, meta")
+    assert dl.load_default_watchlist() == ("TSLA", "META")
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +274,40 @@ def test_get_realtime_quotes_batch(tmp_path: Path) -> None:
     assert list(quotes_df.index) == ["SPY", "NVDA"]
     assert quotes_df.loc["SPY", "last_price"] == 590.25
     assert quotes_df.loc["NVDA", "total_volume"] == 42000000
+
+
+def test_loader_methods_use_env_watchlist_when_symbols_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "amd, qqq")
+
+    mock_client = MagicMock()
+    mock_client.quotes.return_value = _make_response(
+        200,
+        {
+            "AMD": {"quote": {"lastPrice": 120.0}},
+            "QQQ": {"quote": {"lastPrice": 510.0}},
+        },
+    )
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="csv")
+    loader = dl.SchwabDataLoader(client=mock_client, store=store, request_delay=0.0)
+
+    quotes_df = loader.get_realtime_quotes()
+    mock_client.quotes.assert_called_once_with(["AMD", "QQQ"])
+    assert list(quotes_df.index) == ["AMD", "QQQ"]
+
+    with pytest.MonkeyPatch.context() as mp:
+        called: list[str] = []
+
+        def _fake_update(symbol: str, timeframe: str, **_kwargs: object) -> pd.DataFrame:
+            called.append(f"{symbol}:{timeframe}")
+            return dl._empty_ohlcv_df()
+
+        mp.setattr(loader, "update_symbol_history", _fake_update)
+        loader.update_watchlist_history(timeframes=("1d",))
+        assert called == ["AMD:1d", "QQQ:1d"]
 
 
 # ---------------------------------------------------------------------------

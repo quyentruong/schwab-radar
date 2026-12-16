@@ -26,11 +26,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_WATCHLIST: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "AAPL", "MSFT")
+FALLBACK_WATCHLIST: tuple[str, ...] = ("SPY", "QQQ", "NVDA", "AAPL", "MSFT")
 DEFAULT_DATA_DIR = Path("data")
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1d", "1h", "15m")
 SUPPORTED_FORMATS: tuple[str, ...] = ("parquet", "csv")
@@ -81,6 +81,49 @@ class SchwabConfig:
     app_key: str
     app_secret: str
     callback_url: str = "https://127.0.0.1"
+
+
+def normalize_symbols(symbols: Sequence[str]) -> tuple[str, ...]:
+    """Uppercase, strip, and deduplicate ticker symbols while preserving order."""
+    return tuple(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+
+
+def parse_watchlist(
+    raw: str | None,
+    *,
+    fallback: Sequence[str] = FALLBACK_WATCHLIST,
+) -> tuple[str, ...]:
+    """Parse a comma- or whitespace-separated watchlist string into ticker symbols."""
+    if raw is None:
+        return normalize_symbols(fallback)
+    parsed = normalize_symbols(raw.replace(",", " ").split())
+    return parsed if parsed else normalize_symbols(fallback)
+
+
+def load_default_watchlist(
+    env_path: str | Path | None = None,
+    *,
+    fallback: Sequence[str] = FALLBACK_WATCHLIST,
+) -> tuple[str, ...]:
+    """Load ``DEFAULT_WATCHLIST`` from environment / ``.env`` without mutating ``os.environ``."""
+    if env_path is not None:
+        values = dotenv_values(dotenv_path=env_path)
+        return parse_watchlist(values.get("DEFAULT_WATCHLIST"), fallback=fallback)
+
+    raw_env = os.getenv("DEFAULT_WATCHLIST")
+    if raw_env is not None:
+        return parse_watchlist(raw_env, fallback=fallback)
+
+    resolved_dotenv = find_dotenv(usecwd=True)
+    raw_dotenv = (
+        dotenv_values(dotenv_path=resolved_dotenv).get("DEFAULT_WATCHLIST")
+        if resolved_dotenv
+        else None
+    )
+    return parse_watchlist(raw_dotenv, fallback=fallback)
+
+
+DEFAULT_WATCHLIST: tuple[str, ...] = load_default_watchlist()
 
 
 def load_config_from_env(env_path: str | Path | None = None) -> SchwabConfig:
@@ -328,7 +371,12 @@ def _candles_to_dataframe(payload: dict[str, Any]) -> pd.DataFrame:
 
 def _filter_rth_bars(df_et: pd.DataFrame) -> pd.DataFrame:
     """Keep only US Regular Trading Hours (09:30 <= bar_open < 16:00 ET)."""
-    times = df_et.index.time
+    dt_index = (
+        df_et.index
+        if isinstance(df_et.index, pd.DatetimeIndex)
+        else pd.DatetimeIndex(df_et.index)
+    )
+    times = dt_index.time
     rth_mask = (times >= datetime.strptime("09:30", "%H:%M").time()) & (
         times < datetime.strptime("16:00", "%H:%M").time()
     )
@@ -681,7 +729,7 @@ class SchwabDataLoader:
 
     def update_watchlist_history(
         self,
-        symbols: Sequence[str] = DEFAULT_WATCHLIST,
+        symbols: Sequence[str] | None = None,
         timeframes: Sequence[str] = SUPPORTED_TIMEFRAMES,
         extended_hours: bool = False,
         force_full: bool = False,
@@ -692,7 +740,8 @@ class SchwabDataLoader:
         while re-raising ``AuthenticationError`` immediately so expired tokens are noticed.
         """
         results: dict[str, dict[str, pd.DataFrame]] = {}
-        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+        resolved_symbols = load_default_watchlist() if symbols is None else symbols
+        unique_symbols = list(normalize_symbols(resolved_symbols))
 
         for symbol in unique_symbols:
             results[symbol] = {}
@@ -713,7 +762,7 @@ class SchwabDataLoader:
 
         return results
 
-    def get_realtime_quotes(self, symbols: Sequence[str] = DEFAULT_WATCHLIST) -> pd.DataFrame:
+    def get_realtime_quotes(self, symbols: Sequence[str] | None = None) -> pd.DataFrame:
         """Fetch latest real-time quote snapshots for a list of symbols in batch.
 
         Returns:
@@ -722,7 +771,8 @@ class SchwabDataLoader:
             ``high_price``, ``low_price``, ``close_price``, ``net_change``,
             ``net_percent_change``, ``total_volume``, ``quote_time``, ``security_status``.
         """
-        unique_symbols = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+        resolved_symbols = load_default_watchlist() if symbols is None else symbols
+        unique_symbols = list(normalize_symbols(resolved_symbols))
         quote_columns = [
             "symbol",
             "last_price",
@@ -856,9 +906,10 @@ def main() -> None:
         store = MarketDataStore(data_dir=DEFAULT_DATA_DIR, file_format="parquet")
         loader = SchwabDataLoader(client=client, store=store)
 
-        logger.info("Updating historical OHLCV for watchlist: %s", DEFAULT_WATCHLIST)
+        watchlist = load_default_watchlist()
+        logger.info("Updating historical OHLCV for watchlist: %s", watchlist)
         history = loader.update_watchlist_history(
-            symbols=DEFAULT_WATCHLIST,
+            symbols=watchlist,
             timeframes=("1d", "1h"),
         )
         for sym, frames in history.items():
@@ -866,7 +917,7 @@ def main() -> None:
             print(f"{sym} -> {summary}")
 
         logger.info("Fetching latest real-time quotes...")
-        quotes_df = loader.get_realtime_quotes(DEFAULT_WATCHLIST)
+        quotes_df = loader.get_realtime_quotes(watchlist)
         print("\nReal-time Quotes:")
         print(
             quotes_df[

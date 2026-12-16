@@ -30,10 +30,10 @@ import os
 import re
 import signal
 import time as time_mod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Sequence, SupportsFloat, SupportsIndex
 
 import numpy as np
 import pandas as pd
@@ -50,13 +50,14 @@ from data_loader import (
     AuthenticationError,
     ConfigurationError,
     DEFAULT_DATA_DIR,
-    DEFAULT_WATCHLIST,
     DataLoaderError,
     MarketDataStore,
     NetworkConnectionError,
     SchwabDataLoader,
     TIMEZONE_ET,
     create_schwab_client,
+    load_default_watchlist,
+    normalize_symbols,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,11 +81,24 @@ _WEBHOOK_URL_RE = re.compile(r"https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/
 # ---------------------------------------------------------------------------
 
 
+def _coerce_optional_float(value: object) -> float | None:
+    """Convert a scalar quote value to a finite float, or ``None`` if missing/non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (SupportsFloat, SupportsIndex, str)):
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        return numeric if math.isfinite(numeric) else None
+    return None
+
+
 @dataclass(frozen=True)
 class ScannerConfig:
     """Configuration for the live alert-only signal scanner."""
 
-    watchlist: tuple[str, ...] = DEFAULT_WATCHLIST
+    watchlist: tuple[str, ...] = field(default_factory=load_default_watchlist)
     regime_symbol: str = "SPY"
     timeframe: str = "1h"
     data_dir: str | Path = DEFAULT_DATA_DIR
@@ -861,10 +875,8 @@ class SignalScanner:
             return quote_map
 
         for sym, row in quotes_df.iterrows():
-            last_p = row.get("last_price")
-            pct = row.get("net_percent_change")
-            resolved_p = float(last_p) if pd.notna(last_p) else None
-            resolved_pct = float(pct) if pd.notna(pct) else None
+            resolved_p = _coerce_optional_float(row.get("last_price"))
+            resolved_pct = _coerce_optional_float(row.get("net_percent_change"))
             quote_map[str(sym).upper()] = (resolved_p, resolved_pct)
         return quote_map
 
@@ -889,8 +901,8 @@ class SignalScanner:
         """Fetch latest closed candles, update HMM + Kalman signals, and send Discord alerts."""
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         regime_sym = self.config.regime_symbol.strip().upper()
-        watchlist = tuple(dict.fromkeys(s.strip().upper() for s in self.config.watchlist if s.strip()))
-        all_symbols = tuple(dict.fromkeys([regime_sym, *watchlist]))
+        watchlist = normalize_symbols(self.config.watchlist)
+        all_symbols = normalize_symbols((regime_sym, *watchlist))
 
         errors: list[str] = []
         triggered: list[SignalEvent] = []
@@ -1042,10 +1054,13 @@ class SignalScanner:
                     f"Empty quote response for {self.config.regime_symbol} during heartbeat."
                 )
 
-            raw_price = quotes_df.loc[self.config.regime_symbol, "last_price"]
-            if pd.isna(raw_price):
-                raw_price = quotes_df.loc[self.config.regime_symbol, "close_price"]
-            spy_price = float(raw_price) if pd.notna(raw_price) else None
+            spy_price = _coerce_optional_float(
+                quotes_df.loc[self.config.regime_symbol, "last_price"]
+            )
+            if spy_price is None:
+                spy_price = _coerce_optional_float(
+                    quotes_df.loc[self.config.regime_symbol, "close_price"]
+                )
 
             market_open = self._check_equity_market_open(today_et)
             report = HeartbeatReport(
@@ -1212,11 +1227,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=SUPPORTED_SCANNER_TIMEFRAMES,
         help="Candle close interval to scan (default: 1h)",
     )
+    default_watchlist = list(load_default_watchlist())
     parser.add_argument(
         "--symbols",
         nargs="+",
-        default=list(DEFAULT_WATCHLIST),
-        help="Watchlist ticker symbols (default: SPY QQQ NVDA AAPL MSFT)",
+        default=default_watchlist,
+        help=(
+            "Watchlist ticker symbols "
+            f"(default from DEFAULT_WATCHLIST env: {' '.join(default_watchlist)})"
+        ),
     )
     parser.add_argument(
         "--regime-symbol",
@@ -1298,7 +1317,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     data_dir = Path(args.data_dir)
     config = ScannerConfig(
-        watchlist=tuple(dict.fromkeys(s.strip().upper() for s in args.symbols if s.strip())),
+        watchlist=normalize_symbols(args.symbols),
         regime_symbol=args.regime_symbol.strip().upper(),
         timeframe=args.timeframe,
         data_dir=data_dir,

@@ -1,0 +1,189 @@
+# schwab-radar
+
+Hệ thống định lượng 2 tầng theo dõi thị trường Mỹ sử dụng dữ liệu từ **Charles Schwab API** (`schwabdev`), kết hợp **Causal HMM Regime Filter** trên `SPY` (Tier 1) và **Causal 1D Kalman Filter** (Tier 2) để:
+1. Kiểm thử chiến lược qua **A/B Backtest Engine** (`backtest_engine.py`).
+2. Quét thị trường theo lịch giao dịch US RTH và gửi cảnh báo qua **Discord Webhook** (`signal_scanner.py`).
+
+> **An toàn Alert-Only:** `signal_scanner.py` chỉ đọc dữ liệu thị trường và gửi thông báo Discord. Hệ thống **không** đặt, xem trước, sửa hoặc hủy lệnh giao dịch.
+
+---
+
+## 1. Cấu trúc dự án
+
+```text
+schwab-radar/
+├── data_loader.py        # Kết nối Schwab API, tải lịch sử tăng tiến & lưu cache OHLCV
+├── backtest_engine.py    # Mô hình HMM + Kalman nhân quả, mô phỏng A/B backtest & vẽ biểu đồ
+├── signal_scanner.py     # Live scanner theo giờ ET (heartbeat 09:25 ET + đóng nến) -> Discord
+├── tests/                # Bộ unit test (pytest)
+├── data/                 # Cache OHLCV (.parquet/.csv) và alert_cooldowns.json (gitignore)
+├── outputs/              # Biểu đồ backtest PNG (gitignore)
+├── .env.example          # Mẫu cấu hình biến môi trường
+├── requirements.txt      # Danh sách thư viện Python
+└── pyproject.toml        # Cấu hình pytest
+```
+
+---
+
+## 2. Yêu cầu & Cài đặt
+
+### Môi trường Python
+Dự án sử dụng **Python 3.13** và virtualenv `.venv/`.
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+*(Nếu đã có sẵn `.venv/`, có thể chạy trực tiếp bằng `.venv/bin/python` mà không cần kích hoạt shell.)*
+
+### Cấu hình biến môi trường (`.env`)
+Sao chép `.env.example` thành `.env` và điền thông tin của bạn:
+
+```bash
+cp .env.example .env
+```
+
+Nội dung `.env`:
+
+```env
+# Charles Schwab Developer Portal credentials
+APP_KEY=your_schwab_app_key_here
+APP_SECRET=your_schwab_app_secret_here
+CALLBACK_URL=https://127.0.0.1
+
+# Discord Webhook for live signal & heartbeat alerts
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_webhook_id/your_webhook_token
+
+# Default watchlist symbols (comma-separated, fallback: SPY,QQQ,NVDA,AAPL,MSFT)
+DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
+```
+
+> **Lưu ý xác thực Schwab OAuth:**
+> - Lần đầu chạy kết nối Schwab API (`data_loader.py` hoặc `signal_scanner.py`), `schwabdev` sẽ yêu cầu đăng nhập OAuth qua trình duyệt theo `CALLBACK_URL`.
+> - Refresh token của Schwab có hiệu lực **7 ngày**. Nếu token hết hạn hoặc gặp lỗi xác thực, hãy xóa `~/.schwabdev/tokens.db` (hoặc file token DB cục bộ) rồi chạy lại để xác thực mới.
+
+---
+
+## 3. Hướng dẫn chạy
+
+### Bước 1: Tải và cập nhật dữ liệu OHLCV (`data_loader.py`)
+Chạy script sau để tải dữ liệu lịch sử (`1d` và `1h`) cho watchlist mặc định (`SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`), lưu cache `.parquet` vào `data/` và kiểm tra báo giá real-time:
+
+```bash
+.venv/bin/python data_loader.py
+```
+
+* **Lưu ý kỹ thuật:** API Schwab hỗ trợ nến phút `1, 5, 10, 15, 30` (không có `60`), nên timeframe `1h` được tải ở mức `30m` và tự động resample về giờ giao dịch chính thức (RTH `America/New_York`).
+* **Kiểm tra dữ liệu cache (tùy chọn):**
+
+```bash
+.venv/bin/python .agents/skills/quant-backtest-audit/scripts/validate-data-cache.py
+```
+
+---
+
+### Bước 2: Chạy A/B Backtest (`backtest_engine.py`)
+Chạy backtest trên dữ liệu đã lưu trong `data/` (mặc định dùng `NVDA` khung `1d` và đối chiếu regime với `SPY`):
+
+```bash
+.venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1d
+```
+
+Một số ví dụ khác:
+
+```bash
+# Backtest khung 1h với rolling HMM window và tự thoát lệnh khi vào Crash Regime (State 2)
+.venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1h --window-type rolling --rolling-window 504 --exit-on-crash
+
+# Chạy cho QQQ với ngưỡng Kalman tùy chỉnh và xuất file ảnh riêng
+.venv/bin/python backtest_engine.py --symbol QQQ --timeframe 1d --entry-z -1.8 --exit-z 0.8 --output outputs/qqq_custom.png
+```
+
+Script sẽ in bảng so sánh hiệu suất **Scenario A (Kalman Only)**, **Scenario B (SPY HMM + Kalman)** và **Buy & Hold** trên cùng tập out-of-sample, đồng thời lưu biểu đồ PNG vào `outputs/`.
+
+#### Các tham số chính của `backtest_engine.py`
+
+| Tham số | Mặc định | Mô tả |
+| --- | --- | --- |
+| `--symbol` | `NVDA` | Mã cổ phiếu mục tiêu cần backtest |
+| `--regime-symbol` | `SPY` | Mã đại diện thị trường dùng cho Tier 1 HMM |
+| `--timeframe` | `1d` | Khung thời gian (`1d`, `1h`) |
+| `--data-dir` | `data` | Thư mục chứa cache OHLCV |
+| `--format` | `parquet` | Định dạng cache (`parquet`, `csv`) |
+| `--window-type` | `expanding` | Kiểu cửa sổ huấn luyện HMM (`expanding`, `rolling`) |
+| `--rolling-window` | `504` | Số bar cửa sổ khi dùng `--window-type rolling` |
+| `--min-train-bars` | `252` | Số bar tối thiểu trước lần fit HMM đầu tiên |
+| `--retrain-interval` | `21` | Chu kỳ (số bar) refit HMM |
+| `--entry-z` | `-1.5` | Ngưỡng Kalman Z-score kích hoạt mua |
+| `--exit-z` | `1.0` | Ngưỡng Kalman Z-score đóng vị thế |
+| `--slippage-bps` | `5.0` | Trượt giá mỗi chiều theo bps (`5.0` = `0.05%`) |
+| `--exit-on-crash` | `False` | Đóng vị thế Long đang mở ở Scenario B nếu HMM vào State 2 |
+| `--output` | `None` | Đường dẫn file ảnh PNG tùy chọn |
+| `--show` | `False` | Mở cửa sổ hiển thị biểu đồ tương tác |
+
+---
+
+### Bước 3: Chạy Live Signal Scanner (`signal_scanner.py`)
+
+#### 3.1. Chạy thử nghiệm an toàn (`--dry-run`)
+Kiểm tra toàn bộ luồng tải nến đóng cửa, đánh giá HMM + Kalman và xem log cảnh báo mà **không** gửi Discord Webhook và **không** ghi nhận cooldown:
+
+```bash
+# Chạy 1 vòng quét ngay lập tức ở chế độ dry-run
+.venv/bin/python signal_scanner.py --run-once --dry-run
+
+# Kiểm tra Pre-Market Heartbeat (09:25 AM ET) ở chế độ dry-run
+.venv/bin/python signal_scanner.py --test-heartbeat --dry-run
+```
+
+*(Khi `--dry-run` được bật, `DISCORD_WEBHOOK_URL` không bắt buộc phải cấu hình hợp lệ.)*
+
+#### 3.2. Chạy live thực tế
+Gửi cảnh báo thật lên Discord (nhớ cấu hình `DISCORD_WEBHOOK_URL` trong `.env`):
+
+```bash
+# Test gửi 1 heartbeat lên Discord và thoát
+.venv/bin/python signal_scanner.py --test-heartbeat
+
+# Chạy 1 chu kỳ quét ngay lập tức
+.venv/bin/python signal_scanner.py --run-once
+
+# Chạy daemon liên tục theo giờ thị trường Mỹ (09:25 ET heartbeat, 09:30–16:00 ET đóng nến)
+.venv/bin/python signal_scanner.py --timeframe 1h
+```
+
+Ví dụ chạy khung `15m` cho watchlist tùy chỉnh và bật cảnh báo thoát lệnh:
+
+```bash
+.venv/bin/python signal_scanner.py --timeframe 15m --symbols SPY QQQ NVDA AAPL MSFT --alert-on-exit
+```
+
+#### Các tham số chính của `signal_scanner.py`
+
+| Tham số | Mặc định | Mô tả |
+| --- | --- | --- |
+| `--timeframe` | `1h` | Chu kỳ nến cần quét (`15m`, `1h`) |
+| `--symbols` | `DEFAULT_WATCHLIST` trong `.env` (mặc định `SPY QQQ NVDA AAPL MSFT`) | Danh sách mã theo dõi |
+| `--regime-symbol` | `SPY` | Mã dùng cho Tier 1 HMM |
+| `--entry-z` | `-1.5` | Ngưỡng Z-score gửi cảnh báo `BUY` |
+| `--exit-z` | `1.0` | Ngưỡng Z-score gửi cảnh báo `EXIT` (khi bật `--alert-on-exit`) |
+| `--alert-on-exit` | `False` | Gửi thêm cảnh báo Discord khi `Z-score >= --exit-z` |
+| `--cooldown-hours` | `4.0` | Thời gian chống spam lặp lại cho mỗi mã & loại tín hiệu |
+| `--settle-seconds` | `10` | Số giây chờ sau khi đóng nến trước khi gọi Schwab API |
+| `--data-dir` | `data` | Thư mục lưu cache OHLCV và `alert_cooldowns.json` |
+| `--format` | `parquet` | Định dạng cache (`parquet`, `csv`) |
+| `--run-once` | `False` | Chạy 1 lần rồi thoát |
+| `--test-heartbeat` | `False` | Chạy kiểm tra heartbeat rồi thoát |
+| `--dry-run` | `False` | Đánh giá model và log, không gửi Discord / không lưu cooldown |
+
+---
+
+## 4. Chạy kiểm thử (Unit Tests)
+
+Luôn chạy `pytest` thông qua `.venv/bin/python -m pytest` để đảm bảo thư mục gốc dự án nằm trong `sys.path`:
+
+```bash
+.venv/bin/python -m pytest -q
+```
