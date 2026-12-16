@@ -45,6 +45,7 @@ DECISION_NO_SIGNAL = "NO_SIGNAL"
 DECISION_MISSING_DATA = "MISSING_DATA"
 DECISION_NO_CLOSED_BARS = "NO_CLOSED_BARS"
 DECISION_INSUFFICIENT_BARS = "INSUFFICIENT_BARS"
+DECISION_STALE_DATA = "STALE_DATA"
 DECISION_NON_FINITE = "NON_FINITE"
 DECISION_DELIVERY_FAILED = "DELIVERY_FAILED"
 DECISION_EVAL_ERROR = "EVAL_ERROR"
@@ -54,6 +55,7 @@ _WARNING_DECISIONS = frozenset(
         DECISION_MISSING_DATA,
         DECISION_NO_CLOSED_BARS,
         DECISION_INSUFFICIENT_BARS,
+        DECISION_STALE_DATA,
         DECISION_DELIVERY_FAILED,
         DECISION_EVAL_ERROR,
     }
@@ -257,6 +259,11 @@ class SymbolEvaluationRecord:
     cooldown_hours: float
     cooldown_remaining_seconds: float | None
     error_message: str | None = None
+    trade_action: str | None = None
+    order_id: str | None = None
+    order_status: str | None = None
+    order_notional: float | None = None
+    order_qty: float | None = None
     event_type: str = "symbol_evaluation"
     schema_version: int = AUDIT_SCHEMA_VERSION
 
@@ -282,6 +289,8 @@ class SymbolEvaluationRecord:
             "exit_zscore",
             "cooldown_hours",
             "cooldown_remaining_seconds",
+            "order_notional",
+            "order_qty",
         ):
             raw[key] = _clean_float(raw[key])
         if raw["error_message"]:
@@ -302,6 +311,10 @@ class HeartbeatAuditRecord:
     timeframe: str
     dry_run: bool
     error_message: str | None = None
+    provider: str | None = None
+    refresh_token_remaining_hours: float | None = None
+    paper_equity: float | None = None
+    paper_open_positions: int | None = None
     event_type: str = "heartbeat"
     schema_version: int = AUDIT_SCHEMA_VERSION
 
@@ -311,6 +324,8 @@ class HeartbeatAuditRecord:
         raw["checked_at_utc"] = _to_iso_utc(self.checked_at_utc)
         raw["spy_price"] = _clean_float(self.spy_price)
         raw["api_latency_ms"] = _clean_float(self.api_latency_ms)
+        raw["refresh_token_remaining_hours"] = _clean_float(self.refresh_token_remaining_hours)
+        raw["paper_equity"] = _clean_float(self.paper_equity)
         if raw["error_message"]:
             raw["error_message"] = redact_secrets(str(raw["error_message"]))
         return raw
@@ -319,17 +334,54 @@ class HeartbeatAuditRecord:
 class JsonlAuditWriter:
     """Append-only JSON Lines writer for structured scanner audit events."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        monthly_rotation: bool = False,
+        retention_months: int = 12,
+    ) -> None:
         self.path = Path(path)
+        self.monthly_rotation = monthly_rotation
+        self.retention_months = max(1, int(retention_months))
+        self._last_pruned_month: str | None = None
+
+    def _target_path(self, record: SymbolEvaluationRecord | HeartbeatAuditRecord) -> Path:
+        if not self.monthly_rotation:
+            return self.path
+        ts = getattr(record, "scanned_at_utc", None) or getattr(record, "checked_at_utc", None)
+        if isinstance(ts, datetime):
+            dt_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
+        else:
+            dt_utc = datetime.now(timezone.utc)
+        month_tag = dt_utc.strftime("%Y-%m")
+        return self.path.with_name(f"{self.path.stem}_{month_tag}{self.path.suffix}")
+
+    def _prune_old_months(self, current_month_tag: str) -> None:
+        if self._last_pruned_month == current_month_tag or not self.path.parent.exists():
+            return
+        self._last_pruned_month = current_month_tag
+        pattern = f"{self.path.stem}_[0-9][0-9][0-9][0-9]-[0-9][0-9]{self.path.suffix}"
+        files = sorted(self.path.parent.glob(pattern))
+        excess = len(files) - self.retention_months
+        for old_file in files[: max(0, excess)]:
+            try:
+                old_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def write_record(self, record: SymbolEvaluationRecord | HeartbeatAuditRecord) -> bool:
         """Append one audit record as a UTF-8 JSON line; never raises on I/O errors."""
         try:
             payload = json.dumps(record.to_dict(), ensure_ascii=False, allow_nan=False)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
+            target = self._target_path(record)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
                 fh.write(payload + "\n")
                 fh.flush()
+            if self.monthly_rotation:
+                month_tag = target.stem.rsplit("_", 1)[-1]
+                self._prune_old_months(month_tag)
             return True
         except Exception as exc:
             logger.warning("Failed writing audit record to '%s': %s", self.path, exc)

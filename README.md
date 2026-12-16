@@ -12,14 +12,16 @@ Hệ thống định lượng 2 tầng theo dõi thị trường Mỹ sử dụn
 
 ```text
 schwab-radar/
-├── data_loader.py        # Kết nối Schwab API, tải lịch sử tăng tiến & lưu cache OHLCV
+├── data_loader.py        # Kết nối Alpaca / Schwab API, tải lịch sử tăng tiến & lưu cache OHLCV
 ├── backtest_engine.py    # Mô hình HMM + Kalman nhân quả, mô phỏng A/B backtest & vẽ biểu đồ
-├── signal_scanner.py     # Live scanner theo giờ ET (heartbeat 09:25 ET + đóng nến) -> Discord
-├── scanner_logging.py    # Logging xoay vòng hàng ngày + structured JSONL audit telemetry
+├── paper_trader.py       # Alpaca Paper Auto-Trading (chỉ kết nối paper-api.alpaca.markets)
+├── signal_scanner.py     # Live scanner theo giờ ET (heartbeat 09:25 ET + đóng nến) -> Discord & Paper Trade
+├── scanner_logging.py    # Logging xoay vòng hàng ngày + structured JSONL audit telemetry theo tháng
 ├── analyze_logs.py       # CLI phân tích log đánh giá chiến lược, near-miss & forward return
+├── deploy/               # Script cài đặt .venv + systemd tự động (install_systemd.sh)
 ├── tests/                # Bộ unit test (pytest)
 ├── data/                 # Cache OHLCV (.parquet/.csv) và alert_cooldowns.json (gitignore)
-├── logs/                 # signal_scanner.log & scanner_evaluations.jsonl (gitignore)
+├── logs/                 # signal_scanner.log & scanner_evaluations*.jsonl (gitignore)
 ├── outputs/              # Biểu đồ backtest PNG (gitignore)
 ├── .env.example          # Mẫu cấu hình biến môi trường
 ├── requirements.txt      # Danh sách thư viện Python
@@ -51,10 +53,20 @@ cp .env.example .env
 Nội dung `.env`:
 
 ```env
-# Charles Schwab Developer Portal credentials
+# Chọn nguồn dữ liệu: alpaca (API key tĩnh miễn phí) hoặc schwab
+DATA_PROVIDER=alpaca
+
+# Alpaca Market Data & Paper Trading
+ALPACA_API_KEY=your_alpaca_api_key_here
+ALPACA_API_SECRET=your_alpaca_api_secret_here
+ALPACA_DATA_FEED=iex
+ALPACA_PAPER_TRADE=false
+
+# Charles Schwab Developer Portal credentials (tùy chọn nếu dùng DATA_PROVIDER=alpaca)
 APP_KEY=your_schwab_app_key_here
 APP_SECRET=your_schwab_app_secret_here
 CALLBACK_URL=https://127.0.0.1
+SCHWAB_NON_INTERACTIVE=true
 
 # Discord Webhook for live signal & heartbeat alerts
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_webhook_id/your_webhook_token
@@ -63,9 +75,9 @@ DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_webhook_id/your_webhoo
 DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
 ```
 
-> **Lưu ý xác thực Schwab OAuth:**
-> - Lần đầu chạy kết nối Schwab API (`data_loader.py` hoặc `signal_scanner.py`), `schwabdev` sẽ yêu cầu đăng nhập OAuth qua trình duyệt theo `CALLBACK_URL`.
-> - Refresh token của Schwab có hiệu lực **7 ngày**. Nếu token hết hạn hoặc gặp lỗi xác thực, hãy xóa `~/.schwabdev/tokens.db` (hoặc file token DB cục bộ) rồi chạy lại để xác thực mới.
+> **Lưu ý nguồn dữ liệu & Xác thực:**
+> - **Alpaca (`DATA_PROVIDER=alpaca`)**: Dùng API Key + Secret tĩnh miễn phí, không bao giờ hết hạn OAuth, tự động đọc lịch ngày lễ & half-day qua `/v2/calendar`. Nếu đổi sang Alpaca, hãy chạy lại `data_loader.py` để đồng bộ cache `data/` trước khi backtest.
+> - **Schwab (`DATA_PROVIDER=schwab`)**: Refresh token có hiệu lực **7 ngày**. Nếu token hết hạn, xóa `~/.schwabdev/tokens.db` rồi chạy lại để xác thực mới. Khi chạy trên server nên dùng `--non-interactive`.
 
 ---
 
@@ -151,19 +163,36 @@ Kiểm tra toàn bộ luồng tải nến đóng cửa, đánh giá HMM + Kalman
 
 *(Khi `--dry-run` được bật, `DISCORD_WEBHOOK_URL` không bắt buộc phải cấu hình hợp lệ.)*
 
-#### 3.2. Chạy live thực tế
-Gửi cảnh báo thật lên Discord (nhớ cấu hình `DISCORD_WEBHOOK_URL` trong `.env`):
+#### 3.2. Chạy live thực tế & Paper Auto-Trading
+Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự động trên **Alpaca Paper Account**):
 
 ```bash
-# Test gửi 1 heartbeat lên Discord và thoát
-.venv/bin/python signal_scanner.py --test-heartbeat
+# Kiểm tra toàn bộ điều kiện trước khi lên production (env, quyền ghi, API, Paper Account, cache)
+.venv/bin/python signal_scanner.py --preflight --enable-paper-trade
 
-# Chạy 1 chu kỳ quét ngay lập tức
-.venv/bin/python signal_scanner.py --run-once
+# Test gửi 1 heartbeat lên Discord (kèm snapshot danh mục Paper nếu bật --enable-paper-trade)
+.venv/bin/python signal_scanner.py --test-heartbeat --enable-paper-trade
 
-# Chạy daemon liên tục theo giờ thị trường Mỹ (09:25 ET heartbeat, 09:30–16:00 ET đóng nến)
-.venv/bin/python signal_scanner.py --timeframe 1h
+# Chạy 1 chu kỳ quét ngay lập tức (Alert-Only)
+.venv/bin/python signal_scanner.py --run-once --max-bar-lag 0
+
+# Chạy daemon liên tục với Alpaca Paper Auto-Trade ($2,000/lệnh, chốt lời vị thế đang lãi khi Crash)
+.venv/bin/python signal_scanner.py --provider alpaca --timeframe 1h --enable-paper-trade --order-notional 2000
 ```
+
+#### 3.3. Cài đặt tự động với `systemd` (Production 24/7)
+Script `deploy/install_systemd.sh` tự động tạo `.venv`, cài `requirements.txt`, chạy `--preflight` và bật `systemd` service:
+
+```bash
+# Cài user-level service (không cần sudo) kèm Paper Auto-Trading
+bash deploy/install_systemd.sh --user --timeframe 1h --provider alpaca --enable-paper-trade --order-notional 2000
+
+# Xem trạng thái & log realtime
+systemctl --user status schwab-radar
+journalctl --user -u schwab-radar -f
+```
+
+*(Để cài system-wide service cho toàn máy chủ, thay `--user` bằng `sudo bash deploy/install_systemd.sh --system ...`.)*
 
 Ví dụ chạy khung `15m` cho watchlist tùy chỉnh và bật cảnh báo thoát lệnh:
 
@@ -175,22 +204,37 @@ Ví dụ chạy khung `15m` cho watchlist tùy chỉnh và bật cảnh báo tho
 
 | Tham số | Mặc định | Mô tả |
 | --- | --- | --- |
+| `--provider` | `DATA_PROVIDER` (`.env`) | Nguồn dữ liệu thị trường (`alpaca`, `schwab`) |
 | `--timeframe` | `1h` | Chu kỳ nến cần quét (`15m`, `1h`) |
 | `--symbols` | `DEFAULT_WATCHLIST` trong `.env` (mặc định `SPY QQQ NVDA AAPL MSFT`) | Danh sách mã theo dõi |
 | `--regime-symbol` | `SPY` | Mã dùng cho Tier 1 HMM |
-| `--entry-z` | `-1.5` | Ngưỡng Z-score gửi cảnh báo `BUY` |
-| `--exit-z` | `1.0` | Ngưỡng Z-score gửi cảnh báo `EXIT` (khi bật `--alert-on-exit`) |
+| `--window-type` | `expanding` | Kiểu cửa sổ HMM (`expanding`, `rolling`) đồng bộ backtest |
+| `--rolling-window` | `504` | Số bar cửa sổ khi dùng `--window-type rolling` |
+| `--min-train-bars` | `252` | Số bar tối thiểu trước lần fit HMM đầu tiên |
+| `--retrain-interval` | `21` | Chu kỳ (số bar) refit HMM |
+| `--entry-z` | `-1.5` | Ngưỡng Z-score kích hoạt `BUY` |
+| `--exit-z` | `1.0` | Ngưỡng Z-score kích hoạt `EXIT` (tự động với vị thế đang mở, hoặc khi bật `--alert-on-exit`) |
 | `--alert-on-exit` | `False` | Gửi thêm cảnh báo Discord khi `Z-score >= --exit-z` |
+| `--enable-paper-trade` | `False` | Bật auto-trade trên **Alpaca Paper Account** (`paper-api.alpaca.markets`) |
+| `--order-notional` | `2000` | Số tiền cố định (`$`) mỗi lệnh BUY Paper |
+| `--position-pct` | `None` | Tùy chọn sizing theo % Equity (vd `0.10`, ghi đè `--order-notional`) |
+| `--max-open-positions` | `5` | Số vị thế mở tối đa đồng thời trên Paper Account |
+| `--crash-exit-policy` | `profitable` | Khi SPY HMM vào State 2: `profitable` (chốt lời mã đang lãi, giữ mã lỗ), `all`, `none` |
+| `--exit-on-crash` | `False` | Phím tắt tương đương `--crash-exit-policy all` |
+| `--max-bar-lag` | `900` | Ngưỡng trễ tối đa (giây) trước khi chặn tín hiệu/lệnh (`STALE_DATA`); `0` để tắt |
+| `--non-interactive` | `False` | Fail-fast nếu Schwab OAuth yêu cầu mở trình duyệt (khuyên dùng cho `systemd`) |
+| `--preflight` | `False` | Kiểm tra cấu hình, API, Paper Account, cache rồi thoát |
 | `--cooldown-hours` | `4.0` | Thời gian chống spam lặp lại cho mỗi mã & loại tín hiệu |
-| `--settle-seconds` | `10` | Số giây chờ sau khi đóng nến trước khi gọi Schwab API |
+| `--settle-seconds` | `10` | Số giây chờ sau khi đóng nến trước khi gọi API |
 | `--data-dir` | `data` | Thư mục lưu cache OHLCV và `alert_cooldowns.json` |
 | `--format` | `parquet` | Định dạng cache (`parquet`, `csv`) |
 | `--run-once` | `False` | Chạy 1 lần rồi thoát |
 | `--test-heartbeat` | `False` | Chạy kiểm tra heartbeat rồi thoát |
-| `--dry-run` | `False` | Đánh giá model và log, không gửi Discord / không lưu cooldown |
-| `--log-dir` | `logs` | Thư mục lưu `signal_scanner.log` và `scanner_evaluations.jsonl` |
+| `--dry-run` | `False` | Đánh giá model và log, không gửi Discord / không đặt lệnh / không lưu cooldown |
+| `--log-dir` | `logs` | Thư mục lưu `signal_scanner.log` và `scanner_evaluations*.jsonl` |
 | `--log-level` | `INFO` | Mức log tối thiểu (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `--log-retention-days` | `30` | Số ngày lưu trữ file text log xoay vòng |
+| `--audit-retention-months` | `12` | Số tháng lưu trữ file audit JSONL xoay vòng |
 | `--no-file-log` | `False` | Chỉ in log ra console, không ghi file `.log` và `.jsonl` |
 
 *(Cơ chế tự động: khi watchlist `<= 15` mã, từng mã đều log `INFO`; khi `> 15` mã, các mã `NO_SIGNAL` tự động hạ xuống `DEBUG` và chỉ in `INFO` cho các tín hiệu/chặn/cooldown cùng Top 3 mã `Z-score` thấp nhất.)*

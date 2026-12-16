@@ -313,3 +313,41 @@ def test_load_audit_events_handles_null_booleans_malformed_lines_and_dedup_compa
     assert len(cmp_df) == 1
     assert cmp_df.loc[0, "decision_QQQI"] == sl.DECISION_BUY_SENT
     assert bool(cmp_df.loc[0, "decision_diff"]) is True
+
+
+def test_load_audit_events_merges_monthly_rotated_files(tmp_path: Path) -> None:
+    f1 = tmp_path / "scanner_evaluations_2026-11.jsonl"
+    f2 = tmp_path / "scanner_evaluations_2026-12.jsonl"
+    _write_jsonl(
+        f1,
+        [
+            _sample_eval(
+                cycle_id="2026-11-30T15:30:10Z",
+                scanned_at="2026-11-30T15:30:10+00:00",
+                bar_ts="2026-11-30T14:30:00+00:00",
+                symbol="NVDA",
+                zscore=-1.2,
+                decision=sl.DECISION_STALE_DATA,
+                lag_s=1500.0,
+            )
+        ],
+    )
+    _write_jsonl(
+        f2,
+        [
+            _sample_eval(
+                cycle_id="2026-12-01T15:30:10Z",
+                scanned_at="2026-12-01T15:30:10+00:00",
+                bar_ts="2026-12-01T14:30:00+00:00",
+                symbol="NVDA",
+                zscore=-1.6,
+                decision=sl.DECISION_BUY_SENT,
+                lag_s=10.0,
+            )
+        ],
+    )
+
+    eval_df, _ = al.load_audit_events(tmp_path / "scanner_evaluations.jsonl")
+    assert len(eval_df) == 2
+    freshness = al.summarize_data_freshness(eval_df)
+    assert freshness.loc[0, "data_issues"] == 1

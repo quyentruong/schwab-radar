@@ -121,3 +121,25 @@ def test_jsonl_audit_writer_handles_nan_and_io_errors(tmp_path: Path) -> None:
     bad_dir.mkdir()
     bad_writer = sl.JsonlAuditWriter(bad_dir)
     assert bad_writer.write_record(rec) is False
+
+
+def test_jsonl_monthly_rotation_and_retention(tmp_path: Path) -> None:
+    base_path = tmp_path / "scanner_evaluations.jsonl"
+    writer = sl.JsonlAuditWriter(base_path, monthly_rotation=True, retention_months=2)
+
+    for month in (9, 10, 11):
+        hb = sl.HeartbeatAuditRecord(
+            checked_at_utc=datetime(2026, month, 15, 14, 25, tzinfo=timezone.utc),
+            healthy=True,
+            token_status="OK",
+            spy_price=500.0,
+            api_latency_ms=50.0,
+            market_open_today=True,
+            timeframe="1h",
+            dry_run=False,
+            provider="alpaca",
+        )
+        assert writer.write_record(hb) is True
+
+    files = sorted(p.name for p in tmp_path.glob("scanner_evaluations_*.jsonl"))
+    assert files == ["scanner_evaluations_2026-10.jsonl", "scanner_evaluations_2026-11.jsonl"]

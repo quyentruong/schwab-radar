@@ -603,3 +603,335 @@ def test_scanner_writes_jsonl_audit_and_auto_switches_verbosity(
     lines = audit_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == len(watchlist) + 1
     assert json.loads(lines[-1])["event_type"] == "heartbeat"
+
+
+# ---------------------------------------------------------------------------
+# Production Hardening & Paper Trading Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def test_next_scheduled_event_skips_holiday_and_trims_half_day() -> None:
+    from datetime import date as dt_date
+
+    # Early close on 2026-07-02 at 13:00 ET and Holiday on 2026-07-03 -> skips to Mon 2026-07-06
+    early_day = dt_date(2026, 7, 2)
+    holiday = dt_date(2026, 7, 3)
+    now_1250 = datetime(2026, 7, 2, 12, 50, tzinfo=dl.TIMEZONE_ET)
+
+    ev, dt = ss.next_scheduled_event(
+        now_1250,
+        timeframe="1h",
+        heartbeat_sent_date=early_day,
+        skip_dates={holiday},
+        session_close_override_et={early_day: time(13, 0)},
+    )
+    assert ev == "heartbeat"
+    # 1h candles only close at 10:30, 11:30, 12:30 ET (13:30 > 13:00 cutoff -> skipped)
+    # 2026-07-03 is a holiday and 07-04/07-05 are weekend -> jumps to Mon 2026-07-06 09:25 ET heartbeat
+    assert dt == datetime(2026, 7, 6, 9, 25, tzinfo=dl.TIMEZONE_ET)
+
+
+def test_stale_bar_guard_blocks_buy_and_paper_trade(tmp_path: Path) -> None:
+    import paper_trader as pt
+    import scanner_logging as sl
+
+    spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
+    stale_now = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(minutes=30)
+
+    loader = MagicMock()
+    loader.update_watchlist_history.return_value = {"SPY": {"1h": spy_df}, "NVDA": {"1h": nvda_df}}
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [505.0, 93.25], "net_percent_change": [0.4, -3.5]},
+        index=pd.Index(["SPY", "NVDA"], name="symbol"),
+    )
+    notifier = MagicMock()
+    paper_trader = MagicMock(spec=pt.AlpacaPaperTrader)
+    paper_trader.get_account_snapshot.return_value = pt.PaperAccountSnapshot(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=50_000.0,
+        last_equity=100_000.0,
+        daily_pnl=0.0,
+        daily_pnl_pct=0.0,
+        positions={},
+    )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cooldowns.json",
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        max_bar_lag_seconds=900.0,
+    )
+    scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=paper_trader)
+    summary = scanner.run_scan_cycle(now_utc=stale_now)
+
+    assert len(summary.triggered_signals) == 0
+    assert summary.evaluations[0].decision == sl.DECISION_STALE_DATA
+    assert paper_trader.execute_buy.call_count == 0
+    assert notifier.send_signal_alert.call_count == 0
+
+
+def test_scanner_paper_trade_buy_and_crash_take_profit(tmp_path: Path) -> None:
+    import paper_trader as pt
+
+    # 1. Calm regime + dip on NVDA -> executes $2000 Paper BUY and sends execution Discord embed
+    spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
+    now_ok = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
+
+    loader = MagicMock()
+    loader.provider_name = "alpaca"
+    loader.update_watchlist_history.return_value = {"SPY": {"1h": spy_df}, "NVDA": {"1h": nvda_df}}
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [505.0, 93.25], "net_percent_change": [0.4, -3.5]},
+        index=pd.Index(["SPY", "NVDA"], name="symbol"),
+    )
+
+    discord_session = MagicMock()
+    discord_session.post.return_value = _make_response(204)
+    notifier = ss.DiscordNotifier(
+        webhook_url="https://discord.com/api/webhooks/123/abc",
+        session=discord_session,
+    )
+
+    alpaca_session = MagicMock()
+    alpaca_session.request.side_effect = [
+        _make_response(200, {"equity": "100000", "cash": "50000", "buying_power": "50000", "last_equity": "99500"}),
+        _make_response(200, []),
+        _make_response(200, []),
+        _make_response(200, {"id": "buy-ord-1", "status": "accepted", "notional": "2000"}),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=dl.AlpacaConfig(api_key="PK", api_secret="SK"),
+        trading_config=pt.PaperTradingConfig(enabled=True, fixed_notional=2000.0, crash_exit_policy="profitable"),
+        session=alpaca_session,
+    )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        provider="alpaca",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cooldowns.json",
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        max_bar_lag_seconds=900.0,
+    )
+    scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
+    summary = scanner.run_scan_cycle(now_utc=now_ok)
+
+    assert len(summary.triggered_signals) == 1
+    assert len(summary.trade_executions) == 1
+    assert summary.trade_executions[0].action == "BUY_SUBMITTED"
+    assert summary.evaluations[0].order_id == "buy-ord-1"
+    embed_sent = discord_session.post.call_args.kwargs["json"]["embeds"][0]
+    assert any(f["name"] == "Alpaca Paper Execution" and "BUY_SUBMITTED" in f["value"] for f in embed_sent["fields"])
+
+    # 2. Crash regime -> closes winning position (AAPL) and keeps losing position (NVDA)
+    spy_crash, nvda_crash = _make_regime_and_dip_bars(crash_tail=True)
+    now_crash = ss.get_bar_close_time_utc(spy_crash.index[-1], "1h") + timedelta(seconds=10)
+    loader.update_watchlist_history.return_value = {
+        "SPY": {"1h": spy_crash},
+        "NVDA": {"1h": nvda_crash},
+        "AAPL": {"1h": nvda_crash},
+    }
+    alpaca_session.reset_mock()
+    alpaca_session.request.side_effect = [
+        _make_response(200, {"equity": "100200", "cash": "46000", "buying_power": "46000", "last_equity": "100000"}),
+        _make_response(
+            200,
+            [
+                {"symbol": "NVDA", "qty": "10", "market_value": "1900", "avg_entry_price": "200", "current_price": "190", "unrealized_pl": "-100", "unrealized_plpc": "-0.05"},
+                {"symbol": "AAPL", "qty": "10", "market_value": "2200", "avg_entry_price": "200", "current_price": "220", "unrealized_pl": "200", "unrealized_plpc": "0.10"},
+            ],
+        ),
+        _make_response(200, []),
+        _make_response(200, {"id": "tp-ord-1", "status": "accepted", "qty": "10"}),
+    ]
+    cfg_crash = ss.ScannerConfig(
+        watchlist=("NVDA", "AAPL"),
+        timeframe="1h",
+        provider="alpaca",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cooldowns2.json",
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+    )
+    scanner_crash = ss.SignalScanner(config=cfg_crash, loader=loader, notifier=notifier, paper_trader=trader)
+    crash_summary = scanner_crash.run_scan_cycle(now_utc=now_crash)
+
+    assert crash_summary.regime is not None and crash_summary.regime.regime == 2
+    assert len(crash_summary.trade_executions) == 1
+    assert crash_summary.trade_executions[0].symbol == "AAPL"
+    assert crash_summary.trade_executions[0].action == "CRASH_TP_SUBMITTED"
+
+
+def test_instance_lock_and_run_forever_exception_recovery(tmp_path: Path) -> None:
+    lock_file = tmp_path / ".scanner.lock"
+    with ss._acquire_instance_lock(lock_file):
+        with pytest.raises(RuntimeError, match="already running"):
+            with ss._acquire_instance_lock(lock_file):
+                pass
+
+    # run_forever survives an unexpected RuntimeError inside run_scan_cycle
+    stopped = {"flag": False}
+    t_start = datetime(2026, 1, 5, 10, 29, 55, tzinfo=dl.TIMEZONE_ET)
+    t_exec = datetime(2026, 1, 5, 10, 30, 15, tzinfo=dl.TIMEZONE_ET)
+    times = iter([t_start, t_exec, t_exec, t_exec])
+
+    notifier = MagicMock()
+    scanner = ss.SignalScanner(
+        config=ss.ScannerConfig(watchlist=("NVDA",), data_dir=tmp_path, cooldown_state_path=tmp_path / "cd.json"),
+        loader=MagicMock(),
+        notifier=notifier,
+    )
+
+    def _boom_then_stop(**_kwargs):
+        stopped["flag"] = True
+        raise RuntimeError("boom")
+
+    scanner.run_scan_cycle = MagicMock(side_effect=_boom_then_stop)  # type: ignore[method-assign]
+
+    scanner.run_forever(
+        stop_check=lambda: stopped["flag"],
+        sleep_fn=lambda _s: None,
+        now_fn=lambda: next(times, t_exec),
+    )
+    assert scanner.run_scan_cycle.call_count == 1
+    assert notifier.send_embed.call_count == 1
+
+
+def test_cli_parse_args_parity_and_paper_flags() -> None:
+    args = ss.parse_args(
+        [
+            "--provider",
+            "alpaca",
+            "--window-type",
+            "rolling",
+            "--rolling-window",
+            "504",
+            "--enable-paper-trade",
+            "--order-notional",
+            "2000",
+            "--exit-on-crash",
+            "--max-bar-lag",
+            "600",
+            "--non-interactive",
+        ]
+    )
+    assert args.provider == "alpaca"
+    assert args.window_type == "rolling"
+    assert args.rolling_window == 504
+    assert args.enable_paper_trade is True
+    assert args.order_notional == 2000.0
+    assert args.exit_on_crash is True
+    assert args.max_bar_lag == 600.0
+    assert args.non_interactive is True
+
+
+def test_two_buys_in_same_cycle_respect_max_open_positions_and_cooldown_on_discord_fail(
+    tmp_path: Path,
+) -> None:
+    import paper_trader as pt
+
+    spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
+    now_ok = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
+
+    loader = MagicMock()
+    loader.provider_name = "alpaca"
+    loader.update_watchlist_history.return_value = {
+        "SPY": {"1h": spy_df},
+        "NVDA": {"1h": dip_df},
+        "AMD": {"1h": dip_df},
+    }
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [505.0, 93.0, 110.0], "net_percent_change": [0.4, -3.5, -4.0]},
+        index=pd.Index(["SPY", "NVDA", "AMD"], name="symbol"),
+    )
+
+    # Discord fails on send -> cooldown should STILL be recorded when Paper BUY executed
+    notifier = MagicMock()
+    notifier.send_signal_alert.return_value = False
+
+    alpaca_session = MagicMock()
+    alpaca_session.request.side_effect = [
+        _make_response(200, {"equity": "100000", "cash": "50000", "buying_power": "50000", "last_equity": "100000"}),
+        # 1 existing open position (AAPL), max_open_positions=2 -> only NVDA can buy, AMD must skip
+        _make_response(
+            200,
+            [{"symbol": "AAPL", "qty": "5", "market_value": "1000", "avg_entry_price": "200", "current_price": "200", "unrealized_pl": "0", "unrealized_plpc": "0"}],
+        ),
+        _make_response(200, []),
+        _make_response(200, {"id": "nvda-buy-1", "status": "accepted", "notional": "2000"}),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=dl.AlpacaConfig(api_key="PK", api_secret="SK"),
+        trading_config=pt.PaperTradingConfig(enabled=True, fixed_notional=2000.0, max_open_positions=2),
+        session=alpaca_session,
+    )
+
+    cooldown_path = tmp_path / "cooldowns.json"
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA", "AMD"),
+        timeframe="1h",
+        provider="alpaca",
+        data_dir=tmp_path,
+        cooldown_state_path=cooldown_path,
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        max_bar_lag_seconds=900.0,
+    )
+    scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
+    summary = scanner.run_scan_cycle(now_utc=now_ok)
+
+    actions = {res.symbol: res.action for res in summary.trade_executions}
+    assert actions == {"NVDA": "BUY_SUBMITTED", "AMD": "SKIPPED"}
+    # Cooldown persisted for NVDA despite Discord delivery failure because order executed
+    reloaded_cd = ss.AlertCooldownManager(cooldown_hours=4.0, state_path=cooldown_path)
+    assert reloaded_cd.can_alert("NVDA", "BUY", now_utc=now_ok + timedelta(minutes=30)) is False
+
+
+def test_run_preflight_checks_pass_and_fail(tmp_path: Path) -> None:
+    import paper_trader as pt
+
+    loader = MagicMock()
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [590.0]},
+        index=pd.Index(["SPY"], name="symbol"),
+    )
+    trader = MagicMock(spec=pt.AlpacaPaperTrader)
+    trader.get_account_snapshot.return_value = pt.PaperAccountSnapshot(
+        equity=100_000.0,
+        cash=95_000.0,
+        buying_power=95_000.0,
+        last_equity=100_000.0,
+        daily_pnl=0.0,
+        daily_pnl_pct=0.0,
+        positions={},
+    )
+    cfg = ss.ScannerConfig(
+        watchlist=("SPY", "NVDA"),
+        timeframe="1h",
+        provider="alpaca",
+        data_dir=tmp_path,
+        discord_webhook_url="https://discord.com/api/webhooks/1/2",
+        audit_log_path=tmp_path / "logs" / "scanner_evaluations.jsonl",
+    )
+    assert ss.run_preflight_checks(config=cfg, loader=loader, paper_trader=trader) is True
+
+    cfg_missing_hook = ss.ScannerConfig(
+        watchlist=("SPY",),
+        timeframe="1h",
+        provider="alpaca",
+        data_dir=tmp_path,
+        discord_webhook_url="",
+        dry_run=False,
+        audit_log_path=tmp_path / "logs" / "scanner_evaluations.jsonl",
+    )
+    assert ss.run_preflight_checks(config=cfg_missing_hook, loader=loader, paper_trader=trader) is False

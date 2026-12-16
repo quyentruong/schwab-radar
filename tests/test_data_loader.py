@@ -422,3 +422,135 @@ def test_get_equity_market_hours(tmp_path: Path) -> None:
     mock_client.market_hours.return_value = _make_response(401, text="Expired")
     with pytest.raises(dl.AuthenticationError):
         loader.get_equity_market_hours(date(2026, 1, 5))
+
+
+# ---------------------------------------------------------------------------
+# Production Resilience, Non-Interactive Auth & Alpaca Provider Tests
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_parquet_quarantined_and_returns_none(tmp_path: Path) -> None:
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    bad_path = store.get_file_path("SPY", "1h")
+    bad_path.write_bytes(b"not-a-valid-parquet-file")
+
+    loaded = store.load("SPY", "1h")
+    assert loaded is None
+    assert not bad_path.exists()
+    corrupt_files = list(tmp_path.glob("SPY_1h.parquet.corrupt.*"))
+    assert len(corrupt_files) == 1
+
+
+def test_schwab_refresh_token_ttl_and_noninteractive_auth_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeTokens:
+        def __init__(self, issued: datetime, timeout: int) -> None:
+            self._refresh_token_issued = issued
+            self._refresh_token_timeout = timeout
+
+    fake_client = MagicMock()
+    fake_client.tokens = FakeTokens(
+        issued=datetime.now(timezone.utc) - timedelta(days=5),
+        timeout=7 * 24 * 3600,
+    )
+    rem = dl.get_refresh_token_remaining(fake_client)
+    assert rem is not None
+    assert timedelta(hours=47) < rem < timedelta(hours=49)
+
+    fake_schwabdev = MagicMock()
+
+    def fake_client_init(**kwargs):
+        # Simulate schwabdev invoking call_on_auth when refresh token expired
+        kwargs["call_on_auth"]("https://api.schwabapi.com/auth")
+        return MagicMock()
+
+    fake_schwabdev.Client.side_effect = fake_client_init
+    monkeypatch.setitem(__import__("sys").modules, "schwabdev", fake_schwabdev)
+
+    cfg = dl.SchwabConfig(app_key="k", app_secret="s", non_interactive=True)
+    with pytest.raises(dl.AuthenticationError, match="non-interactive"):
+        dl.create_schwab_client(cfg)
+
+
+def test_alpaca_loader_bars_snapshots_and_calendar(tmp_path: Path) -> None:
+    session = MagicMock()
+    # Page 1 + Page 2 for 30Min -> 1h resample
+    page1 = _make_response(
+        200,
+        {
+            "bars": {
+                "SPY": [
+                    {"t": "2026-01-05T14:00:00Z", "o": 499.0, "h": 500.0, "l": 498.0, "c": 499.5, "v": 100},  # 09:00 ET pre-market
+                    {"t": "2026-01-05T14:30:00Z", "o": 500.0, "h": 502.0, "l": 499.0, "c": 501.0, "v": 1000}, # 09:30 ET
+                ]
+            },
+            "next_page_token": "tok2",
+        },
+    )
+    page2 = _make_response(
+        200,
+        {
+            "bars": {
+                "SPY": [
+                    {"t": "2026-01-05T15:00:00Z", "o": 501.0, "h": 503.0, "l": 500.5, "c": 502.5, "v": 1200}, # 10:00 ET
+                ]
+            },
+            "next_page_token": None,
+        },
+    )
+    snap_resp = _make_response(
+        200,
+        {
+            "SPY": {
+                "latestTrade": {"p": 505.0, "t": "2026-01-05T16:00:00Z"},
+                "latestQuote": {"bp": 504.9, "ap": 505.1, "t": "2026-01-05T16:00:00Z"},
+                "dailyBar": {"o": 500.0, "h": 506.0, "l": 499.0, "c": 505.0, "v": 100000},
+                "prevDailyBar": {"c": 500.0},
+            }
+        },
+    )
+    cal_open = _make_response(200, [{"date": "2026-07-03", "open": "09:30", "close": "13:00"}])
+    cal_holiday = _make_response(200, [])
+    session.get.side_effect = [page1, page2, snap_resp, cal_open, cal_holiday]
+
+    cfg = dl.AlpacaConfig(api_key="PK_123", api_secret="SK_456", feed="iex")
+    loader = dl.AlpacaDataLoader(
+        config=cfg,
+        store=dl.MarketDataStore(tmp_path, "parquet"),
+        session=session,
+        request_delay=0.0,
+    )
+
+    df_1h = loader.fetch_historical_ohlcv(
+        "SPY",
+        timeframe="1h",
+        start_dt=datetime(2026, 1, 5, 14, 0, tzinfo=timezone.utc),
+        end_dt=datetime(2026, 1, 5, 16, 0, tzinfo=timezone.utc),
+    )
+    assert len(df_1h) == 1
+    assert df_1h.index[0] == pd.Timestamp("2026-01-05T14:30:00Z")
+    assert df_1h.iloc[0]["close"] == 502.5
+    assert df_1h.iloc[0]["volume"] == 2200
+
+    quotes = loader.get_realtime_quotes(["SPY"])
+    assert quotes.loc["SPY", "last_price"] == 505.0
+    assert pytest.approx(quotes.loc["SPY", "net_percent_change"]) == 1.0
+
+    early_session = loader.get_equity_market_session(date(2026, 7, 3))
+    assert early_session is not None
+    assert early_session.is_open is True
+    assert early_session.close_et is not None
+    assert early_session.close_et.hour == 13
+
+    closed_session = loader.get_equity_market_session(date(2026, 7, 4))
+    assert closed_session is not None
+    assert closed_session.is_open is False
+
+
+def test_alpaca_config_blocks_live_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALPACA_API_KEY", "PK_TEST")
+    monkeypatch.setenv("ALPACA_API_SECRET", "SK_TEST")
+    monkeypatch.setenv("ALPACA_PAPER_URL", "https://api.alpaca.markets")
+    with pytest.raises(dl.ConfigurationError, match="Safety guard"):
+        dl.load_alpaca_config_from_env()

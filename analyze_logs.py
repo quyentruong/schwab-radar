@@ -26,6 +26,7 @@ from scanner_logging import (
     DECISION_MISSING_DATA,
     DECISION_NO_CLOSED_BARS,
     DECISION_NO_SIGNAL,
+    DECISION_STALE_DATA,
     DECISION_SUPPRESSED_COOLDOWN,
     DEFAULT_AUDIT_LOG_NAME,
     DEFAULT_LOG_DIR,
@@ -45,6 +46,7 @@ _DATA_ISSUE_DECISIONS = frozenset(
         DECISION_MISSING_DATA,
         DECISION_NO_CLOSED_BARS,
         DECISION_INSUFFICIENT_BARS,
+        DECISION_STALE_DATA,
     }
 )
 
@@ -92,6 +94,31 @@ def _filter_by_et_date(
     return df.loc[mask].copy()
 
 
+def _resolve_audit_files(log_path: str | Path) -> list[Path]:
+    """Resolve explicit JSONL file, directory, or monthly rotated ``*_YYYY-MM.jsonl`` files."""
+    path = Path(log_path)
+    if path.is_dir():
+        files = sorted(path.glob("scanner_evaluations*.jsonl"))
+        if not files:
+            raise FileNotFoundError(f"No scanner_evaluations*.jsonl files found in directory: {path}")
+        return files
+
+    files: list[Path] = []
+    if path.exists():
+        files.append(path)
+    if path.parent.exists():
+        rotated = sorted(
+            path.parent.glob(f"{path.stem}_[0-9][0-9][0-9][0-9]-[0-9][0-9]{path.suffix}")
+        )
+        for item in rotated:
+            if item not in files:
+                files.append(item)
+
+    if not files:
+        raise FileNotFoundError(f"Audit log file not found: {path}")
+    return files
+
+
 def load_audit_events(
     log_path: str | Path = DEFAULT_AUDIT_LOG_PATH,
     *,
@@ -101,31 +128,30 @@ def load_audit_events(
     from_date: str | date | None = None,
     to_date: str | date | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Load and filter ``(evaluations_df, heartbeats_df)`` from a JSONL audit log."""
-    path = Path(log_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Audit log file not found: {path}")
+    """Load and filter ``(evaluations_df, heartbeats_df)`` from JSONL audit log(s)."""
+    audit_files = _resolve_audit_files(log_path)
 
     eval_rows: list[dict[str, Any]] = []
     hb_rows: list[dict[str, Any]] = []
 
-    with path.open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                logger.warning("Skipping malformed JSONL line %d in '%s': %s", line_no, path, exc)
-                continue
-            if not isinstance(obj, dict):
-                continue
-            event_type = obj.get("event_type", "symbol_evaluation")
-            if event_type == "heartbeat":
-                hb_rows.append(obj)
-            else:
-                eval_rows.append(obj)
+    for current_path in audit_files:
+        with current_path.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    logger.warning("Skipping malformed JSONL line %d in '%s': %s", line_no, current_path, exc)
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                event_type = obj.get("event_type", "symbol_evaluation")
+                if event_type == "heartbeat":
+                    hb_rows.append(obj)
+                else:
+                    eval_rows.append(obj)
 
     eval_df = pd.DataFrame(eval_rows)
     hb_df = pd.DataFrame(hb_rows)
@@ -487,6 +513,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not eval_df.empty:
         print("\n[1] Decision Summary by Symbol")
         print(summarize_decisions(eval_df).to_string())
+
+        if "trade_action" in eval_df.columns and eval_df["trade_action"].notna().any():
+            trade_counts = eval_df["trade_action"].dropna().value_counts()
+            print("\n[1b] Paper Trade Execution Summary")
+            print(trade_counts.to_string())
 
         print("\n[2] Data Freshness & Bar Lag Summary")
         print(summarize_data_freshness(eval_df).to_string(index=False))
