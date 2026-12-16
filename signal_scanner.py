@@ -27,7 +27,6 @@ import json
 import logging
 import math
 import os
-import re
 import signal
 import time as time_mod
 from dataclasses import dataclass, field
@@ -59,6 +58,31 @@ from data_loader import (
     load_default_watchlist,
     normalize_symbols,
 )
+from scanner_logging import (
+    AUTO_INFO_WATCHLIST_THRESHOLD,
+    DECISION_BLOCKED_HMM_CRASH,
+    DECISION_BUY_DRY_RUN,
+    DECISION_BUY_SENT,
+    DECISION_DELIVERY_FAILED,
+    DECISION_EVAL_ERROR,
+    DECISION_EXIT_DRY_RUN,
+    DECISION_EXIT_SENT,
+    DECISION_INSUFFICIENT_BARS,
+    DECISION_MISSING_DATA,
+    DECISION_NON_FINITE,
+    DECISION_NO_CLOSED_BARS,
+    DECISION_NO_SIGNAL,
+    DECISION_SUPPRESSED_COOLDOWN,
+    DEFAULT_AUDIT_LOG_NAME,
+    DEFAULT_LOG_DIR,
+    HeartbeatAuditRecord,
+    JsonlAuditWriter,
+    SymbolEvaluationRecord,
+    close_scanner_logging_handlers,
+    configure_scanner_logging,
+    redact_secrets,
+    resolve_symbol_log_level,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +97,6 @@ DISCORD_COLOR_CALM = 0x2ECC71
 DISCORD_COLOR_NOISY = 0xF39C12
 DISCORD_COLOR_ALERT_RED = 0xE74C3C
 DISCORD_COLOR_HEARTBEAT_OK = 0x3498DB
-_WEBHOOK_URL_RE = re.compile(r"https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[^\s'\"]+")
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +152,7 @@ class ScannerConfig:
     settle_delay_seconds: int = 10
     extended_hours: bool = False
     dry_run: bool = False
+    audit_log_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +222,24 @@ class ScanSummary:
     triggered_signals: tuple[SignalEvent, ...]
     suppressed_cooldown: tuple[str, ...]
     errors: tuple[str, ...]
+    evaluations: tuple[SymbolEvaluationRecord, ...] = ()
+
+
+@dataclass(frozen=True)
+class _SymbolEvalDetail:
+    """Internal result carrying Kalman metrics, decision, and optional signal."""
+
+    decision: str
+    signal_event: SignalEvent | None
+    bar_timestamp_utc: pd.Timestamp | None = None
+    bar_close_utc: datetime | None = None
+    bar_lag_seconds: float | None = None
+    bar_close: float | None = None
+    live_price: float | None = None
+    kalman_trend: float | None = None
+    kalman_zscore: float | None = None
+    trend_deviation_pct: float | None = None
+    error_message: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -625,10 +667,8 @@ class DiscordNotifier:
 
     def _sanitize_error(self, exc: Exception) -> str:
         """Redact Discord webhook URLs/tokens from exception messages before logging."""
-        msg = str(exc)
-        if self.webhook_url:
-            msg = msg.replace(self.webhook_url, "<redacted-webhook-url>")
-        return _WEBHOOK_URL_RE.sub("<redacted-webhook-url>", msg)
+        extras = (self.webhook_url,) if self.webhook_url else ()
+        return redact_secrets(str(exc), extra_secrets=extras)
 
     def send_embed(self, embed: dict[str, Any]) -> bool:
         """Post a single Discord Embed payload with rate-limit and retry handling."""
@@ -739,6 +779,11 @@ class SignalScanner:
             cooldown_hours=config.cooldown_hours,
             state_path=config.cooldown_state_path,
         )
+        self.audit_writer = (
+            JsonlAuditWriter(config.audit_log_path)
+            if config.audit_log_path is not None
+            else None
+        )
 
     def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
         """Run Tier 1 causal HMM on closed ``SPY`` bars and return latest regime snapshot."""
@@ -781,18 +826,25 @@ class SignalScanner:
             prob_crash=float(last_row["prob_crash"]),
         )
 
-    def evaluate_symbol_signal(
+    def _evaluate_symbol_detail(
         self,
         symbol: str,
         symbol_df: pd.DataFrame,
         regime: RegimeSnapshot,
         live_price: float | None = None,
         daily_change_pct: float | None = None,
-    ) -> SignalEvent | None:
-        """Run Tier 2 causal Kalman Filter on ``symbol_df`` and check Tier 1 + Tier 2 triggers."""
+        ref_utc: datetime | None = None,
+    ) -> _SymbolEvalDetail:
+        """Compute Tier 2 Kalman metrics, bar freshness, and decision for ``symbol``."""
         if symbol_df is None or len(symbol_df) < max(10, self.config.kalman_zscore_window):
-            logger.warning("Skipping %s: insufficient closed bars (%d).", symbol, 0 if symbol_df is None else len(symbol_df))
-            return None
+            count = 0 if symbol_df is None else len(symbol_df)
+            logger.warning("Skipping %s: insufficient closed bars (%d).", symbol, count)
+            return _SymbolEvalDetail(
+                decision=DECISION_INSUFFICIENT_BARS,
+                signal_event=None,
+                live_price=live_price,
+                error_message=f"Insufficient closed bars ({count}).",
+            )
 
         kalman_gen = KalmanSignalGenerator(
             process_var=self.config.kalman_process_var,
@@ -804,20 +856,37 @@ class SignalScanner:
         last_row = kalman_out.iloc[-1]
         zscore = float(last_row["kalman_zscore"])
         trend = float(last_row["kalman_trend"])
-        if not (math.isfinite(zscore) and math.isfinite(trend) and trend > 0):
-            return None
-
         bar_close = float(symbol_df["close"].iloc[-1])
+        bar_ts = symbol_df.index[-1]
+        bar_close_utc = get_bar_close_time_utc(bar_ts, self.config.timeframe)
+        bar_lag_seconds = (
+            max(0.0, (ref_utc - bar_close_utc).total_seconds())
+            if ref_utc is not None
+            else None
+        )
+
         resolved_price = (
             float(live_price)
             if live_price is not None and math.isfinite(live_price) and live_price > 0
             else bar_close
         )
+
+        if not (math.isfinite(zscore) and math.isfinite(trend) and trend > 0):
+            return _SymbolEvalDetail(
+                decision=DECISION_NON_FINITE,
+                signal_event=None,
+                bar_timestamp_utc=bar_ts,
+                bar_close_utc=bar_close_utc,
+                bar_lag_seconds=bar_lag_seconds,
+                bar_close=bar_close,
+                live_price=live_price,
+                error_message="Non-finite Kalman output or non-positive trend.",
+            )
+
         deviation_pct = (resolved_price / trend - 1.0) * 100.0
-        bar_ts = symbol_df.index[-1]
 
         if zscore <= self.config.entry_zscore and regime.allows_long:
-            return SignalEvent(
+            event = SignalEvent(
                 symbol=symbol,
                 signal_type="BUY",
                 timeframe=self.config.timeframe,
@@ -831,6 +900,18 @@ class SignalScanner:
                 entry_threshold=self.config.entry_zscore,
                 regime=regime,
             )
+            return _SymbolEvalDetail(
+                decision=DECISION_BUY_SENT,
+                signal_event=event,
+                bar_timestamp_utc=bar_ts,
+                bar_close_utc=bar_close_utc,
+                bar_lag_seconds=bar_lag_seconds,
+                bar_close=bar_close,
+                live_price=live_price,
+                kalman_trend=trend,
+                kalman_zscore=zscore,
+                trend_deviation_pct=deviation_pct,
+            )
 
         if zscore <= self.config.entry_zscore and not regime.allows_long:
             logger.info(
@@ -840,10 +921,21 @@ class SignalScanner:
                 self.config.entry_zscore,
                 regime.prob_crash * 100.0,
             )
-            return None
+            return _SymbolEvalDetail(
+                decision=DECISION_BLOCKED_HMM_CRASH,
+                signal_event=None,
+                bar_timestamp_utc=bar_ts,
+                bar_close_utc=bar_close_utc,
+                bar_lag_seconds=bar_lag_seconds,
+                bar_close=bar_close,
+                live_price=live_price,
+                kalman_trend=trend,
+                kalman_zscore=zscore,
+                trend_deviation_pct=deviation_pct,
+            )
 
         if self.config.alert_on_exit and zscore >= self.config.exit_zscore:
-            return SignalEvent(
+            event = SignalEvent(
                 symbol=symbol,
                 signal_type="EXIT",
                 timeframe=self.config.timeframe,
@@ -857,8 +949,48 @@ class SignalScanner:
                 entry_threshold=self.config.exit_zscore,
                 regime=regime,
             )
+            return _SymbolEvalDetail(
+                decision=DECISION_EXIT_SENT,
+                signal_event=event,
+                bar_timestamp_utc=bar_ts,
+                bar_close_utc=bar_close_utc,
+                bar_lag_seconds=bar_lag_seconds,
+                bar_close=bar_close,
+                live_price=live_price,
+                kalman_trend=trend,
+                kalman_zscore=zscore,
+                trend_deviation_pct=deviation_pct,
+            )
 
-        return None
+        return _SymbolEvalDetail(
+            decision=DECISION_NO_SIGNAL,
+            signal_event=None,
+            bar_timestamp_utc=bar_ts,
+            bar_close_utc=bar_close_utc,
+            bar_lag_seconds=bar_lag_seconds,
+            bar_close=bar_close,
+            live_price=live_price,
+            kalman_trend=trend,
+            kalman_zscore=zscore,
+            trend_deviation_pct=deviation_pct,
+        )
+
+    def evaluate_symbol_signal(
+        self,
+        symbol: str,
+        symbol_df: pd.DataFrame,
+        regime: RegimeSnapshot,
+        live_price: float | None = None,
+        daily_change_pct: float | None = None,
+    ) -> SignalEvent | None:
+        """Run Tier 2 causal Kalman Filter on ``symbol_df`` and check Tier 1 + Tier 2 triggers."""
+        return self._evaluate_symbol_detail(
+            symbol=symbol,
+            symbol_df=symbol_df,
+            regime=regime,
+            live_price=live_price,
+            daily_change_pct=daily_change_pct,
+        ).signal_event
 
     def _fetch_live_quotes_map(self, symbols: Sequence[str]) -> dict[str, tuple[float | None, float | None]]:
         """Fetch latest quote price and daily % change per symbol without failing the scan."""
@@ -897,9 +1029,286 @@ class SignalScanner:
             entry_zscore=self.config.entry_zscore,
         )
 
+    def _emit_audit_record(self, record: SymbolEvaluationRecord | HeartbeatAuditRecord) -> None:
+        """Persist structured audit record when ``audit_log_path`` is configured."""
+        if self.audit_writer is not None:
+            self.audit_writer.write_record(record)
+
+    def _build_symbol_record(
+        self,
+        *,
+        cycle_id: str,
+        ref_utc: datetime,
+        symbol: str,
+        closed_bars: int,
+        regime: RegimeSnapshot,
+        detail: _SymbolEvalDetail | None = None,
+        decision: str | None = None,
+        signal_type: str | None = None,
+        daily_change_pct: float | None = None,
+        cooldown_remaining_seconds: float | None = None,
+        error_message: str | None = None,
+    ) -> SymbolEvaluationRecord:
+        """Assemble an immutable ``SymbolEvaluationRecord`` for audit logging."""
+        resolved_decision = decision or (detail.decision if detail else DECISION_EVAL_ERROR)
+        resolved_error = error_message if error_message is not None else (detail.error_message if detail else None)
+        return SymbolEvaluationRecord(
+            cycle_id=cycle_id,
+            scanned_at_utc=ref_utc,
+            timeframe=self.config.timeframe,
+            symbol=symbol,
+            dry_run=self.config.dry_run,
+            closed_bars=closed_bars,
+            bar_timestamp_utc=detail.bar_timestamp_utc if detail else None,
+            bar_close_utc=detail.bar_close_utc if detail else None,
+            bar_lag_seconds=detail.bar_lag_seconds if detail else None,
+            bar_close=detail.bar_close if detail else None,
+            live_price=detail.live_price if detail else None,
+            daily_change_pct=daily_change_pct,
+            regime_symbol=regime.symbol,
+            regime_bar_timestamp_utc=regime.bar_timestamp,
+            regime=regime.regime,
+            regime_label=regime.label,
+            prob_calm=regime.prob_calm,
+            prob_noisy=regime.prob_noisy,
+            prob_crash=regime.prob_crash,
+            regime_allows_long=regime.allows_long,
+            kalman_trend=detail.kalman_trend if detail else None,
+            kalman_zscore=detail.kalman_zscore if detail else None,
+            trend_deviation_pct=detail.trend_deviation_pct if detail else None,
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+            alert_on_exit=self.config.alert_on_exit,
+            decision=resolved_decision,
+            signal_type=signal_type,
+            cooldown_hours=self.config.cooldown_hours,
+            cooldown_remaining_seconds=cooldown_remaining_seconds,
+            error_message=resolved_error,
+        )
+
+    def _log_symbol_evaluation(self, record: SymbolEvaluationRecord, watchlist_size: int) -> None:
+        """Log a concise per-symbol evaluation line using watchlist-aware verbosity."""
+        level = resolve_symbol_log_level(record.decision, watchlist_size)
+        if not logger.isEnabledFor(level):
+            return
+
+        if record.kalman_zscore is not None and record.bar_timestamp_utc is not None:
+            bar_et = record.bar_timestamp_utc.tz_convert(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M %Z")
+            live_str = f"{record.live_price:.2f}" if record.live_price is not None else "n/a"
+            close_str = f"{record.bar_close:.2f}" if record.bar_close is not None else "n/a"
+            trend_str = f"{record.kalman_trend:.2f}" if record.kalman_trend is not None else "n/a"
+            dev_str = f"{record.trend_deviation_pct:+.2f}%" if record.trend_deviation_pct is not None else "n/a"
+            lag_str = f"{record.bar_lag_seconds:.0f}s" if record.bar_lag_seconds is not None else "n/a"
+            extra = ""
+            if record.cooldown_remaining_seconds is not None:
+                extra = f" cd_rem={record.cooldown_remaining_seconds:.0f}s"
+            logger.log(
+                level,
+                "[%s] %s @ %s | close=%s live=%s trend=%s dev=%s Z=%.2f (<= %.2f) | bars=%d lag=%s | decision=%s%s",
+                record.timeframe,
+                record.symbol,
+                bar_et,
+                close_str,
+                live_str,
+                trend_str,
+                dev_str,
+                record.kalman_zscore,
+                record.entry_zscore,
+                record.closed_bars,
+                lag_str,
+                record.decision,
+                extra,
+            )
+            return
+
+        logger.log(
+            level,
+            "[%s] %s | bars=%d | decision=%s | detail=%s",
+            record.timeframe,
+            record.symbol,
+            record.closed_bars,
+            record.decision,
+            record.error_message or "n/a",
+        )
+
+    def _record_evaluation(
+        self,
+        rec: SymbolEvaluationRecord,
+        evaluations: list[SymbolEvaluationRecord],
+        watchlist_size: int,
+    ) -> None:
+        """Append, audit-write, and text-log a single symbol evaluation record."""
+        evaluations.append(rec)
+        self._emit_audit_record(rec)
+        self._log_symbol_evaluation(rec, watchlist_size)
+
+    def _scan_single_symbol(
+        self,
+        *,
+        sym: str,
+        raw_df: pd.DataFrame | None,
+        quotes_map: dict[str, tuple[float | None, float | None]],
+        regime_snapshot: RegimeSnapshot,
+        cycle_id: str,
+        ref_utc: datetime,
+        watchlist_size: int,
+        errors: list[str],
+        triggered: list[SignalEvent],
+        suppressed: list[str],
+        evaluations: list[SymbolEvaluationRecord],
+    ) -> bool:
+        """Evaluate one symbol in a scan cycle. Returns ``True`` if closed bars were evaluated."""
+        if raw_df is None or raw_df.empty:
+            msg = f"Missing {self.config.timeframe} data for {sym}."
+            errors.append(msg)
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=0,
+                regime=regime_snapshot,
+                decision=DECISION_MISSING_DATA,
+                error_message=msg,
+            )
+            self._record_evaluation(rec, evaluations, watchlist_size)
+            return False
+
+        closed_df = filter_closed_bars(raw_df, self.config.timeframe, now_utc=ref_utc)
+        if closed_df.empty:
+            msg = f"No closed {self.config.timeframe} bars for {sym}."
+            errors.append(msg)
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=0,
+                regime=regime_snapshot,
+                decision=DECISION_NO_CLOSED_BARS,
+                error_message=msg,
+            )
+            self._record_evaluation(rec, evaluations, watchlist_size)
+            return False
+
+        live_price, daily_pct = quotes_map.get(sym, (None, None))
+        closed_count = len(closed_df)
+
+        try:
+            detail = self._evaluate_symbol_detail(
+                symbol=sym,
+                symbol_df=closed_df,
+                regime=regime_snapshot,
+                live_price=live_price,
+                daily_change_pct=daily_pct,
+                ref_utc=ref_utc,
+            )
+        except Exception as exc:
+            err = f"Error evaluating {sym}: {exc}"
+            logger.exception(err)
+            errors.append(err)
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=closed_count,
+                regime=regime_snapshot,
+                decision=DECISION_EVAL_ERROR,
+                daily_change_pct=daily_pct,
+                error_message=err,
+            )
+            self._record_evaluation(rec, evaluations, watchlist_size)
+            return True
+
+        signal_event = detail.signal_event
+        if signal_event is None:
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=closed_count,
+                regime=regime_snapshot,
+                detail=detail,
+                daily_change_pct=daily_pct,
+            )
+            self._record_evaluation(rec, evaluations, watchlist_size)
+            return True
+
+        if not self.cooldown_manager.can_alert(sym, signal_event.signal_type, now_utc=ref_utc):
+            rem = self.cooldown_manager.remaining_cooldown(sym, signal_event.signal_type, now_utc=ref_utc)
+            logger.info(
+                "Suppressed duplicate %s alert for %s (cooldown remaining: %s).",
+                signal_event.signal_type,
+                sym,
+                str(rem).split(".")[0],
+            )
+            suppressed.append(sym)
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=closed_count,
+                regime=regime_snapshot,
+                detail=detail,
+                decision=DECISION_SUPPRESSED_COOLDOWN,
+                signal_type=signal_event.signal_type,
+                daily_change_pct=daily_pct,
+                cooldown_remaining_seconds=rem.total_seconds(),
+            )
+            self._record_evaluation(rec, evaluations, watchlist_size)
+            return True
+
+        sent = self.notifier.send_signal_alert(
+            signal_event, cooldown_hours=self.config.cooldown_hours
+        )
+        if sent:
+            if not self.config.dry_run:
+                self.cooldown_manager.record_alert(sym, signal_event.signal_type, now_utc=ref_utc)
+            triggered.append(signal_event)
+            if signal_event.signal_type == "BUY":
+                final_decision = DECISION_BUY_DRY_RUN if self.config.dry_run else DECISION_BUY_SENT
+            else:
+                final_decision = DECISION_EXIT_DRY_RUN if self.config.dry_run else DECISION_EXIT_SENT
+            logger.info(
+                "Sent %s alert for %s @ $%.2f (Z=%.2f, Regime=%d).",
+                signal_event.signal_type,
+                sym,
+                signal_event.current_price,
+                signal_event.kalman_zscore,
+                regime_snapshot.regime,
+            )
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=closed_count,
+                regime=regime_snapshot,
+                detail=detail,
+                decision=final_decision,
+                signal_type=signal_event.signal_type,
+                daily_change_pct=daily_pct,
+            )
+        else:
+            delivery_err = f"Discord delivery failed for {sym} {signal_event.signal_type}."
+            errors.append(delivery_err)
+            rec = self._build_symbol_record(
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                symbol=sym,
+                closed_bars=closed_count,
+                regime=regime_snapshot,
+                detail=detail,
+                decision=DECISION_DELIVERY_FAILED,
+                signal_type=signal_event.signal_type,
+                daily_change_pct=daily_pct,
+                error_message=delivery_err,
+            )
+
+        self._record_evaluation(rec, evaluations, watchlist_size)
+        return True
+
     def run_scan_cycle(self, now_utc: datetime | None = None) -> ScanSummary:
         """Fetch latest closed candles, update HMM + Kalman signals, and send Discord alerts."""
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cycle_id = ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         regime_sym = self.config.regime_symbol.strip().upper()
         watchlist = normalize_symbols(self.config.watchlist)
         all_symbols = normalize_symbols((regime_sym, *watchlist))
@@ -907,6 +1316,7 @@ class SignalScanner:
         errors: list[str] = []
         triggered: list[SignalEvent] = []
         suppressed: list[str] = []
+        evaluations: list[SymbolEvaluationRecord] = []
 
         try:
             history = self.loader.update_watchlist_history(
@@ -966,65 +1376,32 @@ class SignalScanner:
         )
 
         evaluated_count = 0
+        watchlist_size = len(watchlist)
         for sym in watchlist:
             raw_df = (history.get(sym) or {}).get(self.config.timeframe)
-            if raw_df is None or raw_df.empty:
-                errors.append(f"Missing {self.config.timeframe} data for {sym}.")
-                continue
+            if self._scan_single_symbol(
+                sym=sym,
+                raw_df=raw_df,
+                quotes_map=quotes_map,
+                regime_snapshot=regime_snapshot,
+                cycle_id=cycle_id,
+                ref_utc=ref_utc,
+                watchlist_size=watchlist_size,
+                errors=errors,
+                triggered=triggered,
+                suppressed=suppressed,
+                evaluations=evaluations,
+            ):
+                evaluated_count += 1
 
-            closed_df = filter_closed_bars(raw_df, self.config.timeframe, now_utc=ref_utc)
-            if closed_df.empty:
-                errors.append(f"No closed {self.config.timeframe} bars for {sym}.")
-                continue
-
-            live_price, daily_pct = quotes_map.get(sym, (None, None))
-            evaluated_count += 1
-
-            try:
-                signal_event = self.evaluate_symbol_signal(
-                    symbol=sym,
-                    symbol_df=closed_df,
-                    regime=regime_snapshot,
-                    live_price=live_price,
-                    daily_change_pct=daily_pct,
-                )
-            except Exception as exc:
-                err = f"Error evaluating {sym}: {exc}"
-                logger.exception(err)
-                errors.append(err)
-                continue
-
-            if signal_event is None:
-                continue
-
-            if not self.cooldown_manager.can_alert(sym, signal_event.signal_type, now_utc=ref_utc):
-                rem = self.cooldown_manager.remaining_cooldown(sym, signal_event.signal_type, now_utc=ref_utc)
-                logger.info(
-                    "Suppressed duplicate %s alert for %s (cooldown remaining: %s).",
-                    signal_event.signal_type,
-                    sym,
-                    str(rem).split(".")[0],
-                )
-                suppressed.append(sym)
-                continue
-
-            sent = self.notifier.send_signal_alert(
-                signal_event, cooldown_hours=self.config.cooldown_hours
-            )
-            if sent:
-                if not self.config.dry_run:
-                    self.cooldown_manager.record_alert(sym, signal_event.signal_type, now_utc=ref_utc)
-                triggered.append(signal_event)
-                logger.info(
-                    "Sent %s alert for %s @ $%.2f (Z=%.2f, Regime=%d).",
-                    signal_event.signal_type,
-                    sym,
-                    signal_event.current_price,
-                    signal_event.kalman_zscore,
-                    regime_snapshot.regime,
-                )
-            else:
-                errors.append(f"Discord delivery failed for {sym} {signal_event.signal_type}.")
+        if watchlist_size > AUTO_INFO_WATCHLIST_THRESHOLD:
+            ranked = sorted(
+                (r for r in evaluations if r.kalman_zscore is not None),
+                key=lambda r: float(r.kalman_zscore),  # type: ignore[arg-type]
+            )[:3]
+            if ranked:
+                lowest_summary = ", ".join(f"{r.symbol}={r.kalman_zscore:.2f}" for r in ranked)
+                logger.info("Lowest Z-scores [%s]: %s", self.config.timeframe, lowest_summary)
 
         return ScanSummary(
             scanned_at_utc=ref_utc,
@@ -1033,6 +1410,7 @@ class SignalScanner:
             triggered_signals=tuple(triggered),
             suppressed_cooldown=tuple(suppressed),
             errors=tuple(errors),
+            evaluations=tuple(evaluations),
         )
 
     def _check_equity_market_open(self, date_et: date) -> bool | None:
@@ -1099,6 +1477,19 @@ class SignalScanner:
             watchlist=self.config.watchlist,
             timeframe=self.config.timeframe,
             entry_zscore=self.config.entry_zscore,
+        )
+        self._emit_audit_record(
+            HeartbeatAuditRecord(
+                checked_at_utc=report.checked_at_utc,
+                healthy=report.healthy,
+                token_status=report.token_status,
+                spy_price=report.spy_price,
+                api_latency_ms=report.api_latency_ms,
+                market_open_today=report.market_open_today,
+                timeframe=self.config.timeframe,
+                dry_run=self.config.dry_run,
+                error_message=report.error_message,
+            )
         )
         return report
 
@@ -1297,25 +1688,52 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Evaluate models and log alerts without sending Discord webhooks or updating cooldown",
     )
+    parser.add_argument(
+        "--log-dir",
+        default=str(DEFAULT_LOG_DIR),
+        help="Directory for rotating text log and JSONL audit log (default: logs)",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Minimum logging severity for console and text log file (default: INFO)",
+    )
+    parser.add_argument(
+        "--log-retention-days",
+        type=int,
+        default=30,
+        help="Number of daily rotated text log backups to keep (default: 30)",
+    )
+    parser.add_argument(
+        "--no-file-log",
+        action="store_true",
+        help="Disable writing logs/signal_scanner.log and logs/scanner_evaluations.jsonl",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Initialize Schwab client, Discord notifier, and run the alert-only scanner."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
     args = parse_args(argv)
+    log_dir = Path(args.log_dir)
+    configure_scanner_logging(
+        log_dir=log_dir,
+        log_level=args.log_level,
+        retention_days=args.log_retention_days,
+        enable_file_log=not args.no_file_log,
+    )
 
     try:
         webhook_url = load_discord_webhook_url(required=not args.dry_run)
         client = create_schwab_client()
     except (ConfigurationError, AuthenticationError, NetworkConnectionError) as exc:
         logger.error("Startup failed: %s", exc)
+        close_scanner_logging_handlers()
         raise SystemExit(1) from exc
 
     data_dir = Path(args.data_dir)
+    audit_log_path = None if args.no_file_log else log_dir / DEFAULT_AUDIT_LOG_NAME
     config = ScannerConfig(
         watchlist=normalize_symbols(args.symbols),
         regime_symbol=args.regime_symbol.strip().upper(),
@@ -1330,6 +1748,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         cooldown_state_path=data_dir / "alert_cooldowns.json",
         settle_delay_seconds=args.settle_seconds,
         dry_run=args.dry_run,
+        audit_log_path=audit_log_path,
     )
 
     store = MarketDataStore(data_dir=config.data_dir, file_format=config.file_format)
@@ -1357,6 +1776,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         scanner.run_forever()
     finally:
         notifier.close()
+        close_scanner_logging_handlers()
 
 
 if __name__ == "__main__":

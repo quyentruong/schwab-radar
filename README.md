@@ -15,8 +15,11 @@ schwab-radar/
 ├── data_loader.py        # Kết nối Schwab API, tải lịch sử tăng tiến & lưu cache OHLCV
 ├── backtest_engine.py    # Mô hình HMM + Kalman nhân quả, mô phỏng A/B backtest & vẽ biểu đồ
 ├── signal_scanner.py     # Live scanner theo giờ ET (heartbeat 09:25 ET + đóng nến) -> Discord
+├── scanner_logging.py    # Logging xoay vòng hàng ngày + structured JSONL audit telemetry
+├── analyze_logs.py       # CLI phân tích log đánh giá chiến lược, near-miss & forward return
 ├── tests/                # Bộ unit test (pytest)
 ├── data/                 # Cache OHLCV (.parquet/.csv) và alert_cooldowns.json (gitignore)
+├── logs/                 # signal_scanner.log & scanner_evaluations.jsonl (gitignore)
 ├── outputs/              # Biểu đồ backtest PNG (gitignore)
 ├── .env.example          # Mẫu cấu hình biến môi trường
 ├── requirements.txt      # Danh sách thư viện Python
@@ -185,6 +188,29 @@ Ví dụ chạy khung `15m` cho watchlist tùy chỉnh và bật cảnh báo tho
 | `--run-once` | `False` | Chạy 1 lần rồi thoát |
 | `--test-heartbeat` | `False` | Chạy kiểm tra heartbeat rồi thoát |
 | `--dry-run` | `False` | Đánh giá model và log, không gửi Discord / không lưu cooldown |
+| `--log-dir` | `logs` | Thư mục lưu `signal_scanner.log` và `scanner_evaluations.jsonl` |
+| `--log-level` | `INFO` | Mức log tối thiểu (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `--log-retention-days` | `30` | Số ngày lưu trữ file text log xoay vòng |
+| `--no-file-log` | `False` | Chỉ in log ra console, không ghi file `.log` và `.jsonl` |
+
+*(Cơ chế tự động: khi watchlist `<= 15` mã, từng mã đều log `INFO`; khi `> 15` mã, các mã `NO_SIGNAL` tự động hạ xuống `DEBUG` và chỉ in `INFO` cho các tín hiệu/chặn/cooldown cùng Top 3 mã `Z-score` thấp nhất.)*
+
+---
+
+### Bước 4: Phân tích hành vi & hiệu chỉnh chiến lược (`analyze_logs.py`)
+
+Mỗi chu kỳ quét của `signal_scanner.py` đều ghi đầy đủ trạng thái Tier 1 HMM, Tier 2 Kalman (`kalman_zscore`, `kalman_trend`, `trend_deviation_pct`), độ trễ nến (`bar_lag_seconds`) và `decision` cho từng mã vào `logs/scanner_evaluations.jsonl`.
+
+```bash
+# Tổng hợp quyết định, độ trễ dữ liệu và danh sách near-miss (mặc định bỏ qua dry-run)
+.venv/bin/python analyze_logs.py
+
+# So sánh song song hai mã (vd. QQQI vs QNDX) và đo forward return từ cache parquet
+.venv/bin/python analyze_logs.py --compare QQQI QNDX --with-outcomes
+
+# Bao gồm cả các lần chạy --dry-run trong phạm vi ngày cụ thể
+.venv/bin/python analyze_logs.py --include-dry-run --from-date 2026-12-16
+```
 
 ---
 

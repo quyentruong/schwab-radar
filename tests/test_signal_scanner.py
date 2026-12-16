@@ -530,3 +530,76 @@ def test_scanner_defaults_respect_env_watchlist(monkeypatch: pytest.MonkeyPatch)
 )
 def test_coerce_optional_float_edge_cases(raw_value: object, expected: float | None) -> None:
     assert ss._coerce_optional_float(raw_value) == expected
+
+
+def test_scanner_writes_jsonl_audit_and_auto_switches_verbosity(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import scanner_logging as sl
+
+    spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
+    flat_df = spy_df.copy()  # flat steady climb -> NO_SIGNAL
+    last_bar_close_utc = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
+
+    # Create 16 watchlist symbols (>15 threshold) so NO_SIGNAL auto-drops to DEBUG
+    extra_syms = [f"SYM{i:02d}" for i in range(1, 15)]
+    watchlist = ("NVDA", "MISSING", *extra_syms)
+    history: dict[str, dict[str, pd.DataFrame]] = {
+        "SPY": {"1h": spy_df},
+        "NVDA": {"1h": dip_df},
+    }
+    for sym in extra_syms:
+        history[sym] = {"1h": flat_df}
+
+    loader = MagicMock()
+    loader.update_watchlist_history.return_value = history
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [505.0, 93.25], "net_percent_change": [0.4, -3.5]},
+        index=pd.Index(["SPY", "NVDA"], name="symbol"),
+    )
+
+    session = MagicMock()
+    session.post.return_value = _make_response(204)
+    notifier = ss.DiscordNotifier(
+        webhook_url="https://discord.com/api/webhooks/123/abc",
+        session=session,
+    )
+    audit_path = tmp_path / "scanner_evaluations.jsonl"
+    cfg = ss.ScannerConfig(
+        watchlist=watchlist,
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_hours=4.0,
+        cooldown_state_path=tmp_path / "cooldowns.json",
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        audit_log_path=audit_path,
+    )
+    scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier)
+
+    with caplog.at_level(logging.INFO, logger=ss.__name__):
+        summary = scanner.run_scan_cycle(now_utc=last_bar_close_utc)
+
+    assert len(summary.evaluations) == len(watchlist)
+    assert audit_path.exists()
+    df = pd.read_json(audit_path, lines=True)
+    assert len(df) == len(watchlist)
+    decisions = dict(zip(df["symbol"], df["decision"]))
+    assert decisions["NVDA"] == sl.DECISION_BUY_SENT
+    assert decisions["MISSING"] == sl.DECISION_MISSING_DATA
+    assert decisions["SYM01"] == sl.DECISION_NO_SIGNAL
+
+    # Auto-verbosity (>15 symbols): NVDA (BUY_SENT) and Lowest Z-scores summary are INFO,
+    # while SYM01 (NO_SIGNAL) was dropped to DEBUG and suppressed at INFO level.
+    assert "decision=BUY_SENT" in caplog.text
+    assert "Lowest Z-scores [1h]:" in caplog.text
+    assert "[1h] SYM01 @" not in caplog.text
+
+    # Heartbeat also writes a structured audit record
+    loader.get_equity_market_hours.return_value = True
+    scanner.run_heartbeat(now_utc=last_bar_close_utc)
+    lines = audit_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == len(watchlist) + 1
+    assert json.loads(lines[-1])["event_type"] == "heartbeat"
