@@ -85,29 +85,37 @@ Chạy script sau để tải dữ liệu lịch sử (`1d` và `1h`) cho watchl
 ---
 
 ### Bước 2: Chạy A/B Backtest (`backtest_engine.py`)
-Chạy backtest trên dữ liệu đã lưu trong `data/` (mặc định dùng `NVDA` khung `1d` và đối chiếu regime với `SPY`):
+Chạy backtest trên dữ liệu đã lưu trong `data/`. Nếu không truyền `--symbol` hoặc `--symbols`, script sẽ tự động đọc `DEFAULT_WATCHLIST` từ `.env` (mặc định `SPY,QQQ,NVDA,AAPL,MSFT`) và đối chiếu regime với `SPY`:
 
 ```bash
+# Chạy A/B backtest cho toàn bộ DEFAULT_WATCHLIST (mặc định khung 1d)
+.venv/bin/python backtest_engine.py
+
+# Hoặc chạy riêng một mã (ví dụ NVDA)
 .venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1d
 ```
 
 Một số ví dụ khác:
 
 ```bash
-# Backtest khung 1h với rolling HMM window và tự thoát lệnh khi vào Crash Regime (State 2)
-.venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1h --window-type rolling --rolling-window 504 --exit-on-crash
+# Chạy nhiều mã tùy chọn (cách nhau bởi dấu cách hoặc dấu phẩy) khung 1h với rolling HMM window
+.venv/bin/python backtest_engine.py --symbols QQQ NVDA --timeframe 1h --window-type rolling --rolling-window 504 --exit-on-crash
+
+# Hoặc truyền --symbols dạng dấu phẩy và xuất các biểu đồ vào thư mục riêng
+.venv/bin/python backtest_engine.py --symbols QQQ,NVDA,AAPL --timeframe 1d --output outputs/custom_run/
 
 # Chạy cho QQQ với ngưỡng Kalman tùy chỉnh và xuất file ảnh riêng
 .venv/bin/python backtest_engine.py --symbol QQQ --timeframe 1d --entry-z -1.8 --exit-z 0.8 --output outputs/qqq_custom.png
 ```
 
-Script sẽ in bảng so sánh hiệu suất **Scenario A (Kalman Only)**, **Scenario B (SPY HMM + Kalman)** và **Buy & Hold** trên cùng tập out-of-sample, đồng thời lưu biểu đồ PNG vào `outputs/`.
+Script sẽ in bảng so sánh hiệu suất **Scenario A (Kalman Only)**, **Scenario B (SPY HMM + Kalman)** và **Buy & Hold** cho từng mã (kèm bảng tổng hợp `WATCHLIST SUMMARY` nếu chạy nhiều mã) trên cùng tập out-of-sample, đồng thời lưu biểu đồ PNG vào `outputs/`.
 
 #### Các tham số chính của `backtest_engine.py`
 
 | Tham số | Mặc định | Mô tả |
 | --- | --- | --- |
-| `--symbol` | `NVDA` | Mã cổ phiếu mục tiêu cần backtest |
+| `--symbol` | `None` | Mã cổ phiếu đơn lẻ cần backtest (không dùng chung với `--symbols`) |
+| `--symbols` | `DEFAULT_WATCHLIST` | Danh sách nhiều mã cần backtest, tách bằng dấu cách hoặc dấu phẩy (vd: `--symbols QQQ NVDA` hoặc `--symbols QQQ,NVDA`) |
 | `--regime-symbol` | `SPY` | Mã đại diện thị trường dùng cho Tier 1 HMM |
 | `--timeframe` | `1d` | Khung thời gian (`1d`, `1h`) |
 | `--data-dir` | `data` | Thư mục chứa cache OHLCV |
@@ -120,7 +128,7 @@ Script sẽ in bảng so sánh hiệu suất **Scenario A (Kalman Only)**, **Sce
 | `--exit-z` | `1.0` | Ngưỡng Kalman Z-score đóng vị thế |
 | `--slippage-bps` | `5.0` | Trượt giá mỗi chiều theo bps (`5.0` = `0.05%`) |
 | `--exit-on-crash` | `False` | Đóng vị thế Long đang mở ở Scenario B nếu HMM vào State 2 |
-| `--output` | `None` | Đường dẫn file ảnh PNG tùy chọn |
+| `--output` | `None` | Đường dẫn file ảnh PNG hoặc thư mục xuất ảnh khi chạy nhiều mã (mặc định lưu `outputs/backtest_<SYMBOL>_<TF>.png`) |
 | `--show` | `False` | Mở cửa sổ hiển thị biểu đồ tương tác |
 
 ---

@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 import backtest_engine as be
+from data_loader import MarketDataStore
 
 
 def _make_ohlcv(closes: np.ndarray, opens: np.ndarray | None = None, start: str = "2023-01-02") -> pd.DataFrame:
@@ -316,3 +317,103 @@ def test_resolve_hmm_min_train_bars_adapts_safely() -> None:
     assert be.resolve_hmm_min_train_bars(252, total_bars=150, vol_window=20, min_eval_bars=1) == 128
     with pytest.raises(ValueError, match="Insufficient bars"):
         be.resolve_hmm_min_train_bars(252, total_bars=40, vol_window=20, min_eval_bars=1)
+
+
+def test_resolve_target_symbols_and_cli_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI symbol resolution supports --symbol, --symbols, and DEFAULT_WATCHLIST."""
+    assert be.resolve_target_symbols(symbol=" nvda ") == ("NVDA",)
+    assert be.resolve_target_symbols(symbols=["qqq", "NVDA", "qqq"]) == ("QQQ", "NVDA")
+    assert be.resolve_target_symbols(symbols=["qqq,nvda", "AAPL"]) == ("QQQ", "NVDA", "AAPL")
+
+    with pytest.raises(ValueError, match="cannot be empty"):
+        be.resolve_target_symbols(symbols=[" , "])
+
+    with pytest.raises(ValueError, match="not both"):
+        be.resolve_target_symbols(symbol="NVDA", symbols=["QQQ"])
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("DEFAULT_WATCHLIST=SPY,TSLA,AMD\n", encoding="utf-8")
+    assert be.resolve_target_symbols(env_path=env_file) == ("SPY", "TSLA", "AMD")
+
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "SPY,META")
+    args = be.parse_args([])
+    assert args.symbol is None
+    assert args.symbols is None
+    assert be.resolve_target_symbols(symbol=args.symbol, symbols=args.symbols) == ("SPY", "META")
+
+    with pytest.raises(SystemExit):
+        be.parse_args(["--symbol", "NVDA", "--symbols", "QQQ"])
+
+
+def test_resolve_plot_output_path(tmp_path: Path) -> None:
+    """Multi-symbol custom --output paths avoid overwriting earlier charts."""
+    assert be._resolve_plot_output_path(None, "NVDA", "1d", multi_symbol=True) is None
+    assert be._resolve_plot_output_path("outputs/one.png", "NVDA", "1d", multi_symbol=False) == "outputs/one.png"
+
+    per_sym = be._resolve_plot_output_path(str(tmp_path / "custom.png"), "QQQ", "1d", multi_symbol=True)
+    assert per_sym == tmp_path / "custom_QQQ.png"
+
+    out_dir = tmp_path / "charts"
+    out_dir.mkdir()
+    dir_path = be._resolve_plot_output_path(str(out_dir), "AAPL", "1h", multi_symbol=True)
+    assert dir_path == out_dir / "backtest_AAPL_1h.png"
+
+
+def test_main_runs_default_watchlist_and_prints_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Running main() without --symbol/--symbols backtests DEFAULT_WATCHLIST end-to-end."""
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "outputs"
+    out_dir.mkdir()
+
+    spy_df, qqq_df = _generate_three_regime_prices(seed=23)
+    store = MarketDataStore(data_dir=data_dir, file_format="csv")
+    store.save("SPY", "1d", spy_df)
+    store.save("QQQ", "1d", qqq_df)
+
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "SPY,QQQ")
+    be.main(
+        [
+            "--data-dir",
+            str(data_dir),
+            "--format",
+            "csv",
+            "--min-train-bars",
+            "120",
+            "--retrain-interval",
+            "20",
+            "--output",
+            str(out_dir),
+        ]
+    )
+
+    stdout = capsys.readouterr().out
+    assert "WATCHLIST SUMMARY (2 symbols | Timeframe: 1d)" in stdout
+    assert (out_dir / "backtest_SPY_1d.png").exists()
+    assert (out_dir / "backtest_QQQ_1d.png").exists()
+
+    # Partial failure in multi-symbol run still completes valid symbols before exiting non-zero.
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "QQQ,MISSING")
+    with pytest.raises(SystemExit, match="MISSING"):
+        be.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--format",
+                "csv",
+                "--min-train-bars",
+                "120",
+                "--retrain-interval",
+                "20",
+                "--output",
+                str(out_dir),
+            ]
+        )
+    partial_out = capsys.readouterr().out
+    assert "Target: QQQ" in partial_out

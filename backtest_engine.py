@@ -28,7 +28,13 @@ import numpy as np
 import pandas as pd
 from hmmlearn.hmm import GaussianHMM
 
-from data_loader import DEFAULT_DATA_DIR, MarketDataStore
+from data_loader import (
+    DEFAULT_DATA_DIR,
+    MarketDataStore,
+    load_default_watchlist,
+    normalize_symbols,
+    parse_watchlist,
+)
 
 # Use non-interactive backend by default so plots render cleanly in headless runs.
 matplotlib.use("Agg")
@@ -866,6 +872,12 @@ def run_ab_comparison(
 # ---------------------------------------------------------------------------
 
 
+def _count_blocked_buys(result: ABComparisonResult) -> int:
+    """Count Scenario B buy signals blocked by Tier 1 HMM Regime 2."""
+    signals = result.scenario_b.signals
+    return int((signals["action"] == "BLOCKED_BUY").sum()) if not signals.empty else 0
+
+
 def format_ab_report(result: ABComparisonResult) -> str:
     """Format A/B testing metrics comparison table for terminal output."""
     cfg = result.config
@@ -910,11 +922,7 @@ def format_ab_report(result: ABComparisonResult) -> str:
             f"{m['exposure_pct']:>9.1f}%"
         )
 
-    blocked_count = (
-        int((result.scenario_b.signals["action"] == "BLOCKED_BUY").sum())
-        if not result.scenario_b.signals.empty
-        else 0
-    )
+    blocked_count = _count_blocked_buys(result)
     lines.append("-" * 94)
     lines.append(
         f"Initial Capital: ${cfg.initial_capital:,.2f} | "
@@ -922,6 +930,40 @@ def format_ab_report(result: ABComparisonResult) -> str:
         f"Final B: ${result.scenario_b.metrics['final_equity']:,.2f} | "
         f"Blocked Buys by HMM State 2: {blocked_count}"
     )
+    lines.append("=" * 94)
+    return "\n".join(lines)
+
+
+def format_watchlist_summary(results: Sequence[ABComparisonResult]) -> str:
+    """Format a compact cross-symbol summary table for multi-symbol backtests."""
+    if not results:
+        return ""
+
+    tf = results[0].config.timeframe
+    header = (
+        f"\n{'=' * 94}\n"
+        f"WATCHLIST SUMMARY ({len(results)} symbols | Timeframe: {tf})\n"
+        f"{'-' * 94}\n"
+        f"{'Symbol':<8} {'A Ret':>10} {'B Ret':>10} {'B&H Ret':>10} "
+        f"{'A Sharpe':>9} {'B Sharpe':>9} {'B MaxDD':>10} {'Blocked':>9}\n"
+        f"{'-' * 94}"
+    )
+    lines = [header]
+    for res in results:
+        ma = res.scenario_a.metrics
+        mb = res.scenario_b.metrics
+        mh = res.buy_and_hold.metrics
+        blocked_count = _count_blocked_buys(res)
+        lines.append(
+            f"{res.config.target_symbol:<8} "
+            f"{ma['total_return_pct']:>9.2f}% "
+            f"{mb['total_return_pct']:>9.2f}% "
+            f"{mh['total_return_pct']:>9.2f}% "
+            f"{ma['sharpe_ratio']:>9.2f} "
+            f"{mb['sharpe_ratio']:>9.2f} "
+            f"{mb['max_drawdown_pct']:>9.2f}% "
+            f"{blocked_count:>9d}"
+        )
     lines.append("=" * 94)
     return "\n".join(lines)
 
@@ -1141,39 +1183,52 @@ def plot_backtest_results(
 # ---------------------------------------------------------------------------
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for running the 2-tier causal backtest."""
-    parser = argparse.ArgumentParser(
-        description="Two-tier causal backtest engine (SPY HMM Regime Filter + Kalman Filter)."
-    )
-    parser.add_argument("--symbol", default="NVDA", help="Target symbol to backtest (default: NVDA)")
-    parser.add_argument("--regime-symbol", default="SPY", help="Market regime symbol (default: SPY)")
-    parser.add_argument("--timeframe", default="1d", choices=("1d", "1h"), help="Bar timeframe")
-    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Cached data directory")
-    parser.add_argument("--format", default="parquet", choices=("parquet", "csv"), help="Cache file format")
-    parser.add_argument("--window-type", default="expanding", choices=("expanding", "rolling"), help="HMM fit window mode")
-    parser.add_argument("--rolling-window", type=int, default=504, help="HMM rolling window size")
-    parser.add_argument("--min-train-bars", type=int, default=252, help="Minimum bars before first HMM fit")
-    parser.add_argument("--retrain-interval", type=int, default=21, help="Bars between HMM refits")
-    parser.add_argument("--entry-z", type=float, default=-1.5, help="Kalman Z-score long entry threshold")
-    parser.add_argument("--exit-z", type=float, default=1.0, help="Kalman Z-score exit threshold")
-    parser.add_argument("--slippage-bps", type=float, default=5.0, help="One-way slippage in bps (default: 5.0 = 0.05%%)")
-    parser.add_argument("--exit-on-crash", action="store_true", help="Force exit open long in Scenario B if HMM hits State 2")
-    parser.add_argument("--output", default=None, help="Optional custom output PNG path")
-    parser.add_argument("--show", action="store_true", help="Display plot interactively")
-    return parser.parse_args(argv)
+def resolve_target_symbols(
+    symbol: str | None = None,
+    symbols: Sequence[str] | None = None,
+    env_path: str | Path | None = None,
+) -> tuple[str, ...]:
+    """Resolve backtest target symbols from CLI options or ``DEFAULT_WATCHLIST``."""
+    if symbol is not None and symbols is not None:
+        raise ValueError("Specify either 'symbol' or 'symbols', not both.")
+
+    if symbol is not None:
+        normalized = normalize_symbols([symbol])
+        if not normalized:
+            raise ValueError("Target --symbol cannot be empty.")
+        return normalized
+
+    if symbols is not None:
+        normalized = parse_watchlist(" ".join(symbols), fallback=())
+        if not normalized:
+            raise ValueError("Target --symbols cannot be empty.")
+        return normalized
+
+    return load_default_watchlist(env_path=env_path)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Run A/B backtest comparison and export visualization."""
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
-    args = parse_args(argv)
+def _resolve_plot_output_path(
+    output_arg: str | None,
+    symbol: str,
+    timeframe: str,
+    multi_symbol: bool,
+) -> str | Path | None:
+    """Resolve per-symbol PNG output path without overwriting in multi-symbol runs."""
+    if output_arg is None or not multi_symbol:
+        return output_arg
 
-    config = BacktestConfig(
-        target_symbol=args.symbol.strip().upper(),
+    path = Path(output_arg)
+    if path.is_dir() or output_arg.endswith(("/", "\\")):
+        return path / f"backtest_{symbol}_{timeframe}.png"
+
+    suffix = path.suffix or ".png"
+    return path.with_name(f"{path.stem}_{symbol}{suffix}")
+
+
+def _build_backtest_config(args: argparse.Namespace, symbol: str) -> BacktestConfig:
+    """Construct a ``BacktestConfig`` for a single target symbol from parsed CLI args."""
+    return BacktestConfig(
+        target_symbol=symbol,
         regime_symbol=args.regime_symbol.strip().upper(),
         timeframe=args.timeframe,
         data_dir=args.data_dir,
@@ -1188,11 +1243,83 @@ def main(argv: Sequence[str] | None = None) -> None:
         exit_on_crash_regime=args.exit_on_crash,
     )
 
-    result = run_ab_comparison(config)
-    print(format_ab_report(result))
 
-    plot_path = plot_backtest_results(result, output_path=args.output, show=args.show)
-    print(f"\nSaved backtest chart -> {plot_path}")
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for running the 2-tier causal backtest."""
+    parser = argparse.ArgumentParser(
+        description="Two-tier causal backtest engine (SPY HMM Regime Filter + Kalman Filter)."
+    )
+    default_watchlist = " ".join(load_default_watchlist())
+    symbol_group = parser.add_mutually_exclusive_group()
+    symbol_group.add_argument(
+        "--symbol",
+        default=None,
+        help="Single target symbol to backtest (default: run DEFAULT_WATCHLIST)",
+    )
+    symbol_group.add_argument(
+        "--symbols",
+        nargs="+",
+        default=None,
+        help=f"Target symbols to backtest (default from DEFAULT_WATCHLIST env: {default_watchlist})",
+    )
+    parser.add_argument("--regime-symbol", default="SPY", help="Market regime symbol (default: SPY)")
+    parser.add_argument("--timeframe", default="1d", choices=("1d", "1h"), help="Bar timeframe")
+    parser.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Cached data directory")
+    parser.add_argument("--format", default="parquet", choices=("parquet", "csv"), help="Cache file format")
+    parser.add_argument("--window-type", default="expanding", choices=("expanding", "rolling"), help="HMM fit window mode")
+    parser.add_argument("--rolling-window", type=int, default=504, help="HMM rolling window size")
+    parser.add_argument("--min-train-bars", type=int, default=252, help="Minimum bars before first HMM fit")
+    parser.add_argument("--retrain-interval", type=int, default=21, help="Bars between HMM refits")
+    parser.add_argument("--entry-z", type=float, default=-1.5, help="Kalman Z-score long entry threshold")
+    parser.add_argument("--exit-z", type=float, default=1.0, help="Kalman Z-score exit threshold")
+    parser.add_argument("--slippage-bps", type=float, default=5.0, help="One-way slippage in bps (default: 5.0 = 0.05%%)")
+    parser.add_argument("--exit-on-crash", action="store_true", help="Force exit open long in Scenario B if HMM hits State 2")
+    parser.add_argument("--output", default=None, help="Optional custom output PNG path (or directory in multi-symbol runs)")
+    parser.add_argument("--show", action="store_true", help="Display plot interactively")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run A/B backtest comparison and export visualization."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+    )
+    args = parse_args(argv)
+    target_symbols = resolve_target_symbols(symbol=args.symbol, symbols=args.symbols)
+    multi_symbol = len(target_symbols) > 1
+
+    results: list[ABComparisonResult] = []
+    failed_symbols: list[tuple[str, Exception]] = []
+
+    for sym in target_symbols:
+        config = _build_backtest_config(args, sym)
+        try:
+            result = run_ab_comparison(config)
+        except (FileNotFoundError, ValueError) as exc:
+            if not multi_symbol:
+                raise
+            logger.error("Backtest failed for %s [%s]: %s", sym, config.timeframe, exc)
+            failed_symbols.append((sym, exc))
+            continue
+
+        results.append(result)
+        print(format_ab_report(result))
+        out_path = _resolve_plot_output_path(
+            args.output,
+            symbol=sym,
+            timeframe=config.timeframe,
+            multi_symbol=multi_symbol,
+        )
+        plot_path = plot_backtest_results(result, output_path=out_path, show=args.show)
+        print(f"\nSaved backtest chart -> {plot_path}")
+
+    if multi_symbol and results:
+        print(format_watchlist_summary(results))
+
+    if failed_symbols:
+        failed_list = ", ".join(sym for sym, _ in failed_symbols)
+        raise SystemExit(f"Backtest failed for symbol(s): {failed_list}")
 
 
 if __name__ == "__main__":
