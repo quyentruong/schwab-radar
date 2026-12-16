@@ -1,0 +1,373 @@
+"""Unit tests for data_loader.py using mocked schwabdev responses."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import requests
+
+import data_loader as dl
+
+
+def _make_response(status_code: int = 200, json_data: dict | None = None, text: str = "", headers: dict | None = None) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text
+    resp.headers = headers or {}
+    if json_data is not None:
+        resp.json.return_value = json_data
+    else:
+        resp.json.side_effect = ValueError("No JSON")
+    return resp
+
+
+def _epoch_ms(iso_str: str) -> int:
+    return int(datetime.fromisoformat(iso_str).astimezone(timezone.utc).timestamp() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# Configuration Tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_config_from_env_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("APP_KEY", raising=False)
+    monkeypatch.delenv("APP_SECRET", raising=False)
+    monkeypatch.delenv("CALLBACK_URL", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APP_KEY=test_key_123\nAPP_SECRET=test_secret_456\nCALLBACK_URL=https://127.0.0.1:8182\n",
+        encoding="utf-8",
+    )
+
+    cfg = dl.load_config_from_env(env_file)
+    assert cfg.app_key == "test_key_123"
+    assert cfg.app_secret == "test_secret_456"
+    assert cfg.callback_url == "https://127.0.0.1:8182"
+
+
+def test_load_config_from_env_missing_keys_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("APP_KEY", raising=False)
+    monkeypatch.delenv("APP_SECRET", raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_KEY=your_schwab_app_key_here\n", encoding="utf-8")
+
+    with pytest.raises(dl.ConfigurationError):
+        dl.load_config_from_env(env_file)
+
+
+# ---------------------------------------------------------------------------
+# Resampling & Storage Tests
+# ---------------------------------------------------------------------------
+
+
+def test_resample_30m_to_1h_rth_alignment() -> None:
+    # 2026-01-05 is standard time (EST = UTC-5)
+    # 09:30 ET = 14:30 UTC, 10:00 ET = 15:00 UTC, 08:30 ET = 13:30 UTC (pre-market)
+    rows = [
+        {"timestamp": "2026-01-05T13:30:00Z", "open": 95.0, "high": 96.0, "low": 94.0, "close": 95.5, "volume": 50},
+        {"timestamp": "2026-01-05T14:30:00Z", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000},
+        {"timestamp": "2026-01-05T15:00:00Z", "open": 101.0, "high": 105.0, "low": 100.5, "close": 104.0, "volume": 1500},
+        {"timestamp": "2026-01-05T15:30:00Z", "open": 104.0, "high": 106.0, "low": 103.0, "close": 105.0, "volume": 800},
+    ]
+    df_30m = pd.DataFrame(rows)
+    df_30m["timestamp"] = pd.to_datetime(df_30m["timestamp"], utc=True)
+    df_30m = df_30m.set_index("timestamp")
+
+    df_1h = dl.resample_30m_to_1h(df_30m, extended_hours=False)
+    assert len(df_1h) == 2
+
+    # First bar: 09:30 ET (14:30 UTC) combines 09:30 + 10:00 ET
+    first_bar = df_1h.iloc[0]
+    assert df_1h.index[0] == pd.Timestamp("2026-01-05T14:30:00Z")
+    assert first_bar["open"] == 100.0
+    assert first_bar["high"] == 105.0
+    assert first_bar["low"] == 99.0
+    assert first_bar["close"] == 104.0
+    assert first_bar["volume"] == 2500
+
+    # With extended_hours=True, 08:30 ET bar is preserved
+    df_1h_ext = dl.resample_30m_to_1h(df_30m, extended_hours=True)
+    assert len(df_1h_ext) == 3
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "csv"])
+def test_store_save_load_and_merge(tmp_path: Path, file_format: str) -> None:
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format=file_format)
+
+    df_old = pd.DataFrame(
+        {
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000, 1200],
+        },
+        index=pd.to_datetime(["2026-01-02T05:00:00Z", "2026-01-03T05:00:00Z"], utc=True),
+    )
+    df_new = pd.DataFrame(
+        {
+            "open": [101.0, 103.0],
+            "high": [104.0, 105.0],
+            "low": [100.0, 102.5],
+            "close": [103.5, 104.5],
+            "volume": [1500, 2000],
+        },
+        index=pd.to_datetime(["2026-01-03T05:00:00Z", "2026-01-04T05:00:00Z"], utc=True),
+    )
+
+    merged = store.merge_ohlcv(df_old, df_new)
+    saved_path = store.save("spy", "1d", merged)
+    assert saved_path.exists()
+    assert saved_path.name == f"SPY_1d.{file_format}"
+
+    loaded = store.load("SPY", "1d")
+    assert loaded is not None
+    assert len(loaded) == 3
+    # Overlapping candle 2026-01-03 must keep latest close (103.5)
+    assert loaded.loc[pd.Timestamp("2026-01-03T05:00:00Z"), "close"] == 103.5
+
+
+# ---------------------------------------------------------------------------
+# SchwabDataLoader Historical, Incremental & Quotes Tests
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_1h_chunks_into_30_day_windows(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.price_history.return_value = _make_response(
+        200,
+        {
+            "candles": [
+                {
+                    "datetime": _epoch_ms("2026-10-01T13:30:00Z"),
+                    "open": 500.0,
+                    "high": 502.0,
+                    "low": 499.0,
+                    "close": 501.0,
+                    "volume": 10000,
+                }
+            ]
+        },
+    )
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="csv")
+    loader = dl.SchwabDataLoader(client=mock_client, store=store, request_delay=0.0)
+
+    start = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    end = start + timedelta(days=75)
+    df = loader.fetch_historical_ohlcv("SPY", timeframe="1h", start_dt=start, end_dt=end)
+
+    # 75 days / 30 days = 3 chunk calls
+    assert mock_client.price_history.call_count == 3
+    for call in mock_client.price_history.call_args_list:
+        assert call.kwargs["frequencyType"] == "minute"
+        assert call.kwargs["frequency"] == 30
+    assert not df.empty
+
+
+def test_incremental_update_fetches_only_recent_delta(tmp_path: Path) -> None:
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    cached_ts = pd.Timestamp.now(tz="UTC").floor("D") - timedelta(days=5)
+    existing_df = pd.DataFrame(
+        {
+            "open": [400.0],
+            "high": [405.0],
+            "low": [399.0],
+            "close": [404.0],
+            "volume": [50000],
+        },
+        index=pd.DatetimeIndex([cached_ts], tz="UTC", name="timestamp"),
+    )
+    store.save("NVDA", "1d", existing_df)
+
+    newer_ts_ms = int((cached_ts + timedelta(days=1)).timestamp() * 1000)
+    mock_client = MagicMock()
+    mock_client.price_history.return_value = _make_response(
+        200,
+        {
+            "candles": [
+                {
+                    "datetime": newer_ts_ms,
+                    "open": 405.0,
+                    "high": 410.0,
+                    "low": 404.0,
+                    "close": 409.0,
+                    "volume": 60000,
+                }
+            ]
+        },
+    )
+
+    loader = dl.SchwabDataLoader(client=mock_client, store=store, request_delay=0.0)
+    updated = loader.update_symbol_history("NVDA", timeframe="1d")
+
+    assert len(updated) == 2
+    call_kwargs = mock_client.price_history.call_args.kwargs
+    expected_min_start_ms = int((cached_ts - timedelta(days=2)).timestamp() * 1000)
+    assert call_kwargs["startDate"] == expected_min_start_ms
+
+
+def test_get_realtime_quotes_batch(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.quotes.return_value = _make_response(
+        200,
+        {
+            "SPY": {
+                "quote": {
+                    "lastPrice": 590.25,
+                    "bidPrice": 590.20,
+                    "askPrice": 590.30,
+                    "mark": 590.25,
+                    "openPrice": 588.00,
+                    "highPrice": 591.00,
+                    "lowPrice": 587.50,
+                    "closePrice": 589.00,
+                    "netChange": 1.25,
+                    "netPercentChange": 0.21,
+                    "totalVolume": 35000000,
+                    "quoteTime": 1765820000000,
+                    "securityStatus": "Normal",
+                }
+            },
+            "NVDA": {
+                "quote": {
+                    "lastPrice": 140.50,
+                    "bidPrice": 140.48,
+                    "askPrice": 140.52,
+                    "totalVolume": 42000000,
+                    "quoteTime": 1765820000000,
+                    "securityStatus": "Normal",
+                }
+            },
+        },
+    )
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="csv")
+    loader = dl.SchwabDataLoader(client=mock_client, store=store, request_delay=0.0)
+
+    quotes_df = loader.get_realtime_quotes(["spy", "NVDA"])
+    mock_client.quotes.assert_called_once_with(["SPY", "NVDA"])
+    assert list(quotes_df.index) == ["SPY", "NVDA"]
+    assert quotes_df.loc["SPY", "last_price"] == 590.25
+    assert quotes_df.loc["NVDA", "total_volume"] == 42000000
+
+
+# ---------------------------------------------------------------------------
+# Exception & Retry Handling Tests
+# ---------------------------------------------------------------------------
+
+
+def test_401_raises_authentication_error_without_retry(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.quotes.return_value = _make_response(401, text="Unauthorized token")
+
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+        max_retries=3,
+        retry_backoff=0.1,
+    )
+
+    with pytest.raises(dl.AuthenticationError):
+        loader.get_realtime_quotes(["SPY"])
+    assert mock_client.quotes.call_count == 1
+
+
+def test_connection_error_retries_then_raises_network_error(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.quotes.side_effect = requests.ConnectionError("Network unreachable")
+
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+        max_retries=2,
+        retry_backoff=0.1,
+    )
+
+    with pytest.raises(dl.NetworkConnectionError):
+        loader.get_realtime_quotes(["SPY"])
+    assert mock_client.quotes.call_count == 2
+
+
+def test_429_rate_limit_retries_and_succeeds(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.quotes.side_effect = [
+        _make_response(429, text="Too many requests", headers={"Retry-After": "0.01"}),
+        _make_response(200, {"SPY": {"quote": {"lastPrice": 500.0}}}),
+    ]
+
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+        max_retries=3,
+        retry_backoff=0.1,
+    )
+
+    df = loader.get_realtime_quotes(["SPY"])
+    assert mock_client.quotes.call_count == 2
+    assert df.loc["SPY", "last_price"] == 500.0
+
+
+def test_429_clamps_extreme_or_negative_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded_sleeps: list[float] = []
+    monkeypatch.setattr(dl.time, "sleep", lambda sec: recorded_sleeps.append(sec))
+
+    mock_client = MagicMock()
+    mock_client.quotes.side_effect = [
+        _make_response(429, text="Negative", headers={"Retry-After": "-5"}),
+        _make_response(429, text="Huge", headers={"Retry-After": "9999"}),
+        _make_response(200, {"SPY": {"quote": {"lastPrice": 501.0}}}),
+    ]
+
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+        max_retries=3,
+        retry_backoff=0.1,
+    )
+    df = loader.get_realtime_quotes(["SPY"])
+    assert df.loc["SPY", "last_price"] == 501.0
+    assert recorded_sleeps == [0.0, 60.0]
+
+
+def test_ensure_utc_treats_naive_datetime_as_utc(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.price_history.return_value = _make_response(200, {"candles": []})
+
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+        request_delay=0.0,
+    )
+    naive_start = datetime(2026, 1, 2, 14, 30)
+    naive_end = datetime(2026, 1, 3, 14, 30)
+    loader.fetch_historical_ohlcv("SPY", timeframe="1d", start_dt=naive_start, end_dt=naive_end)
+
+    kwargs = mock_client.price_history.call_args.kwargs
+    assert kwargs["startDate"] == int(naive_start.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    assert kwargs["endDate"] == int(naive_end.replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def test_get_equity_market_hours(tmp_path: Path) -> None:
+    mock_client = MagicMock()
+    mock_client.market_hours.return_value = _make_response(
+        200, {"equity": {"EQ": {"isOpen": True}}}
+    )
+    loader = dl.SchwabDataLoader(
+        client=mock_client,
+        store=dl.MarketDataStore(tmp_path, "csv"),
+    )
+    assert loader.get_equity_market_hours(date(2026, 1, 5)) is True
+
+    mock_client.market_hours.return_value = _make_response(401, text="Expired")
+    with pytest.raises(dl.AuthenticationError):
+        loader.get_equity_market_hours(date(2026, 1, 5))
