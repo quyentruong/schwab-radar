@@ -177,8 +177,9 @@ if [[ "${MODE}" == "system" ]]; then
 User=${TARGET_USER}}"
   printf "%s" "${SYSTEM_UNIT_CONTENT}" > "${UNIT_PATH}"
   systemctl daemon-reload
-  systemctl enable --now "${SERVICE_NAME}.service"
-  echo "Installed & started: ${UNIT_PATH}"
+  systemctl enable "${SERVICE_NAME}.service"
+  systemctl restart "${SERVICE_NAME}.service"
+  echo "Installed & restarted: ${UNIT_PATH}"
   echo "Check status: sudo systemctl status ${SERVICE_NAME}"
   echo "Tail logs:    sudo journalctl -u ${SERVICE_NAME} -f"
 else
@@ -187,11 +188,12 @@ else
   UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}.service"
   printf "%s" "${UNIT_CONTENT}" > "${UNIT_PATH}"
   systemctl --user daemon-reload
-  systemctl --user enable --now "${SERVICE_NAME}.service"
+  systemctl --user enable "${SERVICE_NAME}.service"
+  systemctl --user restart "${SERVICE_NAME}.service"
   if command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
   fi
-  echo "Installed & started: ${UNIT_PATH}"
+  echo "Installed & restarted: ${UNIT_PATH}"
   echo "Check status: systemctl --user status ${SERVICE_NAME}"
   echo "Tail logs:    journalctl --user -u ${SERVICE_NAME} -f"
 fi
