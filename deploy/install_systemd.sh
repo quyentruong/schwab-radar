@@ -152,8 +152,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=$(systemd_quote "${PROJECT_DIR}")
-EnvironmentFile=$(systemd_quote "${ENV_FILE}")
+WorkingDirectory=${PROJECT_DIR}
+EnvironmentFile=${ENV_FILE}
 Environment=PYTHONUNBUFFERED=1
 ExecStart=${EXEC_CMD}
 Restart=on-failure
