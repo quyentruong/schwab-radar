@@ -422,3 +422,53 @@ def test_main_runs_default_watchlist_and_prints_summary(
         )
     partial_out = capsys.readouterr().out
     assert "Target: QQQ" in partial_out
+
+
+def test_hmm_sanitizes_degenerate_zero_sum_transmat_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-sum transmat_ rows after EM fit must not crash predict_proba or step()."""
+    from hmmlearn.hmm import GaussianHMM
+
+    from radar.quant.hmm import (
+        HMMRegimeFilter,
+        _has_valid_prob_matrices,
+        _sanitize_hmm_probs,
+    )
+
+    real_fit = GaussianHMM.fit
+    call_count = 0
+
+    def _degenerate_fit(
+        self: GaussianHMM, X: np.ndarray, lengths: object = None
+    ) -> GaussianHMM:
+        nonlocal call_count
+        call_count += 1
+        real_fit(self, X)
+        # Simulate hmmlearn's zero-sum outgoing row bug on both full and diag fits.
+        bad = np.asarray(self.transmat_, dtype=float).copy()
+        bad[2, :] = 0.0
+        self.transmat_ = bad
+        self.startprob_ = np.array([0.0, 0.0, 0.0], dtype=float)
+        return self
+
+    monkeypatch.setattr(GaussianHMM, "fit", _degenerate_fit)
+
+    spy_df, _ = _generate_three_regime_prices(seed=7)
+    hmm = HMMRegimeFilter(vol_window=10, min_train_bars=60, retrain_interval=20)
+    out = hmm.transform_causal(spy_df["close"].iloc[:120])
+
+    valid = out[out["regime"] >= 0]
+    assert not valid.empty
+    assert call_count >= 2  # Retried diag fallback before sanitizing
+    prob_sums = valid[["prob_calm", "prob_noisy", "prob_crash"]].sum(axis=1)
+    assert np.allclose(prob_sums.to_numpy(dtype=float), 1.0, atol=1e-6)
+
+    dummy = GaussianHMM(n_components=3)
+    dummy.startprob_ = np.array([0.0, 0.0, 0.0])
+    dummy.transmat_ = np.array([[0.8, 0.2, 0.0], [0.1, 0.9, 0.0], [0.0, 0.0, 0.0]])
+    assert _has_valid_prob_matrices(dummy) is False
+    _sanitize_hmm_probs(dummy, 3)
+    assert _has_valid_prob_matrices(dummy) is True
+    assert np.allclose(dummy.transmat_.sum(axis=1), 1.0)
+    assert np.isclose(dummy.startprob_.sum(), 1.0)

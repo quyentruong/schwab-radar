@@ -25,6 +25,39 @@ REGIME_COLORS: dict[int, str] = {
 }
 
 
+def _has_valid_prob_matrices(model: GaussianHMM) -> bool:
+    """Return True when ``startprob_`` and every ``transmat_`` row are valid distributions."""
+    startprob = np.asarray(model.startprob_, dtype=float)
+    transmat = np.asarray(model.transmat_, dtype=float)
+    if not (np.all(np.isfinite(startprob)) and np.all(np.isfinite(transmat))):
+        return False
+    if np.any(startprob < 0.0) or np.any(transmat < 0.0):
+        return False
+    if not np.isclose(float(np.sum(startprob)), 1.0, atol=1e-6):
+        return False
+    return bool(np.allclose(np.sum(transmat, axis=1), 1.0, atol=1e-6))
+
+
+def _sanitize_hmm_probs(model: GaussianHMM, n_states: int) -> None:
+    """Repair zero-sum or non-finite ``startprob_``/``transmat_`` rows causally."""
+    uniform = np.full(n_states, 1.0 / n_states, dtype=float)
+
+    raw_start = np.asarray(model.startprob_, dtype=float)
+    startprob = np.where(np.isfinite(raw_start), np.maximum(raw_start, 0.0), 0.0)
+    start_sum = float(np.sum(startprob))
+    model.startprob_ = startprob / start_sum if start_sum > 0.0 else uniform.copy()
+
+    transmat = np.asarray(model.transmat_, dtype=float)
+    clean = np.where(np.isfinite(transmat), np.maximum(transmat, 0.0), 0.0)
+    for k in range(clean.shape[0]):
+        row_sum = float(np.sum(clean[k]))
+        if row_sum <= 0.0:
+            clean[k] = uniform
+        else:
+            clean[k] = clean[k] / row_sum
+    model.transmat_ = clean
+
+
 def _logsumexp_1d(log_vals: np.ndarray) -> float:
     """Numerically stable log-sum-exp for a 1D array."""
     max_val = float(np.max(log_vals))
@@ -171,6 +204,8 @@ class HMMRegimeFilter:
 
         model: GaussianHMM | None = None
         cov_type_used = "full"
+        fallback_model: GaussianHMM | None = None
+        fallback_cov_type = "full"
         for cov_type in ("full", "diag"):
             candidate = GaussianHMM(
                 n_components=self.n_states,
@@ -182,13 +217,35 @@ class HMMRegimeFilter:
             )
             try:
                 candidate.fit(train_scaled)
-                model = candidate
-                cov_type_used = cov_type
-                break
             except (ValueError, np.linalg.LinAlgError) as exc:
                 logger.debug(
                     "GaussianHMM(%s) fit failed, retrying fallback: %s", cov_type, exc
                 )
+                continue
+
+            if _has_valid_prob_matrices(candidate):
+                model = candidate
+                cov_type_used = cov_type
+                break
+
+            logger.debug(
+                "GaussianHMM(%s) produced degenerate transition matrix (row_sums=%s); retrying fallback.",
+                cov_type,
+                np.asarray(candidate.transmat_, dtype=float).sum(axis=1),
+            )
+            if fallback_model is None:
+                fallback_model = candidate
+                fallback_cov_type = cov_type
+
+        if model is None and fallback_model is not None:
+            _sanitize_hmm_probs(fallback_model, self.n_states)
+            logger.warning(
+                "Sanitized degenerate GaussianHMM(%s) probability matrix on %d-bar training window.",
+                fallback_cov_type,
+                len(train_scaled),
+            )
+            model = fallback_model
+            cov_type_used = fallback_cov_type
 
         if model is None or model.covars_ is None:
             raise RuntimeError("Failed to fit GaussianHMM on training window.")
