@@ -8,6 +8,12 @@ from typing import Any, Sequence
 
 import discord
 
+from radar.bot.autodelete import (
+    AUTODELETE_SWEEP_INTERVAL_SECONDS,
+    AutoDeleteRule,
+    AutoDeleteSweepResult,
+    parse_iso_datetime,
+)
 from radar.bot.config import _regime_color, format_bytes_human, format_duration_compact
 from radar.bot.inspectors import (
     AuditSummary,
@@ -33,6 +39,7 @@ from radar.scanner import (
     DISCORD_COLOR_ALERT_RED,
     DISCORD_COLOR_CALM,
     DISCORD_COLOR_HEARTBEAT_OK,
+    DISCORD_COLOR_NOISY,
 )
 
 
@@ -616,6 +623,222 @@ def build_language_embed(
             inline=False,
         )
     embed.set_footer(text=t("bot.embed.lang.footer", lang=clean_lang))
+    return embed
+
+
+def build_autodelete_rule_embed(
+    *,
+    channel_id: int,
+    action: str,
+    rule: AutoDeleteRule | None,
+    missing_permissions: Sequence[str] = (),
+    sweep_interval_seconds: int = AUTODELETE_SWEEP_INTERVAL_SECONDS,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/autodelete set`` and ``/autodelete off``."""
+    clean_lang = normalize_language(lang)
+    if action == "set" and rule is not None:
+        title = t("bot.embed.autodelete.title_set", lang=clean_lang)
+        color = DISCORD_COLOR_NOISY if missing_permissions else DISCORD_COLOR_HEARTBEAT_OK
+        embed = discord.Embed(
+            title=title,
+            description=t(
+                "bot.embed.autodelete.desc_set",
+                lang=clean_lang,
+                channel=f"<#{channel_id}>",
+                duration=format_duration_compact(timedelta(seconds=rule.max_age_seconds)),
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_interval", lang=clean_lang),
+            value=f"`{format_duration_compact(timedelta(seconds=sweep_interval_seconds))}`",
+            inline=True,
+        )
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_scope", lang=clean_lang),
+            value=t("bot.embed.autodelete.scope_all_except_pinned", lang=clean_lang),
+            inline=True,
+        )
+        if missing_permissions:
+            perms_str = ", ".join(f"`{p}`" for p in missing_permissions)
+            embed.add_field(
+                name=t("bot.embed.autodelete.field_perm_warn", lang=clean_lang),
+                value=t(
+                    "bot.embed.autodelete.perm_warn_value",
+                    lang=clean_lang,
+                    perms=perms_str,
+                ),
+                inline=False,
+            )
+    elif action == "off" and rule is not None:
+        embed = discord.Embed(
+            title=t("bot.embed.autodelete.title_off", lang=clean_lang),
+            description=t(
+                "bot.embed.autodelete.desc_off",
+                lang=clean_lang,
+                channel=f"<#{channel_id}>",
+            ),
+            color=DISCORD_COLOR_CALM,
+            timestamp=datetime.now(timezone.utc),
+        )
+    else:
+        embed = discord.Embed(
+            title=t("bot.embed.autodelete.title_off", lang=clean_lang),
+            description=t(
+                "bot.embed.autodelete.desc_not_configured",
+                lang=clean_lang,
+                channel=f"<#{channel_id}>",
+            ),
+            color=DISCORD_COLOR_NOISY,
+            timestamp=datetime.now(timezone.utc),
+        )
+    embed.set_footer(text=t("bot.embed.autodelete.footer", lang=clean_lang))
+    return embed
+
+
+def build_autodelete_status_embed(
+    rules: Sequence[AutoDeleteRule],
+    *,
+    sweep_interval_seconds: int = AUTODELETE_SWEEP_INTERVAL_SECONDS,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/autodelete status``."""
+    clean_lang = normalize_language(lang)
+    embed = discord.Embed(
+        title=t("bot.embed.autodelete.title_status", lang=clean_lang, count=len(rules)),
+        color=DISCORD_COLOR_CALM if rules else DISCORD_COLOR_NOISY,
+        timestamp=datetime.now(timezone.utc),
+    )
+    if not rules:
+        embed.description = t("bot.embed.autodelete.status_empty", lang=clean_lang)
+        embed.set_footer(text=t("bot.embed.autodelete.footer", lang=clean_lang))
+        return embed
+
+    embed.description = t(
+        "bot.embed.autodelete.status_desc",
+        lang=clean_lang,
+        interval=format_duration_compact(timedelta(seconds=sweep_interval_seconds)),
+    )
+    for rule in rules[:20]:
+        age_str = format_duration_compact(timedelta(seconds=rule.max_age_seconds))
+        last_dt = parse_iso_datetime(rule.last_sweep_at_utc)
+        last_str = (
+            last_dt.astimezone(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M ET")
+            if last_dt is not None
+            else t("bot.embed.autodelete.never", lang=clean_lang)
+        )
+        state_icon = "🟢" if rule.enabled else "⏸️"
+        lines = [
+            f"{state_icon} <#{rule.channel_id}> (`{rule.channel_id}`)",
+            t(
+                "bot.embed.autodelete.status_rule_line",
+                lang=clean_lang,
+                duration=age_str,
+                last=last_str,
+                deleted=rule.total_deleted_count,
+            ),
+        ]
+        if rule.last_error:
+            safe_err = rule.last_error[:200].replace("`", "'")
+            lines.append(
+                t(
+                    "bot.embed.autodelete.status_error_line",
+                    lang=clean_lang,
+                    error=safe_err,
+                )
+            )
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_channel_rule", lang=clean_lang, channel_id=rule.channel_id),
+            value="\n".join(lines)[:1024],
+            inline=False,
+        )
+    if len(rules) > 20:
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_more", lang=clean_lang),
+            value=t("bot.embed.autodelete.more_value", lang=clean_lang, count=len(rules) - 20),
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.autodelete.footer", lang=clean_lang))
+    return embed
+
+
+def build_autodelete_sweep_embed(
+    result: AutoDeleteSweepResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/autodelete run``."""
+    clean_lang = normalize_language(lang)
+    mode = "DRY-RUN" if result.dry_run else "LIVE"
+    if result.error:
+        color = DISCORD_COLOR_ALERT_RED
+        title = t("bot.embed.autodelete.title_run_error", lang=clean_lang, mode=mode)
+    elif result.has_more:
+        color = DISCORD_COLOR_NOISY
+        title = t("bot.embed.autodelete.title_run_ok", lang=clean_lang, mode=mode)
+    else:
+        color = DISCORD_COLOR_HEARTBEAT_OK
+        title = t("bot.embed.autodelete.title_run_ok", lang=clean_lang, mode=mode)
+
+    embed = discord.Embed(
+        title=title,
+        description=t(
+            "bot.embed.autodelete.desc_run",
+            lang=clean_lang,
+            channel=f"<#{result.channel_id}>",
+            duration=format_duration_compact(timedelta(seconds=result.max_age_seconds)),
+        ),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(
+        name=t("bot.embed.autodelete.field_summary", lang=clean_lang),
+        value=t(
+            "bot.embed.autodelete.run_summary_value",
+            lang=clean_lang,
+            scanned=result.scanned_count,
+            eligible=result.eligible_count,
+            pinned=result.skipped_pinned_count,
+        ),
+        inline=True,
+    )
+    if result.dry_run:
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_deleted", lang=clean_lang),
+            value=t(
+                "bot.embed.autodelete.run_dry_note",
+                lang=clean_lang,
+                eligible=result.eligible_count,
+            ),
+            inline=True,
+        )
+    else:
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_deleted", lang=clean_lang),
+            value=t(
+                "bot.embed.autodelete.run_deleted_value",
+                lang=clean_lang,
+                total=result.deleted_count,
+                bulk=result.bulk_deleted_count,
+                single=result.single_deleted_count,
+            ),
+            inline=True,
+        )
+    if result.has_more:
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_more_note", lang=clean_lang),
+            value=t("bot.embed.autodelete.run_has_more", lang=clean_lang),
+            inline=False,
+        )
+    if result.error:
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_error", lang=clean_lang),
+            value=f"```{result.error[:900]}```",
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.autodelete.footer", lang=clean_lang))
     return embed
 
 

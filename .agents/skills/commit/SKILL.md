@@ -59,7 +59,7 @@ Nếu output Bước 1 có `HAS_PY_CHANGES=1` (có file `*.py` thêm mới/chỉ
 3. Tạo commit message **bằng tiếng Anh** theo chuẩn **Conventional Commits**:
    * **Subject line**: `<type>(<optional-scope>): <imperative summary>`
      * `type` hợp lệ: `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `style`, `perf`, `build`, `ci`.
-     * `scope` gợi ý theo kiến trúc **schwab-radar**: `data`, `backtest`, `hmm`, `kalman`, `scanner`, `discord`, `tests`, `skills`, `docs`, `config`.
+     * `scope` gợi ý theo kiến trúc **schwab-radar**: `data`, `quant`, `backtest`, `hmm`, `kalman`, `scanner`, `discord`, `paper`, `i18n`, `logging`, `tests`, `skills`, `docs`, `config`.
      * Viết ở dạng mệnh lệnh hiện tại (*add*, *fix*, *update*, *refactor*, *implement*), chữ thường sau `:`, không dấu chấm cuối câu, khuyến nghị `<= 72` ký tự.
    * **Body** (tùy chọn — dùng khi thay đổi chạm nhiều module hoặc cần làm rõ lý do):
      * Liệt kê ngắn gọn 2–5 gạch đầu dòng (`- ...`) mô tả những thay đổi cốt lõi có trong diff.

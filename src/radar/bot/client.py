@@ -12,6 +12,12 @@ from typing import Sequence
 import discord
 from discord import app_commands
 
+from radar.bot.autodelete import (
+    AutoDeleteManager,
+    AutoDeleteStore,
+    DurationParseError,
+    parse_duration_seconds,
+)
 from radar.bot.config import (
     DEFAULT_LOG_LINES,
     MAX_DISCORD_INLINE_CHARS,
@@ -23,6 +29,9 @@ from radar.bot.config import (
 )
 from radar.bot.embeds import (
     RestartConfirmView,
+    build_autodelete_rule_embed,
+    build_autodelete_status_embed,
+    build_autodelete_sweep_embed,
     build_backtest_embed,
     build_language_embed,
     build_portfolio_embed,
@@ -115,6 +124,12 @@ class SchwabRadarBot(discord.Client):
             )
             if config.language_path is not None
             else None
+        )
+        self.autodelete_store = AutoDeleteStore(state_path=config.autodelete_path)
+        self.autodelete_manager = AutoDeleteManager(
+            store=self.autodelete_store,
+            sweep_interval_seconds=config.autodelete_sweep_interval_seconds,
+            secrets=self.secrets,
         )
         self.heavy_semaphore = asyncio.Semaphore(2)
         self.restart_lock = asyncio.Lock()
@@ -731,6 +746,195 @@ class SchwabRadarBot(discord.Client):
             )
 
         self.tree.add_command(watchlist_group)
+        self._register_autodelete_commands()
+
+    def _register_autodelete_commands(self) -> None:
+        autodelete_group = app_commands.Group(
+            name="autodelete",
+            description=_ls("bot.cmd.autodelete.desc"),
+        )
+
+        def _resolve_target_channel(
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | discord.Thread | None,
+        ) -> discord.TextChannel | discord.Thread | None:
+            candidate = channel if channel is not None else interaction.channel
+            if isinstance(candidate, (discord.TextChannel, discord.Thread)):
+                return candidate
+            return None
+
+        async def _ensure_target_channel_allowed(
+            interaction: discord.Interaction,
+            target: discord.TextChannel | discord.Thread | None,
+            *,
+            lang: str,
+        ) -> discord.TextChannel | discord.Thread | None:
+            if target is None:
+                await interaction.response.send_message(
+                    t("bot.msg.autodelete_invalid_channel", lang=lang),
+                    ephemeral=True,
+                )
+                return None
+            if (
+                self.guard.allowed_channel_ids
+                and target.id not in self.guard.allowed_channel_ids
+            ):
+                await interaction.response.send_message(
+                    f"⛔ {self.guard.denial_reason(interaction.user.id, target.id, lang=lang)}",
+                    ephemeral=True,
+                )
+                return None
+            return target
+
+        @autodelete_group.command(
+            name="set",
+            description=_ls("bot.cmd.autodelete.set.desc"),
+        )
+        @app_commands.describe(
+            duration=_ls("bot.cmd.autodelete.set.param.duration"),
+            channel=_ls("bot.cmd.autodelete.param.channel"),
+        )
+        async def autodelete_set_cmd(
+            interaction: discord.Interaction,
+            duration: str,
+            channel: discord.TextChannel | discord.Thread | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            target = await _ensure_target_channel_allowed(
+                interaction, _resolve_target_channel(interaction, channel), lang=lang
+            )
+            if target is None:
+                return
+            try:
+                max_age_seconds = parse_duration_seconds(duration)
+            except DurationParseError as exc:
+                await interaction.response.send_message(
+                    t(
+                        "bot.msg.autodelete_invalid_duration",
+                        lang=lang,
+                        error=t(exc.key, lang=lang, **exc.params),
+                    ),
+                    ephemeral=True,
+                )
+                return
+            except ValueError as exc:
+                await interaction.response.send_message(
+                    t("bot.msg.autodelete_invalid_duration", lang=lang, error=str(exc)),
+                    ephemeral=True,
+                )
+                return
+
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            rule = await asyncio.to_thread(
+                self.autodelete_store.set_rule,
+                target.id,
+                max_age_seconds,
+                updated_by=f"discord:{interaction.user.id}",
+            )
+            missing_perms = self.autodelete_manager.check_channel_permissions(target)
+            embed = build_autodelete_rule_embed(
+                channel_id=target.id,
+                action="set",
+                rule=rule,
+                missing_permissions=missing_perms,
+                sweep_interval_seconds=self.config.autodelete_sweep_interval_seconds,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @autodelete_group.command(
+            name="off",
+            description=_ls("bot.cmd.autodelete.off.desc"),
+        )
+        @app_commands.describe(channel=_ls("bot.cmd.autodelete.param.channel"))
+        async def autodelete_off_cmd(
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | discord.Thread | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            target = await _ensure_target_channel_allowed(
+                interaction, _resolve_target_channel(interaction, channel), lang=lang
+            )
+            if target is None:
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            removed = await asyncio.to_thread(
+                self.autodelete_store.remove_rule, target.id
+            )
+            embed = build_autodelete_rule_embed(
+                channel_id=target.id,
+                action="off",
+                rule=removed,
+                sweep_interval_seconds=self.config.autodelete_sweep_interval_seconds,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @autodelete_group.command(
+            name="status",
+            description=_ls("bot.cmd.autodelete.status.desc"),
+        )
+        async def autodelete_status_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            rules = await asyncio.to_thread(self.autodelete_store.list_rules)
+            embed = build_autodelete_status_embed(
+                rules,
+                sweep_interval_seconds=self.config.autodelete_sweep_interval_seconds,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @autodelete_group.command(
+            name="run",
+            description=_ls("bot.cmd.autodelete.run.desc"),
+        )
+        @app_commands.describe(
+            channel=_ls("bot.cmd.autodelete.param.channel"),
+            dry_run=_ls("bot.cmd.autodelete.run.param.dry_run"),
+        )
+        async def autodelete_run_cmd(
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | discord.Thread | None = None,
+            dry_run: bool = False,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            target = await _ensure_target_channel_allowed(
+                interaction, _resolve_target_channel(interaction, channel), lang=lang
+            )
+            if target is None:
+                return
+            rule = await asyncio.to_thread(self.autodelete_store.get_rule, target.id)
+            if rule is None:
+                await interaction.response.send_message(
+                    t(
+                        "bot.msg.autodelete_no_rule",
+                        lang=lang,
+                        channel=f"<#{target.id}>",
+                    ),
+                    ephemeral=True,
+                )
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await self.autodelete_manager.sweep_channel(
+                target, rule, dry_run=dry_run
+            )
+            embed = build_autodelete_sweep_embed(result, lang=lang)
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        self.tree.add_command(autodelete_group)
 
     async def _sync_commands(self) -> int:
         """Sync slash commands (and localized descriptions) to guild or globally."""
@@ -760,6 +964,11 @@ class SchwabRadarBot(discord.Client):
             RadarCommandTranslator(mode_provider=self._effective_language_mode)
         )
         await self._sync_commands()
+        self.autodelete_manager.start(self)
+
+    async def close(self) -> None:
+        await self.autodelete_manager.stop()
+        await super().close()
 
     async def on_ready(self) -> None:
         logger.info(

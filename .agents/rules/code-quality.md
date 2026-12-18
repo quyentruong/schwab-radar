@@ -29,19 +29,21 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
        * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
        * `src/radar/quant/*` → `tests/test_backtest_engine.py tests/test_signal_scanner.py`
        * `src/radar/backtest/*` → `tests/test_backtest_engine.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
-       * `src/radar/scanner/*` → `tests/test_signal_scanner.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
-       * `src/radar/bot/*` → `tests/test_discord_bot.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/i18n/*` → `tests/test_i18n.py`
+       * `src/radar/scanner/*` → `tests/test_signal_scanner.py tests/test_i18n.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/bot/*` → `tests/test_discord_bot.py tests/test_i18n.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
        * `src/radar/execution/*` → `tests/test_paper_trader.py`
        * `src/radar/telemetry/*` → `tests/test_scanner_logging.py tests/test_analyze_logs.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
        * `main.py`, `src/radar/cli.py`, `src/radar/__init__.py`, `src/radar/__main__.py` → `tests/test_cli.py`
        * `tests/test_*.py` → chạy đúng file `tests/test_*.py` đang chỉnh sửa.
 * **Phân Tầng Rõ Ràng**:
-  * Giao tiếp Schwab/Alpaca API & lưu trữ cache OHLCV → `src/radar/data/`.
+  * Giao tiếp Schwab/Alpaca API, `WatchlistStore` & lưu trữ cache OHLCV → `src/radar/data/`.
   * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`) → `src/radar/quant/`.
+  * Bản dịch `en`/`vi` zero-dependency (`locales/*.json`, `LanguageStore`) → `src/radar/i18n/`.
   * Mô phỏng danh mục, báo cáo & biểu đồ → `src/radar/backtest/`.
   * Thực thi Paper Trading (`paper-api.alpaca.markets`) → `src/radar/execution/`.
   * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `src/radar/scanner/`.
-  * Discord Gateway Bot → `src/radar/bot/`.
+  * Discord Gateway Bot (`RadarCommandTranslator`, `AutoDeleteManager`, Slash Commands) → `src/radar/bot/`.
   * Logging & JSONL audit/analysis → `src/radar/telemetry/`.
 * **Single Responsibility**: Tách hàm lớn (> 60–80 dòng) hoặc logic lồng nhiều tầng thành các helper thuần, dễ kiểm thử đơn vị bằng dữ liệu tổng hợp (synthetic DataFrame) mà không cần mạng thật.
 
@@ -57,13 +59,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   * Dùng `_logsumexp_1d` khi cập nhật xác suất ẩn (`alpha`) để tránh underflow.
 * **Hiệu Năng & Cache**:
   * Dùng incremental update (`merge_ohlcv`) thay vì tải lại toàn bộ lịch sử 5 năm / 6 tháng ở mỗi chu kỳ quét.
-  * Ghi file cache/state nguyên tử qua file tạm `.tmp.<pid>` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
+  * Ghi file cache/state nguyên tử (`data/*.parquet|csv`, `alert_cooldowns.json`, `watchlist.json`, `autodelete.json`, `language.json`) qua file tạm `.tmp.<pid>*` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
 
 ---
 
 ## 3. Duplicate Logic (DRY & Consistency)
 * **Train / Serve Parity**: `radar.scanner` và `radar.backtest` **bắt buộc** dùng lại `HMMRegimeFilter`, `KalmanSignalGenerator` từ `radar.quant` và `MarketDataStore`, `SchwabDataLoader`, `AlpacaDataLoader` từ `radar.data`. Tuyệt đối không sao chép hoặc viết lại công thức HMM/Kalman riêng trong scanner.
-* **Dùng Chung Constants & Helpers**: Tái sử dụng `OHLCV_COLUMNS`, `SUPPORTED_TIMEFRAMES`, `TIMEZONE_ET`, `_normalize_ohlcv_df`, `REGIME_LABELS` thay vì tự định nghĩa lại ở nơi khác.
+* **Dùng Chung Constants, Helpers & i18n**: Tái sử dụng `OHLCV_COLUMNS`, `SUPPORTED_TIMEFRAMES`, `TIMEZONE_ET`, `FALLBACK_WATCHLIST`, `_normalize_ohlcv_df`, `REGIME_LABELS` và dùng `radar.i18n` (`t()`, `get_regime_label()`, `LanguageStore`) với parity tuyệt đối giữa `en.json` và `vi.json` thay vì hardcode chuỗi thông báo rời rạc.
 
 ---
 
@@ -80,8 +82,8 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
 ---
 
 ## 5. Resource Cleanup, Security & Operational Safety
-* **100% Alert-Only Guarantee**: Không thêm bất kỳ lệnh nào tạo/sửa/hủy order giao dịch vào `src/radar/scanner/` hay `src/radar/data/`.
-* **Bảo Mật Bí Mật**: Không bao giờ log giá trị `APP_KEY`, `APP_SECRET`, `DISCORD_WEBHOOK_URL` đầy đủ, không commit `.env`, `tokens.json`, `data/`, hoặc `outputs/`.
+* **100% Alert-Only Guarantee**: Không thêm bất kỳ lệnh nào tạo/sửa/hủy order giao dịch ngoài `src/radar/execution/` (chỉ kết nối `paper-api.alpaca.markets`).
+* **Bảo Mật Bí Mật**: Không bao giờ log giá trị `APP_KEY`, `APP_SECRET`, `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `DISCORD_WEBHOOK_URL`, `DISCORD_BOT_TOKEN` đầy đủ; không commit `.env`, `tokens.json`, `data/`, `logs/`, hoặc `outputs/`.
 * **Giải Phóng Tài Nguyên**:
   * Luôn đóng figure Matplotlib (`plt.close(fig)`) sau khi lưu ảnh PNG để tránh rò rỉ RAM khi chạy nhiều backtest liên tiếp.
   * Bảo đảm vòng lặp `run_forever` hỗ trợ graceful shutdown (`SIGINT`/`SIGTERM`) và dọn dẹp file tạm trong `finally`.

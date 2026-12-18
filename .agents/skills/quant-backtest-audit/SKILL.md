@@ -43,7 +43,7 @@ Chạy các test bất biến nhân quả và scanner parity:
    MPLCONFIGDIR=/tmp/matplotlib .venv/bin/python main.py backtest --symbol NVDA --timeframe 1d
    ```
    *(Biểu đồ kết quả được xuất ra `outputs/backtest_<SYMBOL>_<TIMEFRAME>.png`.)*
-2. **Kiểm Tra Live Scanner Ở Chế Độ An Toàn (`--dry-run`)** *(chỉ chạy khi cần kiểm tra luồng live với Schwab token hiện có)*:
+2. **Kiểm Tra Live Scanner Ở Chế Độ An Toàn (`--dry-run`)** *(chỉ chạy khi cần kiểm tra luồng live với nguồn dữ liệu đã cấu hình — Alpaca hoặc Schwab)*:
    ```bash
    .venv/bin/python main.py scan --run-once --dry-run
    ```

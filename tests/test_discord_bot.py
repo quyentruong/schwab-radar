@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, cast
 
+import discord
 from discord import app_commands
 import numpy as np
 import pandas as pd
@@ -636,11 +639,12 @@ def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
         watchlist_path=tmp_path / "watchlist.json",
     )
 
-    async def _build_and_inspect() -> tuple[dict[str, str], dict[str, str]]:
+    async def _build_and_inspect() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         bot = db.SchwabRadarBot(config=cfg)
         try:
             top_cmds: dict[str, str] = {}
             wl_subcmds: dict[str, str] = {}
+            ad_subcmds: dict[str, str] = {}
             for cmd in bot.tree.get_commands():
                 if isinstance(cmd, app_commands.Command):
                     top_cmds[cmd.name] = cmd.description
@@ -648,11 +652,15 @@ def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
                     for sub in cmd.commands:
                         if isinstance(sub, app_commands.Command):
                             wl_subcmds[sub.name] = sub.description
-            return top_cmds, wl_subcmds
+                elif isinstance(cmd, app_commands.Group) and cmd.name == "autodelete":
+                    for sub in cmd.commands:
+                        if isinstance(sub, app_commands.Command):
+                            ad_subcmds[sub.name] = sub.description
+            return top_cmds, wl_subcmds, ad_subcmds
         finally:
             await bot.close()
 
-    commands, wl_subcmds = asyncio.run(_build_and_inspect())
+    commands, wl_subcmds, ad_subcmds = asyncio.run(_build_and_inspect())
     expected = {
         "status",
         "logs",
@@ -671,6 +679,9 @@ def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
     assert set(wl_subcmds.keys()) == {"list", "add", "remove", "reset"}
     for name, desc in wl_subcmds.items():
         assert desc.strip(), f"Subcommand /watchlist {name} must have a non-empty description"
+    assert set(ad_subcmds.keys()) == {"set", "off", "status", "run"}
+    for name, desc in ad_subcmds.items():
+        assert desc.strip(), f"Subcommand /autodelete {name} must have a non-empty description"
 
 
 def test_watchlist_service_validation_auth_failfast_and_radar_reload(tmp_path: Path) -> None:
@@ -765,3 +776,454 @@ def test_watchlist_service_validation_auth_failfast_and_radar_reload(tmp_path: P
     reset_res = svc.reset()
     assert reset_res.watchlist == ("SPY", "NVDA")
     assert not wl_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Auto-Delete Store, Sweeper & Embeds
+# ---------------------------------------------------------------------------
+
+
+def test_parse_duration_seconds() -> None:
+    assert db.parse_duration_seconds("1m") == 60
+    assert db.parse_duration_seconds("30m") == 1800
+    assert db.parse_duration_seconds("24h") == 86400
+    assert db.parse_duration_seconds("7d") == 7 * 86400
+    assert db.parse_duration_seconds("2w") == 14 * 86400
+    assert db.parse_duration_seconds("1d 12h") == 36 * 3600
+    assert db.parse_duration_seconds("1H30M") == 5400
+
+    for bad in ("", "   ", "abc", "0h", "30s", "400d", "1h2h", "-5h", "10x"):
+        with pytest.raises(ValueError):
+            db.parse_duration_seconds(bad)
+
+
+def test_autodelete_store_persistence(tmp_path: Path) -> None:
+    state_path = tmp_path / "autodelete.json"
+    store_a = db.AutoDeleteStore(state_path=state_path)
+    store_b = db.AutoDeleteStore(state_path=state_path)
+
+    assert store_a.list_rules() == []
+    assert store_a.get_rule(123) is None
+
+    created = store_a.set_rule(123, 3600, updated_by="discord:99")
+    assert created.channel_id == 123
+    assert created.max_age_seconds == 3600
+    assert created.enabled is True
+    assert state_path.exists()
+
+    # Cross-instance reload
+    reloaded = store_b.get_rule(123)
+    assert reloaded is not None
+    assert reloaded.max_age_seconds == 3600
+    assert reloaded.updated_by == "discord:99"
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    swept = store_a.record_sweep(123, deleted_count=7, swept_at_utc=now, error="temp err")
+    assert swept is not None
+    assert swept.last_deleted_count == 7
+    assert swept.total_deleted_count == 7
+    assert swept.last_error == "temp err"
+
+    # Updating duration preserves total_deleted_count and clears last_error
+    updated = store_a.set_rule(123, 7200, updated_by="discord:99")
+    assert updated.total_deleted_count == 7
+    assert updated.last_error is None
+
+    removed = store_a.remove_rule(123)
+    assert removed is not None
+    assert store_b.list_rules() == []
+
+    # Corrupted JSON degrades safely
+    state_path.write_text("{not valid json", encoding="utf-8")
+    corrupt_store = db.AutoDeleteStore(state_path=state_path)
+    assert corrupt_store.list_rules() == []
+
+
+def test_autodelete_manager_sweep_hybrid_and_pinned(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    state_path = tmp_path / "autodelete.json"
+    store = db.AutoDeleteStore(state_path=state_path)
+    rule = store.set_rule(555, 3600, updated_by="discord:1")
+
+    class _FakePerms:
+        def __init__(
+            self,
+            *,
+            view_channel: bool = True,
+            read_message_history: bool = True,
+            manage_messages: bool = True,
+        ) -> None:
+            self.view_channel = view_channel
+            self.read_message_history = read_message_history
+            self.manage_messages = manage_messages
+
+    class _FakeGuild:
+        me = object()
+
+    class _FakeMsg:
+        def __init__(
+            self,
+            msg_id: int,
+            created_at: datetime,
+            *,
+            pinned: bool = False,
+        ) -> None:
+            self.id = msg_id
+            self.created_at = created_at
+            self.pinned = pinned
+            self.deleted = False
+
+        async def delete(self) -> None:
+            self.deleted = True
+
+    class _FakeHTTPResp:
+        status = 400
+        reason = "Bad Request"
+
+    class _FakeChannel:
+        def __init__(
+            self,
+            messages: list[_FakeMsg],
+            *,
+            perms: _FakePerms | None = None,
+            fail_bulk: bool = False,
+        ) -> None:
+            self.id = 555
+            self.guild = _FakeGuild()
+            self._perms = perms or _FakePerms()
+            self._messages = messages
+            self.fail_bulk = fail_bulk
+            self.bulk_deleted_ids: list[int] = []
+
+        def permissions_for(self, member: object) -> _FakePerms:
+            return self._perms
+
+        async def history(
+            self,
+            *,
+            limit: int = 100,
+            before: datetime | None = None,
+            oldest_first: bool = False,
+        ) -> AsyncIterator[_FakeMsg]:
+            items = [
+                m
+                for m in self._messages
+                if before is None or m.created_at < before
+            ]
+            for msg in items[:limit]:
+                yield msg
+
+        async def delete_messages(
+            self,
+            msgs: list[_FakeMsg],
+            *,
+            reason: str | None = None,
+        ) -> None:
+            if self.fail_bulk:
+                raise discord.HTTPException(cast(Any, _FakeHTTPResp()), "bulk failed")
+            for m in msgs:
+                m.deleted = True
+                self.bulk_deleted_ids.append(m.id)
+
+    msgs = [
+        _FakeMsg(1, now - timedelta(minutes=10)),  # too new -> ignored
+        _FakeMsg(2, now - timedelta(hours=3), pinned=True),  # pinned -> kept
+        _FakeMsg(3, now - timedelta(hours=5)),  # <14d -> bulk
+        _FakeMsg(4, now - timedelta(days=2)),  # <14d -> bulk
+        _FakeMsg(5, now - timedelta(days=20)),  # >=14d -> single
+        _FakeMsg(6, now - timedelta(days=25)),  # >=14d -> single
+        _FakeMsg(7, now - timedelta(days=30)),  # >=14d -> capped (has_more)
+    ]
+    channel = _FakeChannel(msgs)
+    mgr = db.AutoDeleteManager(
+        store,
+        max_single_deletes_per_sweep=2,
+        single_delete_sleep_seconds=0.0,
+    )
+
+    # 1) Dry-run leaves messages untouched and does not update store telemetry
+    dry = asyncio.run(mgr.sweep_channel(channel, rule, dry_run=True, now_utc=now))
+    assert dry.dry_run is True
+    assert dry.scanned_count == 6
+    assert dry.skipped_pinned_count == 1
+    assert dry.eligible_count == 5
+    assert dry.deleted_count == 0
+    assert dry.has_more is True
+    assert all(not m.deleted for m in msgs)
+    reloaded_after_dry = store.get_rule(555)
+    assert reloaded_after_dry is not None and reloaded_after_dry.total_deleted_count == 0
+
+    # 2) Live sweep deletes <14d via bulk, >=14d via single up to cap, skips pinned
+    live = asyncio.run(mgr.sweep_channel(channel, rule, dry_run=False, now_utc=now))
+    assert live.error is None
+    assert live.bulk_deleted_count == 2
+    assert live.single_deleted_count == 2
+    assert live.deleted_count == 4
+    assert live.skipped_pinned_count == 1
+    assert live.has_more is True
+    assert channel.bulk_deleted_ids == [3, 4]
+    assert msgs[0].deleted is False
+    assert msgs[1].deleted is False
+    assert msgs[4].deleted is True
+    assert msgs[5].deleted is True
+    assert msgs[6].deleted is False
+    reloaded = store.get_rule(555)
+    assert reloaded is not None and reloaded.total_deleted_count == 4
+
+    # 3) Bulk delete HTTPException falls back cleanly to single deletes
+    fb_msgs = [
+        _FakeMsg(10, now - timedelta(hours=2)),
+        _FakeMsg(11, now - timedelta(hours=4)),
+    ]
+    fb_channel = _FakeChannel(fb_msgs, fail_bulk=True)
+    fb_res = asyncio.run(mgr.sweep_channel(fb_channel, rule, dry_run=False, now_utc=now))
+    assert fb_res.error is None
+    assert fb_res.bulk_deleted_count == 0
+    assert fb_res.single_deleted_count == 2
+    assert all(m.deleted for m in fb_msgs)
+
+    # 4) Missing manage_messages permission returns error safely
+    no_perm_channel = _FakeChannel(
+        [_FakeMsg(20, now - timedelta(hours=2))],
+        perms=_FakePerms(manage_messages=False),
+    )
+    perm_res = asyncio.run(
+        mgr.sweep_channel(no_perm_channel, rule, dry_run=False, now_utc=now)
+    )
+    assert perm_res.error is not None
+    assert "manage_messages" in perm_res.error
+    assert perm_res.deleted_count == 0
+
+
+def test_autodelete_embeds_en_and_vi() -> None:
+    rule = db.AutoDeleteRule(
+        channel_id=555,
+        max_age_seconds=86400,
+        enabled=True,
+        last_sweep_at_utc="2026-12-18T15:00:00+00:00",
+        last_deleted_count=3,
+        total_deleted_count=12,
+    )
+    set_en = db.build_autodelete_rule_embed(
+        channel_id=555,
+        action="set",
+        rule=rule,
+        missing_permissions=("manage_messages",),
+        lang="en",
+    )
+    set_vi = db.build_autodelete_rule_embed(
+        channel_id=555,
+        action="set",
+        rule=rule,
+        lang="vi",
+    )
+    assert "Auto-Delete Enabled" in (set_en.title or "")
+    assert "manage_messages" in (set_en.fields[2].value or "")
+    assert "Đã bật Tự Động Xóa" in (set_vi.title or "")
+
+    status_en = db.build_autodelete_status_embed([rule], lang="en")
+    status_vi = db.build_autodelete_status_embed([], lang="vi")
+    assert "Auto-Delete Rules (1)" in (status_en.title or "")
+    assert "12" in (status_en.fields[0].value or "")
+    assert "Quy tắc Tự Động Xóa (0)" in (status_vi.title or "")
+
+    sweep = db.AutoDeleteSweepResult(
+        channel_id=555,
+        max_age_seconds=86400,
+        scanned_count=10,
+        eligible_count=6,
+        deleted_count=4,
+        bulk_deleted_count=2,
+        single_deleted_count=2,
+        skipped_pinned_count=1,
+        has_more=True,
+    )
+    run_en = db.build_autodelete_sweep_embed(sweep, lang="en")
+    run_vi = db.build_autodelete_sweep_embed(sweep, lang="vi")
+    assert "Auto-Delete Sweep (LIVE)" in (run_en.title or "")
+    assert "Bulk (<14d): `2`" in (run_en.fields[1].value or "")
+    assert "Quét Tự Động Xóa (LIVE)" in (run_vi.title or "")
+
+    # Backticks inside last_error are neutralized so inline markdown stays valid.
+    err_rule = db.AutoDeleteRule(
+        channel_id=777,
+        max_age_seconds=3600,
+        enabled=True,
+        last_error="bad `token` value",
+    )
+    err_status = db.build_autodelete_status_embed([err_rule], lang="en")
+    err_field = err_status.fields[0].value or ""
+    assert "`bad 'token' value`" in err_field
+
+
+def test_parse_duration_seconds_localized_error_keys() -> None:
+    from radar.i18n import t
+
+    cases = [
+        ("", "bot.err.autodelete_duration.empty"),
+        ("abc", "bot.err.autodelete_duration.invalid"),
+        ("1h2h", "bot.err.autodelete_duration.duplicate_unit"),
+        ("0h", "bot.err.autodelete_duration.non_positive"),
+        ("30s", "bot.err.autodelete_duration.too_short"),
+        ("400d", "bot.err.autodelete_duration.too_long"),
+    ]
+    for raw, expected_key in cases:
+        with pytest.raises(db.DurationParseError) as exc_info:
+            db.parse_duration_seconds(raw)
+        err = exc_info.value
+        assert err.key == expected_key
+        assert t(err.key, lang="en", **err.params).strip()
+        assert t(err.key, lang="vi", **err.params).strip()
+
+
+def test_autodelete_manager_sweep_all_stale_rule_and_lifecycle(tmp_path: Path) -> None:
+    state_path = tmp_path / "autodelete.json"
+    store = db.AutoDeleteStore(state_path=state_path)
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+
+    rule_ok = store.set_rule(101, 3600)
+    store.set_rule(102, 3600, enabled=False)
+    store.set_rule(103, 3600)  # missing history attribute
+    store.set_rule(104, 3600)  # removed mid-sweep before delete
+
+    class _FakeMsg:
+        def __init__(self, msg_id: int, created_at: datetime) -> None:
+            self.id = msg_id
+            self.created_at = created_at
+            self.pinned = False
+            self.deleted = False
+
+        async def delete(self) -> None:
+            self.deleted = True
+
+    class _FakeChannel:
+        def __init__(self, msgs: list[_FakeMsg], on_history: Any = None) -> None:
+            self._msgs = msgs
+            self._on_history = on_history
+
+        async def history(
+            self,
+            *,
+            limit: int,
+            before: datetime,
+            oldest_first: bool = False,
+        ) -> AsyncIterator[_FakeMsg]:
+            _ = oldest_first
+            if self._on_history is not None:
+                self._on_history()
+            count = 0
+            for m in self._msgs:
+                if m.created_at < before:
+                    yield m
+                    count += 1
+                    if count >= limit:
+                        break
+
+    class _NoHistoryChannel:
+        pass
+
+    msg_101 = _FakeMsg(1, now - timedelta(hours=2))
+    msg_104 = _FakeMsg(4, now - timedelta(hours=2))
+    channels: dict[int, Any] = {
+        101: _FakeChannel([msg_101], on_history=lambda: store.remove_rule(104)),
+        103: _NoHistoryChannel(),
+        104: _FakeChannel([msg_104]),
+    }
+
+    class _FakeClient:
+        def get_channel(self, channel_id: int) -> Any:
+            return channels.get(channel_id)
+
+        async def fetch_channel(self, channel_id: int) -> Any:
+            return channels.get(channel_id)
+
+        async def wait_until_ready(self) -> None:
+            return None
+
+    mgr = db.AutoDeleteManager(store, sweep_interval_seconds=60, single_delete_sleep_seconds=0.0)
+    results = asyncio.run(mgr.sweep_all(_FakeClient(), now_utc=now))
+    by_id = {r.channel_id: r for r in results}
+
+    assert 102 not in by_id  # disabled rule skipped
+    assert by_id[101].deleted_count == 1
+    assert msg_101.deleted is True
+    assert by_id[103].error is not None
+    assert "history" in by_id[103].error
+    # Channel 104 was removed while sweeping 101 -> skipped without deleting msg_104
+    assert 104 not in by_id
+    assert msg_104.deleted is False
+
+    # Direct sweep_channel with a removed rule also aborts without touching messages
+    orphan_msg = _FakeMsg(9, now - timedelta(hours=2))
+    orphan_ch = _FakeChannel([orphan_msg])
+    store.remove_rule(rule_ok.channel_id)
+    aborted = asyncio.run(mgr.sweep_channel(orphan_ch, rule_ok, now_utc=now))
+    assert aborted.deleted_count == 0
+    assert aborted.error is None
+    assert orphan_msg.deleted is False
+
+    # start() / stop() lifecycle is idempotent and cancels cleanly
+    async def _exercise_lifecycle() -> None:
+        client = _FakeClient()
+        mgr.start(client)
+        first_task = mgr._task
+        assert first_task is not None
+        mgr.start(client)
+        assert mgr._task is first_task
+        await asyncio.sleep(0)
+        await mgr.stop()
+        assert mgr._task is None
+        assert first_task.done()
+
+    asyncio.run(_exercise_lifecycle())
+
+
+def test_autodelete_target_channel_allowlist_guard(tmp_path: Path) -> None:
+    cfg = db.BotConfig(
+        bot_token="secret-bot-token",
+        allowed_user_ids=frozenset({42}),
+        allowed_channel_ids=frozenset({100}),
+        data_dir=tmp_path,
+        log_dir=tmp_path / "logs",
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+        autodelete_path=tmp_path / "autodelete.json",
+    )
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, bool]] = []
+
+        async def send_message(self, content: str, *, ephemeral: bool = False) -> None:
+            self.sent.append((content, ephemeral))
+
+    class _FakeInteraction:
+        def __init__(self, user_id: int, channel_id: int) -> None:
+            self.user = type("U", (), {"id": user_id})()
+            self.channel_id = channel_id
+            self.channel = None
+            self.locale = "en-US"
+            self.response = _FakeResp()
+
+    async def _run() -> None:
+        bot = db.SchwabRadarBot(config=cfg)
+        try:
+            ad_group = cast(app_commands.Group, bot.tree.get_command("autodelete"))
+            set_cmd = cast(app_commands.Command[Any, Any, Any], ad_group.get_command("set"))
+            class _FakeTC(discord.TextChannel):
+                def __init__(self, channel_id: int) -> None:
+                    self.id = channel_id
+
+            disallowed_target = _FakeTC(999)
+            interaction = _FakeInteraction(user_id=42, channel_id=100)
+            callback = cast(Any, set_cmd.callback)
+            await callback(interaction, "24h", disallowed_target)
+            assert len(interaction.response.sent) == 1
+            msg, ephemeral = interaction.response.sent[0]
+            assert ephemeral is True
+            assert "⛔" in msg
+            assert bot.autodelete_store.get_rule(999) is None
+        finally:
+            await bot.close()
+
+    asyncio.run(_run())

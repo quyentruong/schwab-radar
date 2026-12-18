@@ -10,6 +10,11 @@ from pathlib import Path
 
 from dotenv import dotenv_values, load_dotenv
 
+from radar.bot.autodelete import (
+    AUTODELETE_SWEEP_INTERVAL_SECONDS,
+    DEFAULT_AUTODELETE_PATH,
+    MIN_SWEEP_INTERVAL_SECONDS,
+)
 from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_TIMEFRAMES,
@@ -145,6 +150,8 @@ class BotConfig:
     auto_fetch_missing_cache: bool = True
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_path: Path | None = None
+    autodelete_path: Path = DEFAULT_AUTODELETE_PATH
+    autodelete_sweep_interval_seconds: int = AUTODELETE_SWEEP_INTERVAL_SECONDS
 
     def __post_init__(self) -> None:
         if self.systemd_mode not in SUPPORTED_SYSTEMD_MODES:
@@ -161,6 +168,11 @@ class BotConfig:
             raise ValueError(
                 f"Unsupported language_mode '{self.language_mode}'. "
                 f"Expected one of {SUPPORTED_LANGUAGE_MODES}."
+            )
+        if self.autodelete_sweep_interval_seconds < MIN_SWEEP_INTERVAL_SECONDS:
+            raise ValueError(
+                f"autodelete_sweep_interval_seconds ({self.autodelete_sweep_interval_seconds}) "
+                f"must be >= {MIN_SWEEP_INTERVAL_SECONDS}."
             )
 
     def resolve_ephemeral(self, *, is_ops: bool) -> bool:
@@ -240,6 +252,7 @@ def load_bot_config_from_env(
         watchlist_path=resolved_data_dir / "watchlist.json",
         language_mode=resolved_lang_mode,
         language_path=resolved_lang_path,
+        autodelete_path=resolved_data_dir / "autodelete.json",
     )
 
 

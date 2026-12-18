@@ -8,7 +8,7 @@ description: >-
 
 # schwab-radar PR Review & Quant Code Quality Skill
 
-Quy trình chuẩn để thực hiện **Pull Request Review & Code Quality Audit** cho dự án **schwab-radar** (các module Python chính ở root, `tests/`, `.agents/`).
+Quy trình chuẩn để thực hiện **Pull Request Review & Code Quality Audit** cho dự án **schwab-radar** (`src/radar/`, `main.py`, `tests/`, `.agents/`).
 
 > [!IMPORTANT]
 > **Nguyên tắc vàng khi Review:**
@@ -28,7 +28,7 @@ bash .agents/skills/pr-review/scripts/collect-pr-context.sh [optional_git_ref_or
 ```
 
 * Nếu người dùng không chỉ định phạm vi: chạy script không tham số.
-* Nếu người dùng chỉ định commit, branch, hoặc đường dẫn cụ thể: truyền tham số đó vào script (ví dụ: `bash .agents/skills/pr-review/scripts/collect-pr-context.sh HEAD~1..HEAD` hoặc `bash .agents/skills/pr-review/scripts/collect-pr-context.sh backtest_engine.py`).
+* Nếu người dùng chỉ định commit, branch, hoặc đường dẫn cụ thể: truyền tham số đó vào script (ví dụ: `bash .agents/skills/pr-review/scripts/collect-pr-context.sh HEAD~1..HEAD` hoặc `bash .agents/skills/pr-review/scripts/collect-pr-context.sh src/radar/backtest/engine.py`).
 
 ---
 
@@ -37,7 +37,7 @@ bash .agents/skills/pr-review/scripts/collect-pr-context.sh [optional_git_ref_or
 Dựa vào trường `AFFECTED_COMPONENTS` và `CHANGED_PY_FILES` từ Bước 1, chạy các cổng kiểm tra khả dụng (kết hợp bằng `;` để ghi nhận đầy đủ kết quả). Nếu công cụ nào chưa cài trong môi trường (ví dụ `pyright`, `basedpyright`, `ruff`, hoặc `mypy`), ghi nhận trạng thái `⏭️ SKIPPED` kèm lý do và **bắt buộc thực hiện rà soát Pylance thủ công ở Bước 3**:
 
 1. **Syntax Check (`py_compile`)** (khi có file `.py` thay đổi):
-   Chạy trên toàn bộ file `.py` liệt kê trong `CHANGED_PY_FILES` (bao gồm module root, `tests/*.py`, hoặc script `.py` trong `.agents/`):
+   Chạy trên toàn bộ file `.py` liệt kê trong `CHANGED_PY_FILES` (bao gồm `src/radar/**`, `main.py`, `tests/*.py`, hoặc script `.py` trong `.agents/`):
    ```bash
    .venv/bin/python -m py_compile <changed_py_files>
    ```
@@ -92,7 +92,7 @@ Dựa vào trường `AFFECTED_COMPONENTS` và `CHANGED_PY_FILES` từ Bước 1
 
 ### 1. Tổng quan phạm vi & Quality Gates
 * **Chế độ quét**: `<uncommitted | branch_diff | last_commit | custom_target | empty_git_repo | non_git_workspace>`
-* **Phân hệ ảnh hưởng**: `<data_loader / backtest / scanner / tests / infra>`
+* **Phân hệ ảnh hưởng**: `<data_loader / backtest / scanner / discord_bot / paper_trader / i18n / logging / tests / infra>`
 * **Số file thay đổi**: `<N>` file
 
 | Kiểm tra (Quality Gate) | Trạng thái | Chi tiết |
@@ -109,7 +109,7 @@ Dựa vào trường `AFFECTED_COMPONENTS` và `CHANGED_PY_FILES` từ Bước 1
 
 #### 🔴 Critical / Blocker (Bắt buộc sửa trước khi commit/merge)
 * **[Tên vấn đề]** tại [file.py](file:///abs/path/file.py#L10-L20)
-  * **Nguyên nhân / Rủi ro**: Giải thích rõ rủi ro look-ahead bias, mất tính alert-only, lộ secret, HTTP 401 retry lặp, hoặc sai lệch train/serve parity.
+  * **Nguyên nhân / Rủi ro**: Giải thích rõ rủi ro look-ahead bias, mất tính alert-only (ngoài `src/radar/execution/`), lộ secret, HTTP 401 retry lặp, sai lệch i18n parity, hoặc sai lệch train/serve parity.
   * **Đề xuất sửa**:
     ```python
     # Code gợi ý sửa

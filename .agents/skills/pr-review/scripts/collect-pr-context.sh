@@ -99,6 +99,7 @@ BACKTEST_CHANGED=0
 SCANNER_CHANGED=0
 DISCORD_BOT_CHANGED=0
 PAPER_TRADER_CHANGED=0
+I18N_CHANGED=0
 LOGGING_CHANGED=0
 TESTS_CHANGED=0
 INFRA_CHANGED=0
@@ -143,23 +144,31 @@ while IFS= read -r file; do
       BACKTEST_CHANGED=1
       add_related_test "tests/test_backtest_engine.py"
       ;;
+    src/radar/i18n/*)
+      I18N_CHANGED=1
+      add_related_test "tests/test_i18n.py"
+      ;;
     src/radar/scanner/cli.py)
       SCANNER_CHANGED=1
       add_related_test "tests/test_signal_scanner.py"
+      add_related_test "tests/test_i18n.py"
       add_related_test "tests/test_cli.py"
       ;;
     src/radar/scanner/*)
       SCANNER_CHANGED=1
       add_related_test "tests/test_signal_scanner.py"
+      add_related_test "tests/test_i18n.py"
       ;;
     src/radar/bot/cli.py)
       DISCORD_BOT_CHANGED=1
       add_related_test "tests/test_discord_bot.py"
+      add_related_test "tests/test_i18n.py"
       add_related_test "tests/test_cli.py"
       ;;
     src/radar/bot/*)
       DISCORD_BOT_CHANGED=1
       add_related_test "tests/test_discord_bot.py"
+      add_related_test "tests/test_i18n.py"
       ;;
     src/radar/execution/*)
       PAPER_TRADER_CHANGED=1
@@ -210,6 +219,7 @@ AFFECTED=()
 [[ "$SCANNER_CHANGED" -eq 1 ]] && AFFECTED+=("scanner")
 [[ "$DISCORD_BOT_CHANGED" -eq 1 ]] && AFFECTED+=("discord_bot")
 [[ "$PAPER_TRADER_CHANGED" -eq 1 ]] && AFFECTED+=("paper_trader")
+[[ "$I18N_CHANGED" -eq 1 ]] && AFFECTED+=("i18n")
 [[ "$LOGGING_CHANGED" -eq 1 ]] && AFFECTED+=("logging")
 [[ "$TESTS_CHANGED" -eq 1 ]] && AFFECTED+=("tests")
 [[ "$INFRA_CHANGED" -eq 1 ]] && AFFECTED+=("infra")

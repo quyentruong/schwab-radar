@@ -2,6 +2,25 @@
 
 from __future__ import annotations
 
+from radar.bot.autodelete import (
+    AUTODELETE_SWEEP_INTERVAL_SECONDS,
+    DEFAULT_AUTODELETE_PATH,
+    DEFAULT_MAX_SCAN_PER_SWEEP,
+    DEFAULT_MAX_SINGLE_DELETES_PER_SWEEP,
+    DISCORD_BULK_DELETE_BATCH_SIZE,
+    DISCORD_BULK_DELETE_MAX_AGE,
+    MAX_AUTODELETE_SECONDS,
+    MIN_AUTODELETE_SECONDS,
+    MIN_SWEEP_INTERVAL_SECONDS,
+    SINGLE_DELETE_SLEEP_SECONDS,
+    AutoDeleteManager,
+    AutoDeleteRule,
+    AutoDeleteStore,
+    AutoDeleteSweepResult,
+    DurationParseError,
+    parse_duration_seconds,
+    parse_iso_datetime,
+)
 from radar.bot.cli import main, parse_args, run_preflight_checks
 from radar.bot.client import SchwabRadarBot, configure_bot_logging
 from radar.bot.config import (
@@ -26,6 +45,9 @@ from radar.bot.config import (
 )
 from radar.bot.embeds import (
     RestartConfirmView,
+    build_autodelete_rule_embed,
+    build_autodelete_status_embed,
+    build_autodelete_sweep_embed,
     build_backtest_embed,
     build_portfolio_embed,
     build_radar_embed,
@@ -55,25 +77,40 @@ from radar.bot.services import (
 )
 
 __all__ = [
+    "AUTODELETE_SWEEP_INTERVAL_SECONDS",
     "AuditSummary",
     "AuthorizationGuard",
+    "AutoDeleteManager",
+    "AutoDeleteRule",
+    "AutoDeleteStore",
+    "AutoDeleteSweepResult",
     "BacktestCommandResult",
     "BotConfig",
     "ChartRenderResult",
+    "DEFAULT_AUTODELETE_PATH",
     "DEFAULT_LOG_LINES",
+    "DEFAULT_MAX_SCAN_PER_SWEEP",
+    "DEFAULT_MAX_SINGLE_DELETES_PER_SWEEP",
     "DEFAULT_SERVICE_NAME",
+    "DISCORD_BULK_DELETE_BATCH_SIZE",
+    "DISCORD_BULK_DELETE_MAX_AGE",
     "DryRunScanService",
+    "DurationParseError",
     "LogInspector",
     "LogReadResult",
+    "MAX_AUTODELETE_SECONDS",
     "MAX_CHART_BARS",
     "MAX_DISCORD_ATTACHMENT_PREVIEW_CHARS",
     "MAX_DISCORD_INLINE_CHARS",
     "MAX_LOG_LINES",
+    "MIN_AUTODELETE_SECONDS",
+    "MIN_SWEEP_INTERVAL_SECONDS",
     "PortfolioService",
     "QuantRadarService",
     "RadarSnapshot",
     "RadarSymbolRow",
     "RestartConfirmView",
+    "SINGLE_DELETE_SLEEP_SECONDS",
     "SUPPORTED_LOG_FILTERS",
     "SUPPORTED_LOG_SOURCES",
     "SUPPORTED_SYSTEMD_MODES",
@@ -88,6 +125,9 @@ __all__ = [
     "_parse_optional_int",
     "_parse_systemd_timestamp",
     "_regime_color",
+    "build_autodelete_rule_embed",
+    "build_autodelete_status_embed",
+    "build_autodelete_sweep_embed",
     "build_backtest_embed",
     "build_portfolio_embed",
     "build_radar_embed",
@@ -100,5 +140,7 @@ __all__ = [
     "load_bot_config_from_env",
     "main",
     "parse_args",
+    "parse_duration_seconds",
+    "parse_iso_datetime",
     "run_preflight_checks",
 ]

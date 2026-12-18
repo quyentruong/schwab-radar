@@ -24,6 +24,7 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
   * Yêu cầu tối thiểu `hmm_min_train_bars = 252` bar hợp lệ trước khi có tín hiệu regime đầu tiên.
   * Retrain mỗi `hmm_retrain_interval = 21` bar theo chế độ `expanding` hoặc `rolling` (`hmm_rolling_window = 504`).
   * `scaler_mean` và `scaler_std` **chỉ tính trên cửa sổ train**, không dùng thống kê toàn chuỗi.
+  * Sau EM fit, kiểm tra `startprob_`/`transmat_` hợp lệ (`_has_valid_prob_matrices`); nếu suy biến zero-sum hoặc không hữu hạn, retry `covariance_type="diag"` trước khi sửa hàng zero-sum về phân phối đều `1/n_states` (`_sanitize_hmm_probs`).
 * **Ánh xạ trạng thái chuẩn (`raw_to_canonical`)**:
   * Sắp xếp 3 trạng thái theo `(mean_vol, -mean_ret)` trên tập train để cố định ý nghĩa:
     * `0`: Calm Growth (biến động thấp nhất)
@@ -48,4 +49,4 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
 * **Live Scanner Parity (`src/radar/scanner/`)**:
   * Gọi `filter_closed_bars()` trước khi đánh giá để loại nến đang hình thành.
   * Tái sử dụng nguyên vẹn `HMMRegimeFilter` và `KalmanSignalGenerator` từ `radar.quant`.
-  * Luôn duy trì bảo đảm **100% alert-only** (chỉ gửi Discord Embed, kèm cooldown mặc định `4.0h`).
+  * Mặc định **100% alert-only** (chỉ gửi Discord Embed, kèm cooldown mặc định `4.0h`, hỗ trợ `en`/`vi` và hot-reload `data/watchlist.json`, `data/language.json`). Chế độ auto-trade tùy chọn chỉ được phép trong `src/radar/execution/` và khóa cứng tới `paper-api.alpaca.markets`.

@@ -46,7 +46,7 @@ while IFS= read -r -d '' entry; do
   esac
 
   case "$path" in
-    data/*|outputs/*)
+    data/*|outputs/*|logs/*)
       SENSITIVE_FILES+="$path"$'\n'
       ;;
   esac

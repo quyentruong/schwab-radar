@@ -40,13 +40,14 @@ schwab-radar/
 │       ├── data/                # Kết nối Alpaca / Schwab API, resample RTH, cache OHLCV & watchlist.json
 │       ├── telemetry/           # Logging xoay vòng ẩn bí mật, JSONL audit & phân tích log
 │       ├── quant/               # HMM + Kalman nhân quả dùng chung (cưỡng chế Train/Serve Parity)
+│       ├── i18n/                # Đa ngôn ngữ en/vi không phụ thuộc ngoài (locales JSON & LanguageStore)
 │       ├── execution/           # Alpaca Paper Auto-Trading (chỉ paper-api.alpaca.markets)
-│       ├── backtest/            # Mô phỏng A/B backtest, báo cáo & biểu đồ PNG
+│       ├── backtest/            # Mô phỏng A/B backtest, báo cáo & biểu đồ PNG (hỗ trợ en/vi)
 │       ├── scanner/             # Live scanner theo giờ ET, cooldown 4h & Discord Webhook
-│       └── bot/                 # Discord Gateway Bot (/status, /logs, /radar, /watchlist, ...)
+│       └── bot/                 # Discord Gateway Bot (/status, /logs, /radar, /watchlist, /autodelete, /language, ...)
 ├── deploy/                      # Script cài đặt .venv + systemd tự động (install_systemd.sh)
 ├── tests/                       # Bộ unit test (pytest)
-├── data/                        # Cache OHLCV (.parquet/.csv), alert_cooldowns.json & watchlist.json (gitignore)
+├── data/                        # Cache OHLCV (.parquet/.csv) & state JSON (cooldown, watchlist, autodelete, language) (gitignore)
 ├── logs/                        # signal_scanner.log & scanner_evaluations*.jsonl (gitignore)
 ├── outputs/                     # Biểu đồ backtest PNG (gitignore)
 ├── .env.example                 # Mẫu cấu hình biến môi trường
@@ -103,6 +104,9 @@ DISCORD_ALLOWED_USER_IDS=
 DISCORD_GUILD_ID=
 DISCORD_ALLOWED_CHANNEL_IDS=
 DISCORD_BOT_EPHEMERAL=auto
+
+# Ngôn ngữ thông báo Discord: auto (Bot theo locale Discord; Scanner mặc định en), en hoặc vi
+RADAR_LANG=auto
 
 # Default watchlist symbols (comma-separated, fallback: SPY,QQQ,NVDA,AAPL,MSFT)
 DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
@@ -209,6 +213,9 @@ Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự độn
 
 # Chạy daemon liên tục với Alpaca Paper Auto-Trade ($2,000/lệnh, chốt lời vị thế đang lãi khi Crash)
 .venv/bin/python main.py scan --provider alpaca --timeframe 1h --enable-paper-trade --order-notional 2000
+
+# Tùy chọn ghi đè ngôn ngữ Discord cho scanner (auto | en | vi; nếu bỏ qua sẽ đọc data/language.json / RADAR_LANG)
+.venv/bin/python main.py scan --run-once --lang vi
 ```
 
 #### 3.3. Cài đặt tự động với `systemd` (Production 24/7)
@@ -237,19 +244,19 @@ Chạy độc lập với vòng lặp `sleep` của scanner để trả lời l�
 2. **Mời bot vào server qua `OAuth2 → URL Generator`:**
    - Ở thanh bên trái, mở **OAuth2 → URL Generator** *(không cần nhập Redirect URI hay bấm Save Changes)*.
    - Trong **Scopes**: tích `bot` và `applications.commands`.
-   - Trong **Bot Permissions** (tự hiện bên dưới khi chọn `bot`): tích các quyền tối thiểu `View Channels`, `Send Messages`, `Embed Links`, `Attach Files` *(không nên cấp `Administrator`)*.
+   - Trong **Bot Permissions** (tự hiện bên dưới khi chọn `bot`): tích các quyền tối thiểu `View Channels`, `Send Messages`, `Embed Links`, `Attach Files` *(cấp thêm `Read Message History` và `Manage Messages` nếu dùng `/autodelete`; không nên cấp `Administrator`)*.
    - Copy đường dẫn tại **Generated URL** ở cuối trang, dán vào trình duyệt → chọn server đích (tài khoản cần quyền **Manage Server**) → **Continue** → **Authorize**.
 3. **Bật Developer Mode & điền các ID vào `.env`:**
    - Trong Discord Desktop/Web: **User Settings** (⚙️ góc dưới trái) → **App Settings → Advanced** → bật **Developer Mode** *(trên Mobile: Avatar → ⚙️ → **Advanced → Developer Mode**)*.
    - Chuột phải vào tài khoản của bạn → **Copy User ID** → điền vào `DISCORD_ALLOWED_USER_IDS` (bắt buộc, hỗ trợ nhiều ID cách nhau bởi dấu `,`; bot mặc định **fail-closed** từ chối mọi user ngoài danh sách).
    - Chuột phải vào biểu tượng server → **Copy Server ID** → điền vào `DISCORD_GUILD_ID` *(rất khuyến nghị để sync Slash Command tức thì; nếu bỏ trống, global sync có thể mất tới ~1 giờ)*.
-   - *(Tùy chọn)* Chuột phải vào kênh → **Copy Channel ID** để giới hạn kênh hợp lệ qua `DISCORD_ALLOWED_CHANNEL_IDS`, và chỉnh `DISCORD_BOT_EPHEMERAL` (`auto` | `true` | `false`, mặc định `auto` sẽ trả lời riêng tư cho các lệnh vận hành như `/status`, `/logs`, `/portfolio`, `/cooldowns`, `/watchlist add|remove|reset`, `/restart`).
+   - *(Tùy chọn)* Chuột phải vào kênh → **Copy Channel ID** để giới hạn kênh hợp lệ qua `DISCORD_ALLOWED_CHANNEL_IDS`, chỉnh `DISCORD_BOT_EPHEMERAL` (`auto` | `true` | `false`, mặc định `auto` sẽ trả lời riêng tư cho các lệnh vận hành như `/status`, `/logs`, `/portfolio`, `/cooldowns`, `/language`, `/watchlist add|remove|reset`, `/autodelete`, `/restart`), và đặt ngôn ngữ mặc định qua `RADAR_LANG` (`auto` | `en` | `vi`).
 
 ```bash
 # Kiểm tra cấu hình bot không mở kết nối
 .venv/bin/python main.py bot --preflight
 
-# Chạy bot thủ công
+# Chạy bot thủ công (có thể thêm --lang en|vi|auto để ghi đè runtime)
 .venv/bin/python main.py bot --service-name schwab-radar --systemd-mode user --timeframe 1h
 ```
 
@@ -265,12 +272,21 @@ Danh sách Slash Commands hỗ trợ:
 | `/cooldowns` | Xem hoặc xóa khóa chống spam 4h trong `data/alert_cooldowns.json` |
 | `/scan-now` | Chạy thử 1 vòng `main.py scan --run-once --dry-run` ngay lập tức |
 | `/restart` | Restart `schwab-radar.service` (có nút xác nhận Confirm / Cancel) |
+| `/language` | Xem hoặc chuyển đổi ngôn ngữ Discord (`auto` \| `en` \| `vi`) lưu vào `data/language.json`; tự re-sync mô tả Slash Command khi đổi chế độ |
 | `/watchlist list` | Xem watchlist hiệu lực, phần tùy chỉnh (`+added` / `-removed`) so với `.env` và trạng thái cache |
 | `/watchlist add` | Thêm 1 hoặc nhiều mã (vd: `TSLA, AMD`); mặc định `validate=True` xác thực API & tải sẵn cache OHLCV trước khi lưu |
 | `/watchlist remove` | Xóa 1 hoặc nhiều mã khỏi watchlist hiệu lực (giữ nguyên cache `.parquet` cũ) |
 | `/watchlist reset` | Xóa overlay `data/watchlist.json` và khôi phục về `DEFAULT_WATCHLIST` trong `.env` |
+| `/autodelete set` | Bật hoặc cập nhật thời gian lưu tin nhắn cho kênh/thread (`duration`, vd: `30m`, `6h`, `24h`, `7d`, `1d12h`; tối thiểu `1m`, tối đa `365d`) |
+| `/autodelete off` | Tắt và gỡ quy tắc tự động xóa của kênh/thread khỏi `data/autodelete.json` |
+| `/autodelete status` | Xem tất cả quy tắc tự động xóa đang bật, thời hạn, lần quét cuối (ET), tổng số tin đã xóa và lỗi gần nhất |
+| `/autodelete run` | Chạy quét dọn tin nhắn cũ ngay cho kênh đã cấu hình (hỗ trợ `dry_run=True` để xem trước không xóa thật) |
 
 > **Cơ chế Watchlist Overlay (`data/watchlist.json`):** Bot chỉ lưu phần chênh lệch `{"added": [...], "removed": [...]}` thay vì sửa trực tiếp `.env`. Watchlist hiệu lực luôn được tính là `(DEFAULT_WATCHLIST - removed) + added`, tối đa `50` mã và không cho phép rỗng. Live scanner (`schwab-radar.service`), `/radar`, `/scan-now` và `main.py data` tự động hot-reload thay đổi từ Discord ở chu kỳ tiếp theo mà **không cần restart**; nếu sửa `DEFAULT_WATCHLIST` trong `.env` rồi restart thì thay đổi mới vẫn được giữ song song với overlay. Khi truyền cờ `--symbols` tường minh trên CLI, danh sách đó sẽ được ưu tiên thay vì đọc `data/watchlist.json`.
+>
+> **Cơ chế Ngôn ngữ / Localization (`data/language.json` & `RADAR_LANG`):** Hỗ trợ tiếng Anh (`en`) và tiếng Việt (`vi`) không phụ thuộc thư viện ngoài (`src/radar/i18n/locales/{en,vi}.json`, tự fallback về `en` khi thiếu khóa). Chế độ `auto` (mặc định) cho phép Bot theo locale của người dùng Discord và Scanner mặc định dùng `en`. Khi đổi qua `/language`, `LanguageStore` ghi nguyên tử vào `data/language.json`, bot tự re-sync mô tả/choices của Slash Command qua `RadarCommandTranslator` (khi đặt cố định `en`/`vi`, mọi locale sẽ dùng ngôn ngữ đó), và live scanner tự hot-reload ở chu kỳ quét/heartbeat kế tiếp mà **không cần restart**. Cờ CLI `--lang` trên `main.py scan` hoặc `main.py bot` sẽ ghi đè `data/language.json` và tắt hot-reload cho tiến trình đó.
+>
+> **Cơ chế Auto-Delete (`data/autodelete.json`):** Tiến trình nền quét định kỳ mỗi `5 phút`, xóa **tất cả** tin nhắn cũ hơn ngưỡng thời gian trong kênh nhưng **luôn giữ lại tin nhắn đã ghim (`pinned`)**. Với tin nhắn `< 14 ngày` (trừ biên an toàn 5 phút), bot dùng bulk delete (tối đa `100` tin/lần); với tin nhắn `>= 14 ngày` (hoặc khi bulk delete lỗi), bot tự động fallback sang xóa lẻ có giới hạn (`50` tin/chu kỳ, giãn cách `1.1s`) để tránh rate limit của Discord. Cần cấp quyền `View Channel`, `Read Message History` và `Manage Messages` cho bot trong kênh áp dụng. Nếu `DISCORD_ALLOWED_CHANNEL_IDS` được thiết lập, `/autodelete set|off|run` chỉ cho phép tác động lên các kênh nằm trong danh sách.
 
 ---
 
