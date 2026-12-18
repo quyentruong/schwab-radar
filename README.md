@@ -37,16 +37,16 @@ schwab-radar/
 ├── src/
 │   └── radar/                   # Package mã nguồn chính (kiến trúc phân tầng)
 │       ├── cli.py               # Bộ định tuyến CLI thống nhất (scan, bot, backtest, data, logs)
-│       ├── data/                # Kết nối Alpaca / Schwab API, resample RTH & cache OHLCV
+│       ├── data/                # Kết nối Alpaca / Schwab API, resample RTH, cache OHLCV & watchlist.json
 │       ├── telemetry/           # Logging xoay vòng ẩn bí mật, JSONL audit & phân tích log
 │       ├── quant/               # HMM + Kalman nhân quả dùng chung (cưỡng chế Train/Serve Parity)
 │       ├── execution/           # Alpaca Paper Auto-Trading (chỉ paper-api.alpaca.markets)
 │       ├── backtest/            # Mô phỏng A/B backtest, báo cáo & biểu đồ PNG
 │       ├── scanner/             # Live scanner theo giờ ET, cooldown 4h & Discord Webhook
-│       └── bot/                 # Discord Gateway Bot (Slash Commands: /status, /logs, /radar, ...)
+│       └── bot/                 # Discord Gateway Bot (/status, /logs, /radar, /watchlist, ...)
 ├── deploy/                      # Script cài đặt .venv + systemd tự động (install_systemd.sh)
 ├── tests/                       # Bộ unit test (pytest)
-├── data/                        # Cache OHLCV (.parquet/.csv) và alert_cooldowns.json (gitignore)
+├── data/                        # Cache OHLCV (.parquet/.csv), alert_cooldowns.json & watchlist.json (gitignore)
 ├── logs/                        # signal_scanner.log & scanner_evaluations*.jsonl (gitignore)
 ├── outputs/                     # Biểu đồ backtest PNG (gitignore)
 ├── .env.example                 # Mẫu cấu hình biến môi trường
@@ -117,7 +117,7 @@ DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
 ## 3. Hướng dẫn chạy chi tiết
 
 ### Bước 1: Tải và cập nhật dữ liệu OHLCV (`main.py data`)
-Chạy lệnh sau để tải dữ liệu lịch sử (`1d` và `1h`) cho watchlist mặc định (`SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`), lưu cache `.parquet` vào `data/` và kiểm tra báo giá real-time:
+Chạy lệnh sau để tải dữ liệu lịch sử (`1d` và `1h`) cho watchlist hiệu lực (`data/watchlist.json` overlay trên `DEFAULT_WATCHLIST` từ `.env`, mặc định `SPY`, `QQQ`, `NVDA`, `AAPL`, `MSFT`), lưu cache `.parquet` vào `data/` và kiểm tra báo giá real-time:
 
 ```bash
 .venv/bin/python main.py data
@@ -243,7 +243,7 @@ Chạy độc lập với vòng lặp `sleep` của scanner để trả lời l�
    - Trong Discord Desktop/Web: **User Settings** (⚙️ góc dưới trái) → **App Settings → Advanced** → bật **Developer Mode** *(trên Mobile: Avatar → ⚙️ → **Advanced → Developer Mode**)*.
    - Chuột phải vào tài khoản của bạn → **Copy User ID** → điền vào `DISCORD_ALLOWED_USER_IDS` (bắt buộc, hỗ trợ nhiều ID cách nhau bởi dấu `,`; bot mặc định **fail-closed** từ chối mọi user ngoài danh sách).
    - Chuột phải vào biểu tượng server → **Copy Server ID** → điền vào `DISCORD_GUILD_ID` *(rất khuyến nghị để sync Slash Command tức thì; nếu bỏ trống, global sync có thể mất tới ~1 giờ)*.
-   - *(Tùy chọn)* Chuột phải vào kênh → **Copy Channel ID** để giới hạn kênh hợp lệ qua `DISCORD_ALLOWED_CHANNEL_IDS`, và chỉnh `DISCORD_BOT_EPHEMERAL` (`auto` | `true` | `false`, mặc định `auto` sẽ trả lời riêng tư cho các lệnh vận hành như `/status`, `/logs`, `/portfolio`, `/cooldowns`, `/restart`).
+   - *(Tùy chọn)* Chuột phải vào kênh → **Copy Channel ID** để giới hạn kênh hợp lệ qua `DISCORD_ALLOWED_CHANNEL_IDS`, và chỉnh `DISCORD_BOT_EPHEMERAL` (`auto` | `true` | `false`, mặc định `auto` sẽ trả lời riêng tư cho các lệnh vận hành như `/status`, `/logs`, `/portfolio`, `/cooldowns`, `/watchlist add|remove|reset`, `/restart`).
 
 ```bash
 # Kiểm tra cấu hình bot không mở kết nối
@@ -265,6 +265,12 @@ Danh sách Slash Commands hỗ trợ:
 | `/cooldowns` | Xem hoặc xóa khóa chống spam 4h trong `data/alert_cooldowns.json` |
 | `/scan-now` | Chạy thử 1 vòng `main.py scan --run-once --dry-run` ngay lập tức |
 | `/restart` | Restart `schwab-radar.service` (có nút xác nhận Confirm / Cancel) |
+| `/watchlist list` | Xem watchlist hiệu lực, phần tùy chỉnh (`+added` / `-removed`) so với `.env` và trạng thái cache |
+| `/watchlist add` | Thêm 1 hoặc nhiều mã (vd: `TSLA, AMD`); mặc định `validate=True` xác thực API & tải sẵn cache OHLCV trước khi lưu |
+| `/watchlist remove` | Xóa 1 hoặc nhiều mã khỏi watchlist hiệu lực (giữ nguyên cache `.parquet` cũ) |
+| `/watchlist reset` | Xóa overlay `data/watchlist.json` và khôi phục về `DEFAULT_WATCHLIST` trong `.env` |
+
+> **Cơ chế Watchlist Overlay (`data/watchlist.json`):** Bot chỉ lưu phần chênh lệch `{"added": [...], "removed": [...]}` thay vì sửa trực tiếp `.env`. Watchlist hiệu lực luôn được tính là `(DEFAULT_WATCHLIST - removed) + added`, tối đa `50` mã và không cho phép rỗng. Live scanner (`schwab-radar.service`), `/radar`, `/scan-now` và `main.py data` tự động hot-reload thay đổi từ Discord ở chu kỳ tiếp theo mà **không cần restart**; nếu sửa `DEFAULT_WATCHLIST` trong `.env` rồi restart thì thay đổi mới vẫn được giữ song song với overlay. Khi truyền cờ `--symbols` tường minh trên CLI, danh sách đó sẽ được ưu tiên thay vì đọc `data/watchlist.json`.
 
 ---
 
