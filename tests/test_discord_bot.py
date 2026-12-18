@@ -264,6 +264,7 @@ def test_quant_radar_chart_and_backtest(tmp_path: Path) -> None:
         data_dir=tmp_path,
         log_dir=tmp_path,
         cooldown_path=tmp_path / "alert_cooldowns.json",
+        auto_fetch_missing_cache=False,
     )
     svc = db.QuantRadarService(cfg)
 
@@ -343,6 +344,175 @@ def test_quant_radar_1h_closed_bars_and_corrupt_symbol_resilience(tmp_path: Path
     chart_bad = svc.render_symbol_chart("BAD", timeframe="1h", now_utc=now_et.astimezone(timezone.utc))
     assert chart_bad.symbol == "BAD"
     assert chart_bad.png_bytes.startswith(b"\x89PNG")
+
+
+def _build_synthetic_frames() -> dict[str, pd.DataFrame]:
+    rng = np.random.default_rng(19)
+    n = 320
+    spy_rets = np.concatenate(
+        [
+            rng.normal(0.0007, 0.004, size=140),
+            rng.normal(0.0000, 0.011, size=90),
+            rng.normal(0.0006, 0.005, size=90),
+        ]
+    )
+    nvda_rets = rng.normal(0.0010, 0.012, size=n)
+    nvda_rets[-1] = -0.045
+    aapl_rets = rng.normal(0.0005, 0.009, size=n)
+    aapl_rets[-1] = 0.035
+    return {
+        "SPY": _make_daily_ohlcv(450.0 * np.exp(np.cumsum(spy_rets))),
+        "NVDA": _make_daily_ohlcv(100.0 * np.exp(np.cumsum(nvda_rets))),
+        "AAPL": _make_daily_ohlcv(180.0 * np.exp(np.cumsum(aapl_rets))),
+    }
+
+
+def test_quant_backtest_and_chart_auto_fetch_missing_cache(tmp_path: Path) -> None:
+    synthetic = _build_synthetic_frames()
+    calls: list[tuple[str, str]] = []
+    factory_calls = 0
+    closed_count = 0
+
+    class FakeLoader:
+        def __init__(self, store: dl.MarketDataStore) -> None:
+            self.store = store
+
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            calls.append((symbol, timeframe))
+            df = synthetic[symbol]
+            self.store.save(symbol, timeframe, df)
+            return df
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    def factory(store: dl.MarketDataStore) -> FakeLoader:
+        nonlocal factory_calls
+        factory_calls += 1
+        return FakeLoader(store)
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        watchlist=("SPY", "NVDA", "AAPL"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+    )
+    svc = db.QuantRadarService(cfg, loader_factory=factory)
+
+    # First call: SPY and NVDA are missing -> both fetched once
+    bt = svc.run_cached_backtest("NVDA", timeframe="1d", exit_on_crash=False)
+    assert bt.png_bytes.startswith(b"\x89PNG")
+    assert calls == [("SPY", "1d"), ("NVDA", "1d")]
+    assert factory_calls == 1
+    assert closed_count == 1
+
+    # Second call for AAPL: SPY is already cached -> only AAPL fetched
+    chart = svc.render_symbol_chart("AAPL", timeframe="1d")
+    assert chart.png_bytes.startswith(b"\x89PNG")
+    assert calls == [("SPY", "1d"), ("NVDA", "1d"), ("AAPL", "1d")]
+    assert factory_calls == 2
+    assert closed_count == 2
+
+    # Third call on already-cached NVDA: no loader instantiated at all
+    chart_nvda = svc.render_symbol_chart("NVDA", timeframe="1d")
+    assert chart_nvda.png_bytes.startswith(b"\x89PNG")
+    assert factory_calls == 2
+
+
+def test_quant_radar_auto_fetch_and_partial_failure(tmp_path: Path) -> None:
+    synthetic = _build_synthetic_frames()
+    calls: list[str] = []
+    factory_calls = 0
+
+    class PartialFailLoader:
+        def __init__(self, store: dl.MarketDataStore) -> None:
+            self.store = store
+
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            calls.append(symbol)
+            if symbol == "MISS":
+                raise dl.APIResponseError("Symbol MISS not found")
+            df = synthetic[symbol]
+            self.store.save(symbol, timeframe, df)
+            return df
+
+        def close(self) -> None:
+            pass
+
+    def factory(store: dl.MarketDataStore) -> PartialFailLoader:
+        nonlocal factory_calls
+        factory_calls += 1
+        return PartialFailLoader(store)
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        watchlist=("SPY", "NVDA", "MISS"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+    )
+    svc = db.QuantRadarService(cfg, loader_factory=factory)
+
+    snap = svc.build_radar_snapshot(timeframe="1d")
+    assert factory_calls == 1
+    assert calls == ["SPY", "NVDA", "MISS"]
+    status_by_sym = {row.symbol: row.status for row in snap.rows}
+    assert status_by_sym["NVDA"] == "OK"
+    assert status_by_sym["MISS"] == "MISSING"
+
+
+def test_quant_backtest_auto_fetch_error_surfaces_reason(tmp_path: Path) -> None:
+    closed = False
+    calls: list[str] = []
+
+    class AuthFailLoader:
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            calls.append(symbol)
+            raise dl.AuthenticationError("Expired token")
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        watchlist=("SPY", "NVDA"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+    )
+    svc = db.QuantRadarService(cfg, loader_factory=lambda _s: AuthFailLoader())
+
+    with pytest.raises(FileNotFoundError, match="Expired token"):
+        svc.run_cached_backtest("NVDA", timeframe="1d")
+    assert calls == ["SPY"]  # Fail-fast: stops before requesting NVDA
+    assert closed is True
 
 
 def test_log_inspector_file_tail_streaming(tmp_path: Path) -> None:

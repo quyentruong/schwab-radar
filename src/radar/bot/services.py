@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import math
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Protocol, Sequence
 
 import pandas as pd
 
@@ -26,7 +27,10 @@ from radar.backtest import (
 from radar.bot.config import MAX_CHART_BARS, BotConfig
 from radar.data import (
     SUPPORTED_TIMEFRAMES,
+    AuthenticationError,
+    DataLoaderError,
     MarketDataStore,
+    create_data_loader,
     load_alpaca_config_from_env,
     normalize_symbols,
 )
@@ -42,6 +46,23 @@ from radar.telemetry import redact_secrets
 
 _MATPLOTLIB_LOCK = threading.Lock()
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
+logger = logging.getLogger(__name__)
+
+
+class _HistoryDataLoader(Protocol):
+    """Minimal data loader interface required for on-demand cache hydration."""
+
+    def update_symbol_history(
+        self,
+        symbol: str,
+        timeframe: str = "1d",
+        extended_hours: bool = False,
+        force_full: bool = False,
+    ) -> pd.DataFrame: ...
+
+
+def _default_loader_factory(store: MarketDataStore) -> _HistoryDataLoader:
+    return create_data_loader(store=store, non_interactive=True)
 
 
 @dataclass(frozen=True)
@@ -93,12 +114,94 @@ class BacktestCommandResult:
 
 
 class QuantRadarService:
-    """Read-only causal quant inference and visualization over cached OHLCV data."""
+    """Causal quant inference and visualization over OHLCV cache (auto-hydrates on miss)."""
 
-    def __init__(self, config: BotConfig) -> None:
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
+    ) -> None:
         self.config = config
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
+        )
+        self._loader_factory = loader_factory or _default_loader_factory
+        self._fetch_lock = threading.Lock()
+
+    def _is_symbol_cached(self, symbol: str, timeframe: str) -> bool:
+        df = self.store.load(symbol, timeframe)
+        return df is not None and not df.empty
+
+    def _ensure_cached_symbols(
+        self, symbols: Sequence[str], timeframe: str
+    ) -> dict[str, str]:
+        """Auto-fetch missing/empty OHLCV cache files on demand without affecting scanner alerts."""
+        if not self.config.auto_fetch_missing_cache:
+            return {}
+
+        unique_symbols = tuple(dict.fromkeys(sym.strip().upper() for sym in symbols if sym.strip()))
+        missing = [sym for sym in unique_symbols if not self._is_symbol_cached(sym, timeframe)]
+        if not missing:
+            return {}
+
+        fetch_errors: dict[str, str] = {}
+        with self._fetch_lock:
+            still_missing = [
+                sym for sym in unique_symbols if not self._is_symbol_cached(sym, timeframe)
+            ]
+            if not still_missing:
+                return {}
+
+            loader: _HistoryDataLoader | None = None
+            try:
+                loader = self._loader_factory(self.store)
+                for idx, sym in enumerate(still_missing):
+                    try:
+                        logger.info(
+                            "Auto-fetching missing %s [%s] cache into %s...",
+                            sym,
+                            timeframe,
+                            self.config.data_dir,
+                        )
+                        loader.update_symbol_history(sym, timeframe=timeframe)
+                    except AuthenticationError as exc:
+                        logger.warning(
+                            "Auto-fetch aborted due to authentication error on %s [%s]: %s",
+                            sym,
+                            timeframe,
+                            exc,
+                        )
+                        for remaining in still_missing[idx:]:
+                            fetch_errors[remaining] = str(exc)
+                        break
+                    except (DataLoaderError, ValueError, OSError) as exc:
+                        logger.warning(
+                            "Auto-fetch failed for %s [%s]: %s", sym, timeframe, exc
+                        )
+                        fetch_errors[sym] = str(exc)
+            except (DataLoaderError, ValueError, OSError) as exc:
+                logger.warning(
+                    "Unable to initialize data loader for auto-fetch [%s]: %s",
+                    timeframe,
+                    exc,
+                )
+                for sym in still_missing:
+                    fetch_errors.setdefault(sym, str(exc))
+            finally:
+                close_fn = getattr(loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        return fetch_errors
+
+    def _missing_cache_error(
+        self, symbol: str, timeframe: str, fetch_errors: dict[str, str]
+    ) -> FileNotFoundError:
+        reason = fetch_errors.get(symbol)
+        suffix = f" (lỗi tự tải: {reason})" if reason else ""
+        return FileNotFoundError(
+            f"Không tìm thấy dữ liệu cache cho `{symbol}` ({timeframe}) trong `{self.config.data_dir}`{suffix}."
         )
 
     def _load_closed_series(
@@ -139,10 +242,13 @@ class QuantRadarService:
             )
 
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        fetch_errors = self._ensure_cached_symbols(
+            [self.config.regime_symbol, *self.config.watchlist], tf
+        )
         spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
         if spy_df is None or spy_df.empty:
-            raise FileNotFoundError(
-                f"Không tìm thấy dữ liệu cache cho `{self.config.regime_symbol}` ({tf}) trong `{self.config.data_dir}`."
+            raise self._missing_cache_error(
+                self.config.regime_symbol, tf, fetch_errors
             )
 
         regime, _ = self._evaluate_regime_with_series(spy_df)
@@ -227,14 +333,15 @@ class QuantRadarService:
             )
 
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
         spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
         sym_df = self._load_closed_series(clean_sym, tf, ref_utc)
         if spy_df is None or spy_df.empty:
-            raise FileNotFoundError(
-                f"Thiếu cache cho `{self.config.regime_symbol}` ({tf})."
+            raise self._missing_cache_error(
+                self.config.regime_symbol, tf, fetch_errors
             )
         if sym_df is None or sym_df.empty:
-            raise FileNotFoundError(f"Thiếu cache cho `{clean_sym}` ({tf}).")
+            raise self._missing_cache_error(clean_sym, tf, fetch_errors)
 
         common_idx = spy_df.index.intersection(sym_df.index).sort_values()
         if len(common_idx) < max(35, self.config.hmm_vol_window + 30):
@@ -388,6 +495,11 @@ class QuantRadarService:
             raise ValueError(
                 f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
             )
+
+        fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
+        for req_sym in (self.config.regime_symbol, clean_sym):
+            if not self._is_symbol_cached(req_sym, tf):
+                raise self._missing_cache_error(req_sym, tf, fetch_errors)
 
         cfg = BacktestConfig(
             target_symbol=clean_sym,

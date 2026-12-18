@@ -227,9 +227,23 @@ journalctl --user -u schwab-radar -f
 
 #### 3.4. Discord Gateway Bot (`main.py bot` — 2-way Slash Commands)
 Chạy độc lập với vòng lặp `sleep` của scanner để trả lời lệnh từ Discord 24/7:
-1. Tạo Application & Bot trên [Discord Developer Portal](https://discord.com/developers/applications) → copy token vào `DISCORD_BOT_TOKEN`.
-2. Mời bot vào server qua **OAuth2 → URL Generator** (scopes: `bot`, `applications.commands`; quyền: `Send Messages`, `Embed Links`, `Attach Files`).
-3. Bật Developer Mode trong Discord → copy User ID vào `DISCORD_ALLOWED_USER_IDS` (bắt buộc) và tùy chọn Server ID vào `DISCORD_GUILD_ID` để sync Slash Command tức thì.
+
+1. **Tạo Application & lấy `DISCORD_BOT_TOKEN` (Developer Portal mới):**
+   - Vào [Discord Developer Portal](https://discord.com/developers/applications) → nhấn **New Application** (góc trên bên phải), đặt tên và **Create**.
+   - Chọn tab **Bot** ở thanh bên trái *(Discord mới tự tạo sẵn Bot User; nếu vẫn thấy nút **Add Bot** thì bấm xác nhận)*.
+   - Tại mục **Token**, nhấn **Reset Token** (xác nhận 2FA nếu được hỏi). Discord **chỉ hiển thị token đúng 1 lần** nên hãy copy ngay vào `DISCORD_BOT_TOKEN` trong `.env` (lưu ý: từ khi Discord bỏ nút Copy token cũ, nếu lỡ đóng trang sẽ phải Reset Token lại).
+   - **Privileged Gateway Intents:** Bot chỉ dùng Slash Commands (`discord.Intents.default()`), **không cần bật** `Presence Intent`, `Server Members Intent` hay `Message Content Intent`.
+   - **Tab `Installation` & `Public Bot` (thay đổi mới của Discord):** Nếu dùng bot riêng tư cá nhân, tại tab **Installation** đặt **Install Link** thành `None` (hoặc chọn **Guild Install** nếu muốn), rồi tắt **Public Bot** trong tab **Bot** để người lạ không mời được bot. *(Nếu bạn giữ **Discord Provided Link** trong tab `Installation` mà tắt **Public Bot**, Discord sẽ báo lỗi `"Private application cannot have a default authorization link"` — lúc đó chỉ cần đặt Install Link về `None` và dùng **URL Generator** ở bước 2, hoặc bật tạm **Public Bot** để mời xong rồi tắt lại.)*
+2. **Mời bot vào server qua `OAuth2 → URL Generator`:**
+   - Ở thanh bên trái, mở **OAuth2 → URL Generator** *(không cần nhập Redirect URI hay bấm Save Changes)*.
+   - Trong **Scopes**: tích `bot` và `applications.commands`.
+   - Trong **Bot Permissions** (tự hiện bên dưới khi chọn `bot`): tích các quyền tối thiểu `View Channels`, `Send Messages`, `Embed Links`, `Attach Files` *(không nên cấp `Administrator`)*.
+   - Copy đường dẫn tại **Generated URL** ở cuối trang, dán vào trình duyệt → chọn server đích (tài khoản cần quyền **Manage Server**) → **Continue** → **Authorize**.
+3. **Bật Developer Mode & điền các ID vào `.env`:**
+   - Trong Discord Desktop/Web: **User Settings** (⚙️ góc dưới trái) → **App Settings → Advanced** → bật **Developer Mode** *(trên Mobile: Avatar → ⚙️ → **Advanced → Developer Mode**)*.
+   - Chuột phải vào tài khoản của bạn → **Copy User ID** → điền vào `DISCORD_ALLOWED_USER_IDS` (bắt buộc, hỗ trợ nhiều ID cách nhau bởi dấu `,`; bot mặc định **fail-closed** từ chối mọi user ngoài danh sách).
+   - Chuột phải vào biểu tượng server → **Copy Server ID** → điền vào `DISCORD_GUILD_ID` *(rất khuyến nghị để sync Slash Command tức thì; nếu bỏ trống, global sync có thể mất tới ~1 giờ)*.
+   - *(Tùy chọn)* Chuột phải vào kênh → **Copy Channel ID** để giới hạn kênh hợp lệ qua `DISCORD_ALLOWED_CHANNEL_IDS`, và chỉnh `DISCORD_BOT_EPHEMERAL` (`auto` | `true` | `false`, mặc định `auto` sẽ trả lời riêng tư cho các lệnh vận hành như `/status`, `/logs`, `/portfolio`, `/cooldowns`, `/restart`).
 
 ```bash
 # Kiểm tra cấu hình bot không mở kết nối

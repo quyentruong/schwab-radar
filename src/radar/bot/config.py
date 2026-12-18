@@ -133,6 +133,7 @@ class BotConfig:
     kalman_zscore_window: int = 20
     entry_zscore: float = -1.5
     exit_zscore: float = 1.0
+    auto_fetch_missing_cache: bool = True
 
     def __post_init__(self) -> None:
         if self.systemd_mode not in SUPPORTED_SYSTEMD_MODES:

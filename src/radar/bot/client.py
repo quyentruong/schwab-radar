@@ -203,7 +203,7 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="radar",
-            description="Xem HMM Regime của SPY và bảng xếp hạng Kalman Z-score watchlist từ cache",
+            description="Xem HMM Regime của SPY và xếp hạng Kalman Z-score watchlist (tự tải nếu thiếu cache)",
         )
         @app_commands.describe(
             timeframe="Khung thời gian nến trong cache (mặc định theo service)"
@@ -232,7 +232,7 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="chart",
-            description="Vẽ biểu đồ giá, đường Kalman Trend, Z-score và vùng nền HMM Regime",
+            description="Vẽ biểu đồ giá, Kalman Trend, Z-score và HMM Regime (tự tải nếu thiếu cache)",
         )
         @app_commands.describe(
             symbol="Mã cổ phiếu cần vẽ (ví dụ: NVDA, AAPL, QQQ)",
@@ -281,7 +281,7 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="backtest",
-            description="Chạy nhanh A/B Backtest (Kalman vs HMM+Kalman) trên dữ liệu cache",
+            description="Chạy nhanh A/B Backtest (Kalman vs HMM+Kalman, tự tải nếu thiếu cache)",
         )
         @app_commands.describe(
             symbol="Mã cổ phiếu cần kiểm thử (ví dụ: NVDA, AAPL)",
