@@ -304,9 +304,14 @@ def test_plotting_creates_output_png(tmp_path: Path) -> None:
     )
     result = be.run_ab_comparison(cfg, regime_df=spy_df, target_df=target_df)
     out_file = be.plot_backtest_results(result)
+    out_file_vi = be.plot_backtest_results(
+        result, output_path=tmp_path / "backtest_vi.png", lang="vi"
+    )
 
     assert out_file.exists()
     assert out_file.stat().st_size > 10_000
+    assert out_file_vi.exists()
+    assert out_file_vi.stat().st_size > 10_000
     report = be.format_ab_report(result)
     assert "Scenario A (Kalman Only)" in report
     assert "Scenario B (HMM + Kalman)" in report

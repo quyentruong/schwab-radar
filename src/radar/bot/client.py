@@ -24,6 +24,7 @@ from radar.bot.config import (
 from radar.bot.embeds import (
     RestartConfirmView,
     build_backtest_embed,
+    build_language_embed,
     build_portfolio_embed,
     build_radar_embed,
     build_status_embed,
@@ -37,11 +38,24 @@ from radar.bot.services import (
     QuantRadarService,
     WatchlistService,
 )
+from radar.bot.translator import RadarCommandTranslator
 from radar.data import TIMEZONE_ET
+from radar.i18n import (
+    LanguageState,
+    LanguageStore,
+    get_regime_label,
+    resolve_effective_language,
+    t,
+)
 from radar.scanner import SUPPORTED_SCANNER_TIMEFRAMES, AlertCooldownManager
 from radar.telemetry import RedactingFormatter, SecretRedactingFilter, redact_secrets
 
 logger = logging.getLogger(__name__)
+
+
+def _ls(key: str) -> app_commands.locale_str:
+    """Create a ``locale_str`` backed by the English catalog for ``RadarCommandTranslator``."""
+    return app_commands.locale_str(t(key, lang="en")[:100], key=key)
 
 
 def configure_bot_logging(
@@ -94,19 +108,41 @@ class SchwabRadarBot(discord.Client):
         self.watchlist_service = WatchlistService(config=config, secrets=self.secrets)
         self.portfolio_service = PortfolioService()
         self.dry_scan_service = DryRunScanService(secrets=self.secrets)
+        self.language_store: LanguageStore | None = (
+            LanguageStore(
+                state_path=config.language_path,
+                base_mode=config.language_mode,
+            )
+            if config.language_path is not None
+            else None
+        )
         self.heavy_semaphore = asyncio.Semaphore(2)
         self.restart_lock = asyncio.Lock()
 
         self._register_commands()
         self.tree.error(self._on_app_command_error)
 
+    def _effective_language_mode(self) -> str:
+        if self.language_store is not None:
+            return self.language_store.get_mode()
+        return self.config.language_mode
+
+    def _lang_for(self, interaction: discord.Interaction) -> str:
+        """Resolve concrete reply language (``'en'`` or ``'vi'``) for an interaction."""
+        mode = self._effective_language_mode()
+        return resolve_effective_language(
+            mode,
+            discord_locale=getattr(interaction, "locale", None),
+        )
+
     async def _authorize(self, interaction: discord.Interaction) -> bool:
         user_id = getattr(interaction.user, "id", None)
         channel_id = interaction.channel_id
         if self.guard.is_authorized(user_id, channel_id):
             return True
+        lang = self._lang_for(interaction)
         await interaction.response.send_message(
-            f"⛔ {self.guard.denial_reason(user_id, channel_id)}",
+            f"⛔ {self.guard.denial_reason(user_id, channel_id, lang=lang)}",
             ephemeral=True,
         )
         return False
@@ -122,7 +158,8 @@ class SchwabRadarBot(discord.Client):
             getattr(interaction.command, "name", "?"),
             safe_msg,
         )
-        text = f"❌ Lỗi khi thực thi lệnh: `{safe_msg}`"
+        lang = self._lang_for(interaction)
+        text = t("bot.error.command_failed", lang=lang, error=safe_msg)
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(text, ephemeral=True)
@@ -134,11 +171,12 @@ class SchwabRadarBot(discord.Client):
     def _register_commands(self) -> None:
         @self.tree.command(
             name="status",
-            description="Kiểm tra trạng thái service schwab-radar, uptime, audit cuối và cooldown",
+            description=_ls("bot.cmd.status.desc"),
         )
         async def status_cmd(interaction: discord.Interaction) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
 
@@ -150,7 +188,7 @@ class SchwabRadarBot(discord.Client):
                     state_path=self.config.cooldown_path,
                 ).list_active()
                 return build_status_embed(
-                    svc, audit, cd, timeframe=self.config.timeframe
+                    svc, audit, cd, timeframe=self.config.timeframe, lang=lang
                 )
 
             embed = await asyncio.to_thread(_gather)
@@ -158,22 +196,22 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="logs",
-            description="Xem N dòng log gần nhất của schwab-radar (tự đính kèm file .txt nếu dài)",
+            description=_ls("bot.cmd.logs.desc"),
         )
         @app_commands.describe(
-            lines=f"Số dòng log gần nhất (1-{MAX_LOG_LINES}, mặc định {DEFAULT_LOG_LINES})",
-            filter="Lọc theo mức độ hoặc từ khóa sự kiện",
-            source="Nguồn log: systemd journalctl hoặc file logs/signal_scanner.log",
+            lines=_ls("bot.cmd.logs.param.lines"),
+            filter=_ls("bot.cmd.logs.param.filter"),
+            source=_ls("bot.cmd.logs.param.source"),
         )
         @app_commands.choices(
             filter=[
-                app_commands.Choice(name="all", value="all"),
-                app_commands.Choice(name="error", value="error"),
-                app_commands.Choice(name="signal", value="signal"),
+                app_commands.Choice(name=_ls("bot.choice.filter.all"), value="all"),
+                app_commands.Choice(name=_ls("bot.choice.filter.error"), value="error"),
+                app_commands.Choice(name=_ls("bot.choice.filter.signal"), value="signal"),
             ],
             source=[
-                app_commands.Choice(name="journal", value="journal"),
-                app_commands.Choice(name="file", value="file"),
+                app_commands.Choice(name=_ls("bot.choice.source.journal"), value="journal"),
+                app_commands.Choice(name=_ls("bot.choice.source.file"), value="file"),
             ],
         )
         async def logs_cmd(
@@ -184,21 +222,31 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
 
             def _read() -> tuple[str, bytes | None, str | None]:
                 res = (
-                    self.log_inspector.read_file_logs(lines=lines, log_filter=filter)
+                    self.log_inspector.read_file_logs(
+                        lines=lines, log_filter=filter, lang=lang
+                    )
                     if source == "file"
                     else self.log_inspector.read_journal_logs(
                         lines=lines, log_filter=filter
                     )
                 )
-                return self.log_inspector.format_discord_payload(res)
+                return self.log_inspector.format_discord_payload(res, lang=lang)
 
             msg, file_bytes, filename = await asyncio.to_thread(_read)
-            header = f"📄 **Logs `{self.config.service_name}`** (`source={source}`, `filter={filter}`, `lines={lines}`)\n"
+            header = t(
+                "bot.msg.logs_header",
+                lang=lang,
+                service=self.config.service_name,
+                source=source,
+                filter=filter,
+                lines=lines,
+            )
             if file_bytes is not None and filename is not None:
                 attachment = discord.File(io.BytesIO(file_bytes), filename=filename)
                 await interaction.followup.send(
@@ -211,11 +259,9 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="radar",
-            description="Xem HMM Regime của SPY và xếp hạng Kalman Z-score watchlist (tự tải nếu thiếu cache)",
+            description=_ls("bot.cmd.radar.desc"),
         )
-        @app_commands.describe(
-            timeframe="Khung thời gian nến trong cache (mặc định theo service)"
-        )
+        @app_commands.describe(timeframe=_ls("bot.cmd.radar.param.timeframe"))
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1h", value="1h"),
@@ -228,23 +274,24 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             async with self.heavy_semaphore:
                 snapshot = await asyncio.to_thread(
-                    self.quant_service.build_radar_snapshot, timeframe
+                    self.quant_service.build_radar_snapshot, timeframe, lang=lang
                 )
             await interaction.followup.send(
-                embed=build_radar_embed(snapshot), ephemeral=ephemeral
+                embed=build_radar_embed(snapshot, lang=lang), ephemeral=ephemeral
             )
 
         @self.tree.command(
             name="chart",
-            description="Vẽ biểu đồ giá, Kalman Trend, Z-score và HMM Regime (tự tải nếu thiếu cache)",
+            description=_ls("bot.cmd.chart.desc"),
         )
         @app_commands.describe(
-            symbol="Mã cổ phiếu cần vẽ (ví dụ: NVDA, AAPL, QQQ)",
-            timeframe="Khung thời gian nến (mặc định theo service)",
+            symbol=_ls("bot.cmd.chart.param.symbol"),
+            timeframe=_ls("bot.cmd.chart.param.timeframe"),
         )
         @app_commands.choices(
             timeframe=[
@@ -260,23 +307,45 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             async with self.heavy_semaphore:
                 rendered = await asyncio.to_thread(
-                    self.quant_service.render_symbol_chart, symbol, timeframe
+                    self.quant_service.render_symbol_chart,
+                    symbol,
+                    timeframe,
+                    lang=lang,
                 )
 
             filename = f"chart_{rendered.symbol}_{rendered.timeframe}.png"
             bar_et = rendered.last_bar_utc.tz_convert(TIMEZONE_ET).strftime(
                 "%Y-%m-%d %H:%M ET"
             )
+            regime_label = get_regime_label(rendered.regime.regime, lang=lang)
             embed = discord.Embed(
-                title=f"📈 {rendered.symbol} ({rendered.timeframe}) — Kalman & HMM Chart",
+                title=t(
+                    "bot.msg.chart_title",
+                    lang=lang,
+                    symbol=rendered.symbol,
+                    timeframe=rendered.timeframe,
+                ),
                 description=(
-                    f"Bar cuối: `{bar_et}` | Close: `${rendered.close_price:,.2f}` | "
-                    f"Kalman Trend: `${rendered.kalman_trend:,.2f}` | Z-score: `{rendered.kalman_zscore:+.2f}`\n"
-                    f"SPY Regime: **{rendered.regime.label}** (`{rendered.regime.active_probability * 100:.1f}%`)"
+                    t(
+                        "bot.msg.chart_desc_line1",
+                        lang=lang,
+                        bar_et=bar_et,
+                        close=f"{rendered.close_price:,.2f}",
+                        trend=f"{rendered.kalman_trend:,.2f}",
+                        zscore=f"{rendered.kalman_zscore:+.2f}",
+                    )
+                    + "\n"
+                    + t(
+                        "bot.msg.chart_desc_line2",
+                        lang=lang,
+                        label=regime_label,
+                        prob=f"{rendered.regime.active_probability * 100:.1f}",
+                    )
                 ),
                 color=_regime_color(rendered.regime.regime),
                 timestamp=datetime.now(timezone.utc),
@@ -289,12 +358,12 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="backtest",
-            description="Chạy nhanh A/B Backtest (Kalman vs HMM+Kalman, tự tải nếu thiếu cache)",
+            description=_ls("bot.cmd.backtest.desc"),
         )
         @app_commands.describe(
-            symbol="Mã cổ phiếu cần kiểm thử (ví dụ: NVDA, AAPL)",
-            timeframe="Khung thời gian backtest (mặc định 1d)",
-            exit_on_crash="Thoát vị thế ngay khi SPY vào HMM State 2 (Crash)",
+            symbol=_ls("bot.cmd.backtest.param.symbol"),
+            timeframe=_ls("bot.cmd.backtest.param.timeframe"),
+            exit_on_crash=_ls("bot.cmd.backtest.param.exit_on_crash"),
         )
         @app_commands.choices(
             timeframe=[
@@ -311,6 +380,7 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             async with self.heavy_semaphore:
@@ -319,10 +389,11 @@ class SchwabRadarBot(discord.Client):
                     symbol,
                     timeframe,
                     exit_on_crash,
+                    lang=lang,
                 )
             cfg = bt_res.ab_result.config
             filename = f"backtest_{cfg.target_symbol}_{cfg.timeframe}.png"
-            embed = build_backtest_embed(bt_res)
+            embed = build_backtest_embed(bt_res, lang=lang)
             embed.set_image(url=f"attachment://{filename}")
             file_obj = discord.File(io.BytesIO(bt_res.png_bytes), filename=filename)
             await interaction.followup.send(
@@ -331,32 +402,33 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="portfolio",
-            description="Xem số dư, vị thế mở và lệnh chờ trên tài khoản Alpaca Paper (chỉ đọc)",
+            description=_ls("bot.cmd.portfolio.desc"),
         )
         async def portfolio_cmd(interaction: discord.Interaction) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             snapshot = await asyncio.to_thread(
                 self.portfolio_service.fetch_paper_portfolio
             )
             await interaction.followup.send(
-                embed=build_portfolio_embed(snapshot), ephemeral=ephemeral
+                embed=build_portfolio_embed(snapshot, lang=lang), ephemeral=ephemeral
             )
 
         @self.tree.command(
             name="cooldowns",
-            description="Xem hoặc xóa khóa chống spam 4h trong data/alert_cooldowns.json",
+            description=_ls("bot.cmd.cooldowns.desc"),
         )
         @app_commands.describe(
-            action="Chọn 'view' để xem hoặc 'clear' để xóa cooldown",
-            symbol="Mã cổ phiếu cần xóa (bỏ trống để xóa tất cả khi action=clear)",
+            action=_ls("bot.cmd.cooldowns.param.action"),
+            symbol=_ls("bot.cmd.cooldowns.param.symbol"),
         )
         @app_commands.choices(
             action=[
-                app_commands.Choice(name="view", value="view"),
-                app_commands.Choice(name="clear", value="clear"),
+                app_commands.Choice(name=_ls("bot.choice.cooldowns.view"), value="view"),
+                app_commands.Choice(name=_ls("bot.choice.cooldowns.clear"), value="clear"),
             ]
         )
         async def cooldowns_cmd(
@@ -366,6 +438,7 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
 
@@ -379,25 +452,36 @@ class SchwabRadarBot(discord.Client):
                     target = (
                         symbol.strip().upper() if symbol and symbol.strip() else "ALL"
                     )
-                    return f"🧹 Đã xóa `{removed}` cooldown cho `{target}`."
+                    return t(
+                        "bot.msg.cooldowns_cleared",
+                        lang=lang,
+                        count=removed,
+                        target=target,
+                    )
 
                 active = mgr.list_active()
                 if not active:
-                    return "✅ Hiện không có mã nào đang trong thời gian cooldown."
+                    return t("bot.msg.cooldowns_empty", lang=lang)
                 lines = [
-                    f"• `{sym}` (`{sig}`): còn `{format_duration_compact(rem)}`"
+                    t(
+                        "bot.msg.cooldowns_item",
+                        lang=lang,
+                        symbol=sym,
+                        signal=sig,
+                        remaining=format_duration_compact(rem),
+                    )
                     for sym, sig, rem in active
                 ]
-                return "⏳ **Active Cooldowns:**\n" + "\n".join(lines)
+                return t("bot.msg.cooldowns_header", lang=lang) + "\n".join(lines)
 
             text = await asyncio.to_thread(_run_cooldown)
             await interaction.followup.send(content=text, ephemeral=ephemeral)
 
         @self.tree.command(
             name="scan-now",
-            description="Chạy thử 1 vòng quét main.py scan --run-once --dry-run ngay lập tức",
+            description=_ls("bot.cmd.scan_now.desc"),
         )
-        @app_commands.describe(timeframe="Khung thời gian scanner (1h hoặc 15m)")
+        @app_commands.describe(timeframe=_ls("bot.cmd.scan_now.param.timeframe"))
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1h", value="1h"),
@@ -409,6 +493,7 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             tf = (timeframe or self.config.timeframe).strip().lower()
             if tf not in SUPPORTED_SCANNER_TIMEFRAMES:
                 tf = "1h"
@@ -416,10 +501,18 @@ class SchwabRadarBot(discord.Client):
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
 
             async with self.heavy_semaphore:
-                code, output = await self.dry_scan_service.run_dry_scan(timeframe=tf)
+                code, output = await self.dry_scan_service.run_dry_scan(
+                    timeframe=tf, lang=lang
+                )
 
             badge = "✅" if code == 0 else "⚠️"
-            header = f"{badge} **Dry-Run Scan (`--run-once --dry-run --timeframe {tf}`)** | exit=`{code}`\n"
+            header = t(
+                "bot.msg.scan_now_header",
+                lang=lang,
+                badge=badge,
+                timeframe=tf,
+                code=code,
+            )
             if len(output) <= MAX_DISCORD_INLINE_CHARS:
                 body = f"```text\n{output or '(no output)'}\n```"
                 await interaction.followup.send(
@@ -438,50 +531,114 @@ class SchwabRadarBot(discord.Client):
 
         @self.tree.command(
             name="restart",
-            description="Khởi động lại service schwab-radar từ xa (có nút xác nhận Confirm/Cancel)",
+            description=_ls("bot.cmd.restart.desc"),
         )
         async def restart_cmd(interaction: discord.Interaction) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             view = RestartConfirmView(
                 requester_id=interaction.user.id,
                 service_inspector=self.service_inspector,
                 restart_lock=self.restart_lock,
+                lang=lang,
             )
             await interaction.response.send_message(
-                f"⚠️ Bạn có chắc muốn restart `{self.config.service_name}.service` ({self.config.systemd_mode} mode)?",
+                t(
+                    "bot.msg.restart_prompt",
+                    lang=lang,
+                    service=self.config.service_name,
+                    mode=self.config.systemd_mode,
+                ),
                 view=view,
                 ephemeral=ephemeral,
             )
             view.message = await interaction.original_response()
 
+        @self.tree.command(
+            name="language",
+            description=_ls("bot.cmd.language.desc"),
+        )
+        @app_commands.describe(mode=_ls("bot.cmd.language.param.mode"))
+        @app_commands.choices(
+            mode=[
+                app_commands.Choice(name=_ls("bot.choice.language.auto"), value="auto"),
+                app_commands.Choice(name=_ls("bot.choice.language.en"), value="en"),
+                app_commands.Choice(name=_ls("bot.choice.language.vi"), value="vi"),
+            ]
+        )
+        async def language_cmd(
+            interaction: discord.Interaction,
+            mode: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+
+            store = self.language_store
+            cli_override = store is None
+            updated = False
+            if store is None:
+                state = LanguageState(
+                    mode=self.config.language_mode,
+                    base_mode=self.config.language_mode,
+                    is_customized=False,
+                )
+            elif mode is not None:
+                updated = True
+                state = await asyncio.to_thread(
+                    store.set_mode,
+                    mode,
+                    updated_by=f"discord:{interaction.user.id}",
+                )
+            else:
+                state = await asyncio.to_thread(store.get_state)
+
+            eff_bot = resolve_effective_language(
+                state.mode,
+                discord_locale=getattr(interaction, "locale", None),
+            )
+            eff_scanner = resolve_effective_language(state.mode)
+            embed = build_language_embed(
+                state,
+                effective_bot_lang=eff_bot,
+                effective_scanner_lang=eff_scanner,
+                updated=updated,
+                cli_override=cli_override,
+                lang=eff_bot,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
         watchlist_group = app_commands.Group(
             name="watchlist",
-            description="Quản lý danh sách cổ phiếu theo dõi (watchlist overlay trên .env)",
+            description=_ls("bot.cmd.watchlist.desc"),
         )
 
         @watchlist_group.command(
             name="list",
-            description="Xem watchlist hiệu lực, overlay so với .env và trạng thái cache",
+            description=_ls("bot.cmd.watchlist.list.desc"),
         )
         async def watchlist_list_cmd(interaction: discord.Interaction) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             snapshot = await asyncio.to_thread(self.watchlist_service.get_status)
             await interaction.followup.send(
-                embed=build_watchlist_status_embed(snapshot), ephemeral=ephemeral
+                embed=build_watchlist_status_embed(snapshot, lang=lang),
+                ephemeral=ephemeral,
             )
 
         @watchlist_group.command(
             name="add",
-            description="Thêm 1 hoặc nhiều mã cổ phiếu vào watchlist (ví dụ: TSLA, AMD)",
+            description=_ls("bot.cmd.watchlist.add.desc"),
         )
         @app_commands.describe(
-            symbols="Mã cổ phiếu phân tách bằng dấu phẩy hoặc khoảng trắng (ví dụ: TSLA, AMD)",
-            validate="Kiểm tra mã trên API và tải sẵn cache OHLCV trước khi lưu (mặc định: True)",
+            symbols=_ls("bot.cmd.watchlist.add.param.symbols"),
+            validate=_ls("bot.cmd.watchlist.add.param.validate"),
         )
         async def watchlist_add_cmd(
             interaction: discord.Interaction,
@@ -490,6 +647,7 @@ class SchwabRadarBot(discord.Client):
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             updated_by = f"discord:{interaction.user.id}"
@@ -500,6 +658,7 @@ class SchwabRadarBot(discord.Client):
                         symbols,
                         validate=True,
                         updated_by=updated_by,
+                        lang=lang,
                     )
             else:
                 result = await asyncio.to_thread(
@@ -507,24 +666,25 @@ class SchwabRadarBot(discord.Client):
                     symbols,
                     validate=False,
                     updated_by=updated_by,
+                    lang=lang,
                 )
             await interaction.followup.send(
-                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+                embed=build_watchlist_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
             )
 
         @watchlist_group.command(
             name="remove",
-            description="Xóa 1 hoặc nhiều mã cổ phiếu khỏi watchlist hiệu lực",
+            description=_ls("bot.cmd.watchlist.remove.desc"),
         )
-        @app_commands.describe(
-            symbols="Mã cổ phiếu cần xóa phân tách bằng dấu phẩy hoặc khoảng trắng"
-        )
+        @app_commands.describe(symbols=_ls("bot.cmd.watchlist.remove.param.symbols"))
         async def watchlist_remove_cmd(
             interaction: discord.Interaction,
             symbols: str,
         ) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             result = await asyncio.to_thread(
@@ -533,26 +693,30 @@ class SchwabRadarBot(discord.Client):
                 updated_by=f"discord:{interaction.user.id}",
             )
             await interaction.followup.send(
-                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+                embed=build_watchlist_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
             )
 
         @watchlist_group.command(
             name="reset",
-            description="Xóa overlay tùy chỉnh và khôi phục về DEFAULT_WATCHLIST trong .env",
+            description=_ls("bot.cmd.watchlist.reset.desc"),
         )
         async def watchlist_reset_cmd(interaction: discord.Interaction) -> None:
             if not await self._authorize(interaction):
                 return
+            lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=True)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
             result = await asyncio.to_thread(self.watchlist_service.reset)
             await interaction.followup.send(
-                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+                embed=build_watchlist_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
             )
 
         self.tree.add_command(watchlist_group)
 
     async def setup_hook(self) -> None:
+        await self.tree.set_translator(RadarCommandTranslator())
         if self.config.guild_id is not None:
             guild_obj = discord.Object(id=self.config.guild_id)
             self.tree.copy_global_to(guild=guild_obj)

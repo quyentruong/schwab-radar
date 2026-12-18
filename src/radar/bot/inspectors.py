@@ -20,6 +20,7 @@ from radar.bot.config import (
     SUPPORTED_LOG_FILTERS,
     format_duration_compact,
 )
+from radar.i18n import DEFAULT_LANGUAGE, t
 from radar.telemetry import (
     DEFAULT_AUDIT_LOG_NAME,
     DEFAULT_LOG_DIR,
@@ -207,7 +208,7 @@ class SystemdServiceInspector:
             n_restarts=n_restarts,
         )
 
-    def restart_service(self) -> tuple[bool, str]:
+    def restart_service(self, *, lang: str = DEFAULT_LANGUAGE) -> tuple[bool, str]:
         """Restart the scanner ``systemd`` unit and return ``(success, message)``."""
         unit = f"{self.service_name}.service"
         cmd = self._base_systemctl_cmd() + ["restart", unit]
@@ -218,11 +219,20 @@ class SystemdServiceInspector:
         except (OSError, subprocess.SubprocessError) as exc:
             return (
                 False,
-                f"Không thể thực thi systemctl: {redact_secrets(str(exc), self.secrets)}",
+                t(
+                    "bot.msg.restart_systemctl_error",
+                    lang=lang,
+                    error=redact_secrets(str(exc), self.secrets),
+                ),
             )
 
         if proc.returncode == 0:
-            return True, f"Đã restart `{unit}` ({self.systemd_mode} mode) thành công."
+            return True, t(
+                "bot.msg.restart_success",
+                lang=lang,
+                unit=unit,
+                mode=self.systemd_mode,
+            )
 
         detail = redact_secrets(
             (proc.stderr or proc.stdout or "").strip(), self.secrets
@@ -231,13 +241,16 @@ class SystemdServiceInspector:
             hint in detail.lower()
             for hint in ("interactive authentication", "access denied", "permission")
         ):
-            detail = (
-                f"{detail}\n(Lưu ý: service chạy ở `--system` mode dưới user thường sẽ cần "
-                "rule polkit/sudoers nếu muốn restart từ bot.)"
-            )
+            detail = f"{detail}\n{t('bot.msg.restart_polkit_note', lang=lang)}"
         return (
             False,
-            detail or f"`systemctl restart {unit}` trả về mã lỗi {proc.returncode}.",
+            detail
+            or t(
+                "bot.msg.restart_failed_code",
+                lang=lang,
+                unit=unit,
+                code=proc.returncode,
+            ),
         )
 
 
@@ -252,6 +265,7 @@ class AuditSummary:
     evaluated_symbols: int = 0
     actionable_signals: int = 0
     error_count: int = 0
+    regime: int | None = None
 
 
 @dataclass(frozen=True)
@@ -354,7 +368,11 @@ class LogInspector:
         )
 
     def read_file_logs(
-        self, lines: int = DEFAULT_LOG_LINES, log_filter: str = "all"
+        self,
+        lines: int = DEFAULT_LOG_LINES,
+        log_filter: str = "all",
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> LogReadResult:
         """Read tail lines from ``logs/signal_scanner.log``."""
         clamped = max(1, min(int(lines), MAX_LOG_LINES))
@@ -365,7 +383,7 @@ class LogInspector:
                 source="file",
                 log_filter=log_filter,
                 lines=(),
-                error_message=f"Không tìm thấy file log `{log_path}`.",
+                error_message=t("bot.msg.logs_file_missing", lang=lang, path=log_path),
             )
 
         try:
@@ -471,6 +489,12 @@ class LogInspector:
         prob_crash = (
             float(prob_crash_raw) if isinstance(prob_crash_raw, (int, float)) else None
         )
+        regime_raw = last.get("regime")
+        regime_id = (
+            int(regime_raw)
+            if isinstance(regime_raw, int) and not isinstance(regime_raw, bool)
+            else None
+        )
         return AuditSummary(
             last_event_utc=last_dt,
             last_event_type="scan",
@@ -479,21 +503,35 @@ class LogInspector:
             evaluated_symbols=len(cycle_rows),
             actionable_signals=actionable,
             error_count=errors,
+            regime=regime_id,
         )
 
     def format_discord_payload(
-        self, result: LogReadResult
+        self,
+        result: LogReadResult,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> tuple[str, bytes | None, str | None]:
         """Format log lines for Discord inline display or attach ``.txt`` when exceeding limit."""
         if result.error_message:
             return (
-                f"⚠️ Không thể đọc log (`{result.source}`): `{result.error_message[:1500]}`",
+                t(
+                    "bot.msg.logs_read_error",
+                    lang=lang,
+                    source=result.source,
+                    error=result.error_message[:1500],
+                ),
                 None,
                 None,
             )
         if not result.lines:
             return (
-                f"ℹ️ Không có dòng log nào khớp bộ lọc `{result.log_filter}` (`{result.source}`).",
+                t(
+                    "bot.msg.logs_empty",
+                    lang=lang,
+                    log_filter=result.log_filter,
+                    source=result.source,
+                ),
                 None,
                 None,
             )
@@ -505,8 +543,13 @@ class LogInspector:
         preview = text[-MAX_DISCORD_ATTACHMENT_PREVIEW_CHARS:]
         filename = f"{self.service_name}-logs-{result.log_filter}.txt"
         return (
-            f"Log dài `{len(text)}` ký tự nên đã đính kèm file `{filename}` (preview phần cuối):\n"
-            f"```text\n{preview}\n```",
+            t(
+                "bot.msg.logs_attached",
+                lang=lang,
+                length=len(text),
+                filename=filename,
+            )
+            + f"```text\n{preview}\n```",
             text.encode("utf-8"),
             filename,
         )

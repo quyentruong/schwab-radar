@@ -992,3 +992,55 @@ def test_scanner_hot_reloads_watchlist_overlay_between_cycles(tmp_path: Path) ->
     summary2 = scanner.run_scan_cycle(now_utc=ref_utc)
     assert seen_symbol_batches[1] == ("SPY", "NVDA", "TSLA")
     assert summary2.evaluated_symbols == 3
+
+
+def test_scanner_hot_reloads_language_state_between_cycles(tmp_path: Path) -> None:
+    from radar.i18n import LanguageStore
+
+    lang_path = tmp_path / "language.json"
+    lang_store = LanguageStore(state_path=lang_path, base_mode="auto")
+
+    spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
+    frames = {"SPY": spy_df, "NVDA": nvda_df}
+
+    class FakeLoader:
+        def update_watchlist_history(
+            self,
+            symbols: tuple[str, ...],
+            timeframes: tuple[str, ...],
+            extended_hours: bool = False,
+        ) -> dict[str, dict[str, pd.DataFrame]]:
+            return {sym: {timeframes[0]: frames[sym]} for sym in symbols if sym in frames}
+
+        def get_realtime_quotes(self, symbols: tuple[str, ...]) -> pd.DataFrame:
+            return pd.DataFrame(
+                {
+                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in symbols],
+                    "net_percent_change": [0.0 for _ in symbols],
+                },
+                index=pd.Index(symbols, name="symbol"),
+            )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("SPY", "NVDA"),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "alert_cooldowns.json",
+        language_mode="auto",
+        language_state_path=lang_path,
+        dry_run=True,
+    )
+    notifier = ss.DiscordNotifier(webhook_url="", dry_run=True)
+    scanner = ss.SignalScanner(config=cfg, loader=FakeLoader(), notifier=notifier)
+
+    ref_utc = spy_df.index[-1].to_pydatetime() + timedelta(hours=2)
+    scanner.run_scan_cycle(now_utc=ref_utc)
+    assert notifier.language == "en"
+
+    lang_store.set_mode("vi", updated_by="discord:99")
+    scanner.run_scan_cycle(now_utc=ref_utc)
+    assert notifier.language == "vi"
+
+    lang_store.set_mode("en", updated_by="discord:99")
+    scanner.run_scan_cycle(now_utc=ref_utc)
+    assert notifier.language == "en"

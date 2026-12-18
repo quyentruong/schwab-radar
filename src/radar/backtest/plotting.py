@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 
 from radar.backtest.models import ABComparisonResult
-from radar.quant import REGIME_COLORS, REGIME_LABELS
+from radar.i18n import DEFAULT_LANGUAGE, get_regime_label, normalize_language, t
+from radar.quant import REGIME_COLORS
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -53,8 +54,11 @@ def plot_backtest_results(
     result: ABComparisonResult,
     output_path: str | Path | None = None,
     show: bool = False,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
 ) -> Path:
     """Plot price, HMM regime background bands, Kalman trend/z-score, signals, and equity."""
+    clean_lang = normalize_language(lang)
     import matplotlib
 
     matplotlib.use("Agg")
@@ -100,7 +104,7 @@ def plot_backtest_results(
         eval_df["close"],
         color="#1f2d3d",
         linewidth=1.5,
-        label=f"{cfg.target_symbol} Close",
+        label=t("chart.label_close", lang=clean_lang, symbol=cfg.target_symbol),
         zorder=3,
     )
     ax_price.plot(
@@ -109,7 +113,7 @@ def plot_backtest_results(
         color="#2980b9",
         linewidth=1.4,
         linestyle="--",
-        label="Kalman Smoothed Trend",
+        label=t("chart.bt.kalman_smoothed", lang=clean_lang),
         zorder=4,
     )
 
@@ -129,7 +133,7 @@ def plot_backtest_results(
                 edgecolor="black",
                 linewidth=0.6,
                 zorder=6,
-                label="Scenario B BUY",
+                label=t("chart.bt.buy_marker", lang=clean_lang),
             )
         if not sells.empty:
             ax_price.scatter(
@@ -141,7 +145,7 @@ def plot_backtest_results(
                 edgecolor="black",
                 linewidth=0.6,
                 zorder=6,
-                label="Scenario B SELL",
+                label=t("chart.bt.sell_marker", lang=clean_lang),
             )
         if not blocked.empty:
             ax_price.scatter(
@@ -152,11 +156,15 @@ def plot_backtest_results(
                 color="#8e44ad",
                 linewidth=1.8,
                 zorder=6,
-                label="Blocked Buy (HMM State 2)",
+                label=t("chart.bt.blocked_marker", lang=clean_lang),
             )
 
     regime_patches = [
-        mpatches.Patch(color=REGIME_COLORS[k], alpha=0.25, label=REGIME_LABELS[k])
+        mpatches.Patch(
+            color=REGIME_COLORS[k],
+            alpha=0.25,
+            label=get_regime_label(k, lang=clean_lang),
+        )
         for k in (0, 1, 2)
     ]
     handles, _ = ax_price.get_legend_handles_labels()
@@ -167,10 +175,16 @@ def plot_backtest_results(
         ncol=2,
         framealpha=0.92,
     )
-    ax_price.set_ylabel("Price ($)", fontsize=10)
+    ax_price.set_ylabel(t("chart.ylabel_price", lang=clean_lang), fontsize=10)
     ax_price.set_title(
-        f"{cfg.target_symbol} ({cfg.timeframe}) — Causal 2-Tier Backtest "
-        f"(Tier 1: {cfg.regime_symbol} HMM | Tier 2: Kalman Filter | Slippage: {cfg.slippage_rate * 100:.2f}%/side)",
+        t(
+            "chart.bt.title",
+            lang=clean_lang,
+            symbol=cfg.target_symbol,
+            timeframe=cfg.timeframe,
+            regime_symbol=cfg.regime_symbol,
+            slippage=f"{cfg.slippage_rate * 100:.2f}",
+        ),
         fontsize=12.5,
         fontweight="bold",
     )
@@ -181,24 +195,32 @@ def plot_backtest_results(
         z_decision,
         color="#34495e",
         linewidth=1.1,
-        label="Kalman Residual Z-score [t-1]",
+        label=t("chart.bt.z_label", lang=clean_lang),
     )
     ax_z.axhline(
         cfg.entry_zscore,
         color="#00897b",
         linestyle="--",
         linewidth=1.0,
-        label=f"Entry ({cfg.entry_zscore:+.1f})",
+        label=t(
+            "chart.bt.entry_threshold",
+            lang=clean_lang,
+            threshold=f"{cfg.entry_zscore:+.1f}",
+        ),
     )
     ax_z.axhline(
         cfg.exit_zscore,
         color="#c0392b",
         linestyle="--",
         linewidth=1.0,
-        label=f"Exit ({cfg.exit_zscore:+.1f})",
+        label=t(
+            "chart.bt.exit_threshold",
+            lang=clean_lang,
+            threshold=f"{cfg.exit_zscore:+.1f}",
+        ),
     )
     ax_z.axhline(0.0, color="#7f8c8d", linestyle=":", linewidth=0.9)
-    ax_z.set_ylabel("Z-score", fontsize=10)
+    ax_z.set_ylabel(t("chart.ylabel_zscore", lang=clean_lang), fontsize=10)
     ax_z.legend(loc="upper left", fontsize=8.5, ncol=3, framealpha=0.9)
 
     eq_a = result.scenario_a.equity_curve
@@ -213,10 +235,13 @@ def plot_backtest_results(
         eq_a.values,
         color="#e67e22",
         linewidth=1.6,
-        label=(
-            f"Scenario A (Kalman Only): Ret={ma['total_return_pct']:+.1f}%, "
-            f"Sharpe={ma['sharpe_ratio']:.2f}, MaxDD={ma['max_drawdown_pct']:.1f}%, "
-            f"WR={ma['win_rate_pct']:.1f}%"
+        label=t(
+            "chart.bt.legend_a",
+            lang=clean_lang,
+            ret=f"{ma['total_return_pct']:+.1f}",
+            sharpe=f"{ma['sharpe_ratio']:.2f}",
+            maxdd=f"{ma['max_drawdown_pct']:.1f}",
+            wr=f"{ma['win_rate_pct']:.1f}",
         ),
     )
     ax_eq.plot(
@@ -224,10 +249,13 @@ def plot_backtest_results(
         eq_b.values,
         color="#1b7f5c",
         linewidth=2.0,
-        label=(
-            f"Scenario B (HMM + Kalman): Ret={mb['total_return_pct']:+.1f}%, "
-            f"Sharpe={mb['sharpe_ratio']:.2f}, MaxDD={mb['max_drawdown_pct']:.1f}%, "
-            f"WR={mb['win_rate_pct']:.1f}%"
+        label=t(
+            "chart.bt.legend_b",
+            lang=clean_lang,
+            ret=f"{mb['total_return_pct']:+.1f}",
+            sharpe=f"{mb['sharpe_ratio']:.2f}",
+            maxdd=f"{mb['max_drawdown_pct']:.1f}",
+            wr=f"{mb['win_rate_pct']:.1f}",
         ),
     )
     ax_eq.plot(
@@ -236,13 +264,16 @@ def plot_backtest_results(
         color="#7f8c8d",
         linewidth=1.2,
         linestyle=":",
-        label=(
-            f"Buy & Hold: Ret={mbh['total_return_pct']:+.1f}%, "
-            f"Sharpe={mbh['sharpe_ratio']:.2f}, MaxDD={mbh['max_drawdown_pct']:.1f}%"
+        label=t(
+            "chart.bt.legend_bh",
+            lang=clean_lang,
+            ret=f"{mbh['total_return_pct']:+.1f}",
+            sharpe=f"{mbh['sharpe_ratio']:.2f}",
+            maxdd=f"{mbh['max_drawdown_pct']:.1f}",
         ),
     )
-    ax_eq.set_ylabel("Equity ($)", fontsize=10)
-    ax_eq.set_xlabel("Date (UTC)", fontsize=10)
+    ax_eq.set_ylabel(t("chart.ylabel_equity", lang=clean_lang), fontsize=10)
+    ax_eq.set_xlabel(t("chart.xlabel_date_utc", lang=clean_lang), fontsize=10)
     ax_eq.legend(loc="upper left", fontsize=8.5, framealpha=0.92)
     ax_eq.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
 

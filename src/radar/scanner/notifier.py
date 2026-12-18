@@ -13,6 +13,12 @@ import requests
 
 from radar.data import TIMEZONE_ET, ConfigurationError
 from radar.execution import TradeExecutionResult
+from radar.i18n import (
+    DEFAULT_LANGUAGE,
+    get_regime_label,
+    normalize_language,
+    t,
+)
 from radar.scanner.models import (
     DISCORD_COLOR_ALERT_RED,
     DISCORD_COLOR_CALM,
@@ -28,38 +34,65 @@ from radar.telemetry import redact_secrets
 logger = logging.getLogger(__name__)
 
 
-def _format_trade_result_field(trade_result: TradeExecutionResult) -> dict[str, Any]:
+def _format_trade_result_field(
+    trade_result: TradeExecutionResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> dict[str, Any]:
     """Format an Alpaca Paper order/skip/fail outcome into a Discord Embed field."""
-    lines: list[str] = [f"Action: **{trade_result.action}**"]
+    lines: list[str] = [t("scanner.trade.action", lang=lang, action=trade_result.action)]
     if trade_result.order_id:
         lines.append(
-            f"Order ID: `{trade_result.order_id[:16]}` (`{trade_result.status or 'accepted'}`)"
+            t(
+                "scanner.trade.order_id",
+                lang=lang,
+                order_id=trade_result.order_id[:16],
+                status=trade_result.status or "accepted",
+            )
         )
     if trade_result.notional is not None:
-        lines.append(f"Notional: `${trade_result.notional:,.2f}`")
+        lines.append(
+            t("scanner.trade.notional", lang=lang, notional=f"{trade_result.notional:,.2f}")
+        )
     if trade_result.qty is not None:
-        lines.append(f"Qty: `{trade_result.qty:g}` sh")
+        lines.append(t("scanner.trade.qty", lang=lang, qty=f"{trade_result.qty:g}"))
     if trade_result.unrealized_pl is not None:
         pct_str = (
             f" ({trade_result.unrealized_plpc * 100:+.2f}%)"
             if trade_result.unrealized_plpc is not None
             else ""
         )
-        lines.append(f"Est. P&L: `${trade_result.unrealized_pl:+,.2f}`{pct_str}")
+        lines.append(
+            t(
+                "scanner.trade.est_pnl",
+                lang=lang,
+                pnl=f"{trade_result.unrealized_pl:+,.2f}",
+                pct_suffix=pct_str,
+            )
+        )
     if trade_result.reason:
-        lines.append(f"Detail: {trade_result.reason}")
+        lines.append(t("scanner.trade.detail", lang=lang, reason=trade_result.reason))
     if trade_result.account_equity is not None and trade_result.account_cash is not None:
         pos_str = (
-            f" | Positions: `{trade_result.open_positions_count}`"
+            t(
+                "scanner.trade.positions_suffix",
+                lang=lang,
+                count=trade_result.open_positions_count,
+            )
             if trade_result.open_positions_count is not None
             else ""
         )
         lines.append(
-            f"Paper Equity: `${trade_result.account_equity:,.2f}` | "
-            f"Cash: `${trade_result.account_cash:,.2f}`{pos_str}"
+            t(
+                "scanner.trade.account_line",
+                lang=lang,
+                equity=f"{trade_result.account_equity:,.2f}",
+                cash=f"{trade_result.account_cash:,.2f}",
+                pos_str=pos_str,
+            )
         )
     return {
-        "name": "Alpaca Paper Execution",
+        "name": t("scanner.trade.field_name", lang=lang),
         "value": "\n".join(lines)[:1024],
         "inline": False,
     }
@@ -77,23 +110,38 @@ def build_signal_embed(
     signal_event: SignalEvent,
     cooldown_hours: float = 4.0,
     trade_result: TradeExecutionResult | None = None,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
     """Build a Discord Embed dict for a triggered Tier 1 + Tier 2 trading signal."""
+    clean_lang = normalize_language(lang)
     reg = signal_event.regime
+    regime_label = get_regime_label(reg.regime, lang=clean_lang)
     bar_et_str = _to_et_str(signal_event.bar_timestamp)
 
     if signal_event.signal_type == "EXIT":
-        title = f"📤 EXIT SIGNAL: {signal_event.symbol}"
+        title = t("scanner.signal.exit_title", lang=clean_lang, symbol=signal_event.symbol)
         color = DISCORD_COLOR_ALERT_RED
-        threshold_desc = (
-            f"`{signal_event.kalman_zscore:+.2f}` (Exit >= `{signal_event.entry_threshold:+.2f}`)"
+        threshold_desc = t(
+            "scanner.signal.exit_threshold",
+            lang=clean_lang,
+            zscore=f"{signal_event.kalman_zscore:+.2f}",
+            threshold=f"{signal_event.entry_threshold:+.2f}",
         )
     else:
         emoji = "🟢" if reg.regime == 0 else "🟠"
-        title = f"{emoji} BUY ALERT: {signal_event.symbol}"
+        title = t(
+            "scanner.signal.buy_title",
+            lang=clean_lang,
+            emoji=emoji,
+            symbol=signal_event.symbol,
+        )
         color = DISCORD_COLOR_CALM if reg.regime == 0 else DISCORD_COLOR_NOISY
-        threshold_desc = (
-            f"`{signal_event.kalman_zscore:+.2f}` (Trigger <= `{signal_event.entry_threshold:+.2f}`)"
+        threshold_desc = t(
+            "scanner.signal.buy_threshold",
+            lang=clean_lang,
+            zscore=f"{signal_event.kalman_zscore:+.2f}",
+            threshold=f"{signal_event.entry_threshold:+.2f}",
         )
 
     change_str = (
@@ -104,43 +152,60 @@ def build_signal_embed(
     )
     price_val = f"**${signal_event.current_price:,.2f}**{change_str}"
     if abs(signal_event.current_price - signal_event.bar_close_price) > 1e-4:
-        price_val += f"\nClosed Bar: `${signal_event.bar_close_price:,.2f}`"
+        price_val += "\n" + t(
+            "scanner.signal.closed_bar",
+            lang=clean_lang,
+            price=f"{signal_event.bar_close_price:,.2f}",
+        )
 
     regime_val = (
-        f"**{reg.label}** ({reg.active_probability * 100:.1f}%)\n"
-        f"Calm: `{reg.prob_calm * 100:.1f}%` | "
-        f"Noisy: `{reg.prob_noisy * 100:.1f}%` | "
-        f"High-Vol: `{reg.prob_crash * 100:.1f}%`"
+        f"**{regime_label}** ({reg.active_probability * 100:.1f}%)\n"
+        + t(
+            "scanner.signal.regime_probs",
+            lang=clean_lang,
+            calm=f"{reg.prob_calm * 100:.1f}",
+            noisy=f"{reg.prob_noisy * 100:.1f}",
+            crash=f"{reg.prob_crash * 100:.1f}",
+        )
     )
 
-    kalman_val = (
-        f"Z-score: {threshold_desc}\n"
-        f"Kalman Trend: `${signal_event.kalman_trend:,.2f}`\n"
-        f"Trend Deviation: `{signal_event.trend_deviation_pct:+.2f}%`"
+    kalman_val = t(
+        "scanner.signal.kalman_value",
+        lang=clean_lang,
+        threshold_desc=threshold_desc,
+        trend=f"{signal_event.kalman_trend:,.2f}",
+        dev=f"{signal_event.trend_deviation_pct:+.2f}",
     )
 
     fields: list[dict[str, Any]] = [
-        {"name": "Symbol & Current Price", "value": price_val, "inline": True},
-        {"name": "Closed Candle (ET)", "value": bar_et_str, "inline": True},
-        {"name": "Tier 1 — HMM Regime", "value": regime_val, "inline": False},
-        {"name": "Tier 2 — Kalman Filter", "value": kalman_val, "inline": False},
+        {"name": t("scanner.signal.field_price", lang=clean_lang), "value": price_val, "inline": True},
+        {"name": t("scanner.signal.field_candle", lang=clean_lang), "value": bar_et_str, "inline": True},
+        {"name": t("scanner.signal.field_tier1", lang=clean_lang), "value": regime_val, "inline": False},
+        {"name": t("scanner.signal.field_tier2", lang=clean_lang), "value": kalman_val, "inline": False},
     ]
     if trade_result is not None:
-        fields.append(_format_trade_result_field(trade_result))
-        mode_tag = "Paper Auto-Trade"
+        fields.append(_format_trade_result_field(trade_result, lang=clean_lang))
+        mode_tag = t("scanner.signal.mode_paper", lang=clean_lang)
     else:
-        mode_tag = "Alert-Only (No Auto-Order)"
+        mode_tag = t("scanner.signal.mode_alert_only", lang=clean_lang)
 
     return {
         "title": title,
-        "description": (
-            f"Tier 1 (`{reg.symbol}` HMM) + Tier 2 (Kalman Filter) triggered on "
-            f"**{signal_event.timeframe}** candle close."
+        "description": t(
+            "scanner.signal.description",
+            lang=clean_lang,
+            regime_symbol=reg.symbol,
+            timeframe=signal_event.timeframe,
         ),
         "color": color,
         "fields": fields,
         "footer": {
-            "text": f"Schwab Radar • {mode_tag} • Cooldown {cooldown_hours:g}h"
+            "text": t(
+                "scanner.signal.footer",
+                lang=clean_lang,
+                mode=mode_tag,
+                cooldown=f"{cooldown_hours:g}",
+            )
         },
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -149,23 +214,36 @@ def build_signal_embed(
 def build_trade_execution_embed(
     trade_result: TradeExecutionResult,
     regime: RegimeSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
     """Build a Discord Embed reporting an automated Paper position exit."""
+    clean_lang = normalize_language(lang)
+    regime_label = get_regime_label(regime.regime, lang=clean_lang)
     bar_et_str = _to_et_str(regime.bar_timestamp)
     emoji = "💰" if trade_result.executed else "⚠️"
     color = DISCORD_COLOR_NOISY if trade_result.executed else DISCORD_COLOR_ALERT_RED
     return {
-        "title": f"{emoji} PAPER {trade_result.action}: {trade_result.symbol}",
-        "description": (
-            f"Tier 1 (`{regime.symbol}` HMM) entered **{regime.label}** "
-            f"(High-Vol prob `{regime.prob_crash * 100:.1f}%`)."
+        "title": t(
+            "scanner.exec.title",
+            lang=clean_lang,
+            emoji=emoji,
+            action=trade_result.action,
+            symbol=trade_result.symbol,
+        ),
+        "description": t(
+            "scanner.exec.description",
+            lang=clean_lang,
+            regime_symbol=regime.symbol,
+            regime_label=regime_label,
+            prob_crash=f"{regime.prob_crash * 100:.1f}",
         ),
         "color": color,
         "fields": [
-            {"name": "Closed Candle (ET)", "value": bar_et_str, "inline": True},
-            _format_trade_result_field(trade_result),
+            {"name": t("scanner.signal.field_candle", lang=clean_lang), "value": bar_et_str, "inline": True},
+            _format_trade_result_field(trade_result, lang=clean_lang),
         ],
-        "footer": {"text": "Schwab Radar • Alpaca Paper Auto-Trade"},
+        "footer": {"text": t("scanner.exec.footer", lang=clean_lang)},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -175,8 +253,11 @@ def build_heartbeat_embed(
     watchlist: Sequence[str],
     timeframe: str,
     entry_zscore: float,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
     """Build a Discord Embed dict for the 09:25 AM ET daily health check."""
+    clean_lang = normalize_language(lang)
     checked_et = report.checked_at_utc.astimezone(TIMEZONE_ET)
     watchlist_str = ", ".join(watchlist)
     provider_label = report.provider.upper()
@@ -187,13 +268,17 @@ def build_heartbeat_embed(
                 report.session_close_et is not None
                 and report.session_close_et < MARKET_CLOSE_ET
             ):
-                market_str = f"Early Close ({report.session_close_et.strftime('%H:%M')} ET)"
+                market_str = t(
+                    "scanner.hb.market_early_close",
+                    lang=clean_lang,
+                    close_time=report.session_close_et.strftime("%H:%M"),
+                )
             else:
-                market_str = "Open Today"
+                market_str = t("scanner.hb.market_open", lang=clean_lang)
         elif report.market_open_today is False:
-            market_str = "Closed / Holiday"
+            market_str = t("scanner.hb.market_closed", lang=clean_lang)
         else:
-            market_str = "Regular Schedule (Check OK)"
+            market_str = t("scanner.hb.market_regular", lang=clean_lang)
 
         spy_str = (
             f"`${report.spy_price:,.2f}` ({report.api_latency_ms:.0f} ms)"
@@ -206,20 +291,20 @@ def build_heartbeat_embed(
             else DISCORD_COLOR_HEARTBEAT_OK
         )
         title = (
-            f"⚠️ {provider_label} Radar Heartbeat — Token Expiring Soon"
+            t("scanner.hb.title_expiring", lang=clean_lang, provider=provider_label)
             if report.token_expiring_soon
-            else f"💓 {provider_label} Radar Heartbeat — Healthy"
+            else t("scanner.hb.title_healthy", lang=clean_lang, provider=provider_label)
         )
         token_icon = "⚠️" if report.token_expiring_soon else "✅"
 
         fields: list[dict[str, Any]] = [
             {
-                "name": f"{provider_label} Auth",
+                "name": t("scanner.hb.field_auth", lang=clean_lang, provider=provider_label),
                 "value": f"{token_icon} {report.token_status}",
                 "inline": True,
             },
-            {"name": "SPY Quote & Latency", "value": spy_str, "inline": True},
-            {"name": "US Equity Market", "value": market_str, "inline": True},
+            {"name": t("scanner.hb.field_quote", lang=clean_lang), "value": spy_str, "inline": True},
+            {"name": t("scanner.hb.field_market", lang=clean_lang), "value": market_str, "inline": True},
         ]
         if report.paper_snapshot is not None:
             ps = report.paper_snapshot
@@ -229,67 +314,81 @@ def build_heartbeat_embed(
                     for sym, p in sorted(ps.positions.items())
                 )
                 if ps.positions
-                else "None"
+                else t("scanner.hb.portfolio_none", lang=clean_lang)
             )
             fields.append(
                 {
-                    "name": "Alpaca Paper Portfolio",
-                    "value": (
-                        f"Equity: `${ps.equity:,.2f}` | Cash: `${ps.cash:,.2f}`\n"
-                        f"Daily P&L: `${ps.daily_pnl:+,.2f}` (`{ps.daily_pnl_pct:+.2f}%`)\n"
-                        f"Open Positions ({len(ps.positions)}): {pos_summary}"
+                    "name": t("scanner.hb.field_portfolio", lang=clean_lang),
+                    "value": t(
+                        "scanner.hb.portfolio_value",
+                        lang=clean_lang,
+                        equity=f"{ps.equity:,.2f}",
+                        cash=f"{ps.cash:,.2f}",
+                        daily_pnl=f"{ps.daily_pnl:+,.2f}",
+                        daily_pnl_pct=f"{ps.daily_pnl_pct:+.2f}",
+                        count=len(ps.positions),
+                        positions=pos_summary,
                     )[:1024],
                     "inline": False,
                 }
             )
         fields.append(
             {
-                "name": "Scanner Config",
-                "value": (
-                    f"Provider: `{report.provider}` | Timeframe: `{timeframe}` | Entry Z <= `{entry_zscore:+.2f}`\n"
-                    f"Watchlist: `{watchlist_str}`"
+                "name": t("scanner.hb.field_config", lang=clean_lang),
+                "value": t(
+                    "scanner.hb.config_value",
+                    lang=clean_lang,
+                    provider=report.provider,
+                    timeframe=timeframe,
+                    entry_z=f"{entry_zscore:+.2f}",
+                    watchlist=watchlist_str,
                 ),
                 "inline": False,
             }
         )
         mode_footer = (
-            "Paper Auto-Trade" if report.paper_snapshot is not None else "Alert-Only"
+            t("scanner.signal.mode_paper", lang=clean_lang)
+            if report.paper_snapshot is not None
+            else t("scanner.signal.mode_alert_only", lang=clean_lang)
         )
         return {
             "title": title,
-            "description": "Pre-market health & calendar check passed. Ready for 09:30 AM ET open.",
+            "description": t("scanner.hb.desc_healthy", lang=clean_lang),
             "color": color,
             "fields": fields,
             "footer": {
-                "text": f"Checked at {checked_et.strftime('%Y-%m-%d %H:%M:%S %Z')} • {mode_footer}"
+                "text": t(
+                    "scanner.hb.footer_healthy",
+                    lang=clean_lang,
+                    checked_at=checked_et.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                    mode=mode_footer,
+                )
             },
             "timestamp": report.checked_at_utc.isoformat(),
         }
 
     return {
-        "title": f"🚨 {provider_label} Radar Heartbeat — ACTION REQUIRED",
-        "description": (
-            f"{provider_label} API / authentication health check **FAILED** before market open."
-        ),
+        "title": t("scanner.hb.title_failed", lang=clean_lang, provider=provider_label),
+        "description": t("scanner.hb.desc_failed", lang=clean_lang, provider=provider_label),
         "color": DISCORD_COLOR_ALERT_RED,
         "fields": [
             {
-                "name": "Auth Status",
+                "name": t("scanner.hb.field_auth_status", lang=clean_lang),
                 "value": f"❌ {report.token_status}",
                 "inline": True,
             },
             {
-                "name": "Checked At (ET)",
+                "name": t("scanner.hb.field_checked_at", lang=clean_lang),
                 "value": checked_et.strftime("%Y-%m-%d %H:%M:%S %Z"),
                 "inline": True,
             },
             {
-                "name": "Error Details",
-                "value": f"```{(report.error_message or 'Unknown error')[:900]}```",
+                "name": t("scanner.hb.field_error", lang=clean_lang),
+                "value": f"```{(report.error_message or t('scanner.hb.unknown_error', lang=clean_lang))[:900]}```",
                 "inline": False,
             },
         ],
-        "footer": {"text": "Schwab Radar • Health Monitor"},
+        "footer": {"text": t("scanner.hb.footer_failed", lang=clean_lang)},
         "timestamp": report.checked_at_utc.isoformat(),
     }
 
@@ -305,14 +404,25 @@ class DiscordNotifier:
         max_retries: int = 3,
         dry_run: bool = False,
         session: requests.Session | None = None,
+        language: str = DEFAULT_LANGUAGE,
     ) -> None:
         self.webhook_url = webhook_url.strip()
         self.username = username
         self.timeout = timeout
         self.max_retries = max(1, max_retries)
         self.dry_run = dry_run
+        self._language = normalize_language(language)
         self._owns_session = session is None
         self._session = session or requests.Session()
+
+    @property
+    def language(self) -> str:
+        """Current concrete display language (``'en'`` or ``'vi'``)."""
+        return self._language
+
+    @language.setter
+    def language(self, value: str) -> None:
+        self._language = normalize_language(value)
 
     def close(self) -> None:
         """Close the underlying HTTP session if owned by this notifier."""
@@ -411,6 +521,8 @@ class DiscordNotifier:
         signal_event: SignalEvent,
         cooldown_hours: float = 4.0,
         trade_result: TradeExecutionResult | None = None,
+        *,
+        lang: str | None = None,
     ) -> bool:
         """Format and send a trading signal Embed (with optional paper execution result)."""
         return self.send_embed(
@@ -418,6 +530,7 @@ class DiscordNotifier:
                 signal_event,
                 cooldown_hours=cooldown_hours,
                 trade_result=trade_result,
+                lang=lang if lang is not None else self._language,
             )
         )
 
@@ -425,9 +538,17 @@ class DiscordNotifier:
         self,
         trade_result: TradeExecutionResult,
         regime: RegimeSnapshot,
+        *,
+        lang: str | None = None,
     ) -> bool:
         """Format and send a standalone paper trade execution Embed."""
-        return self.send_embed(build_trade_execution_embed(trade_result, regime))
+        return self.send_embed(
+            build_trade_execution_embed(
+                trade_result,
+                regime,
+                lang=lang if lang is not None else self._language,
+            )
+        )
 
     def send_heartbeat(
         self,
@@ -435,6 +556,8 @@ class DiscordNotifier:
         watchlist: Sequence[str],
         timeframe: str,
         entry_zscore: float,
+        *,
+        lang: str | None = None,
     ) -> bool:
         """Format and send the morning Heartbeat health Embed."""
         return self.send_embed(
@@ -443,5 +566,6 @@ class DiscordNotifier:
                 watchlist=watchlist,
                 timeframe=timeframe,
                 entry_zscore=entry_zscore,
+                lang=lang if lang is not None else self._language,
             )
         )

@@ -22,6 +22,13 @@ from radar.bot.services import (
 )
 from radar.data import TIMEZONE_ET
 from radar.execution import PaperAccountSnapshot
+from radar.i18n import (
+    DEFAULT_LANGUAGE,
+    LanguageState,
+    get_regime_label,
+    normalize_language,
+    t,
+)
 from radar.scanner import (
     DISCORD_COLOR_ALERT_RED,
     DISCORD_COLOR_CALM,
@@ -34,35 +41,53 @@ def build_status_embed(
     audit: AuditSummary | None,
     cooldowns: Sequence[tuple[str, str, timedelta]],
     timeframe: str,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
 ) -> discord.Embed:
     """Build the Discord Embed for ``/status``."""
+    clean_lang = normalize_language(lang)
     color = DISCORD_COLOR_CALM if status.is_active else DISCORD_COLOR_ALERT_RED
     badge = "🟢" if status.is_active else "🔴"
     embed = discord.Embed(
-        title=f"{badge} Schwab Radar — Service Status",
+        title=t("bot.embed.status.title", lang=clean_lang, badge=badge),
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(
-        name="Service",
-        value=f"`{status.service_name}.service` ({status.systemd_mode})\nState: `{status.active_state} ({status.sub_state})`",
+        name=t("bot.embed.status.field_service", lang=clean_lang),
+        value=(
+            f"`{status.service_name}.service` ({status.systemd_mode})\n"
+            + t(
+                "bot.embed.status.service_state",
+                lang=clean_lang,
+                active=status.active_state,
+                sub=status.sub_state,
+            )
+        ),
         inline=True,
     )
     pid_str = f"`{status.main_pid}`" if status.main_pid is not None else "`N/A`"
     restarts_str = f"`{status.n_restarts}`" if status.n_restarts is not None else "`N/A`"
     embed.add_field(
-        name="Runtime",
+        name=t("bot.embed.status.field_runtime", lang=clean_lang),
         value=(
-            f"Uptime: `{status.uptime_str}`\n"
-            f"PID: {pid_str} | RAM: `{format_bytes_human(status.memory_bytes)}`\n"
-            f"Restarts: {restarts_str} | TF: `{timeframe}`"
+            t("bot.embed.status.runtime_uptime", lang=clean_lang, uptime=status.uptime_str)
+            + f"\nPID: {pid_str} | RAM: `{format_bytes_human(status.memory_bytes)}`\n"
+            + t(
+                "bot.embed.status.runtime_restarts",
+                lang=clean_lang,
+                restarts=restarts_str,
+                timeframe=timeframe,
+            )
         ),
         inline=True,
     )
 
     if status.error_message:
         embed.add_field(
-            name="Systemd Note", value=f"```{status.error_message[:900]}```", inline=False
+            name=t("bot.embed.status.field_systemd_note", lang=clean_lang),
+            value=f"```{status.error_message[:900]}```",
+            inline=False,
         )
 
     if audit is not None and audit.last_event_utc is not None:
@@ -70,59 +95,119 @@ def build_status_embed(
             "%Y-%m-%d %H:%M:%S ET"
         )
         if audit.last_event_type == "heartbeat":
-            audit_val = f"Heartbeat: `{et_str}` | Errors: `{audit.error_count}`"
+            audit_val = t(
+                "bot.embed.status.audit_heartbeat",
+                lang=clean_lang,
+                et_str=et_str,
+                errors=audit.error_count,
+            )
         else:
-            reg_str = audit.regime_label or "N/A"
+            reg_str = (
+                get_regime_label(audit.regime, lang=clean_lang)
+                if audit.regime is not None
+                else (audit.regime_label or "N/A")
+            )
             crash_str = (
                 f" (`P_crash={audit.prob_crash * 100:.1f}%`)"
                 if audit.prob_crash is not None
                 else ""
             )
-            audit_val = (
-                f"Last Scan: `{et_str}`\n"
-                f"Regime: **{reg_str}**{crash_str}\n"
-                f"Evaluated: `{audit.evaluated_symbols}` | Signals: `{audit.actionable_signals}` | Errors: `{audit.error_count}`"
+            audit_val = "\n".join(
+                (
+                    t("bot.embed.status.audit_scan_line1", lang=clean_lang, et_str=et_str),
+                    t(
+                        "bot.embed.status.audit_scan_line2",
+                        lang=clean_lang,
+                        regime=reg_str,
+                        crash_str=crash_str,
+                    ),
+                    t(
+                        "bot.embed.status.audit_scan_line3",
+                        lang=clean_lang,
+                        evaluated=audit.evaluated_symbols,
+                        signals=audit.actionable_signals,
+                        errors=audit.error_count,
+                    ),
+                )
             )
     else:
-        audit_val = "Chưa có dữ liệu trong `logs/scanner_evaluations.jsonl`."
-    embed.add_field(name="Latest Audit Telemetry", value=audit_val, inline=False)
+        audit_val = t("bot.embed.status.audit_empty", lang=clean_lang)
+    embed.add_field(
+        name=t("bot.embed.status.field_audit", lang=clean_lang),
+        value=audit_val,
+        inline=False,
+    )
 
     if cooldowns:
         cd_lines = [
-            f"• `{sym}` (`{sig}`): còn `{format_duration_compact(rem)}`"
+            t(
+                "bot.embed.status.cooldown_item",
+                lang=clean_lang,
+                symbol=sym,
+                signal=sig,
+                remaining=format_duration_compact(rem),
+            )
             for sym, sig, rem in cooldowns[:10]
         ]
         if len(cooldowns) > 10:
-            cd_lines.append(f"... và {len(cooldowns) - 10} mục khác")
+            cd_lines.append(
+                t("bot.embed.status.cooldown_more", lang=clean_lang, count=len(cooldowns) - 10)
+            )
         cd_val = "\n".join(cd_lines)
     else:
-        cd_val = "Không có mã nào đang bị cooldown."
-    embed.add_field(name="Active Cooldowns", value=cd_val, inline=False)
+        cd_val = t("bot.embed.status.cooldown_empty", lang=clean_lang)
+    embed.add_field(
+        name=t("bot.embed.status.field_cooldowns", lang=clean_lang),
+        value=cd_val,
+        inline=False,
+    )
     return embed
 
 
-def build_radar_embed(snapshot: RadarSnapshot) -> discord.Embed:
+def build_radar_embed(
+    snapshot: RadarSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
     """Build the Discord Embed for ``/radar``."""
+    clean_lang = normalize_language(lang)
     reg = snapshot.regime
+    regime_label = get_regime_label(reg.regime, lang=clean_lang)
     bar_et = reg.bar_timestamp.tz_convert(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M ET")
     embed = discord.Embed(
-        title=f"📡 Quant Radar ({snapshot.timeframe}) — {reg.symbol} Regime",
+        title=t(
+            "bot.embed.radar.title",
+            lang=clean_lang,
+            timeframe=snapshot.timeframe,
+            symbol=reg.symbol,
+        ),
         color=_regime_color(reg.regime),
         timestamp=snapshot.generated_at_utc,
     )
+    long_status = (
+        t("bot.embed.radar.long_allowed", lang=clean_lang)
+        if reg.allows_long
+        else t("bot.embed.radar.long_blocked", lang=clean_lang)
+    )
     embed.add_field(
-        name=f"Tier 1: {reg.symbol} HMM ({bar_et})",
+        name=t("bot.embed.radar.field_tier1", lang=clean_lang, symbol=reg.symbol, bar_et=bar_et),
         value=(
-            f"**{reg.label}** ({reg.active_probability * 100:.1f}%)\n"
-            f"Calm: `{reg.prob_calm * 100:.1f}%` | Noisy: `{reg.prob_noisy * 100:.1f}%` | "
-            f"Crash: `{reg.prob_crash * 100:.1f}%`\n"
-            f"Long Entries: **{'ALLOWED' if reg.allows_long else 'BLOCKED (State 2)'}**"
+            f"**{regime_label}** ({reg.active_probability * 100:.1f}%)\n"
+            + t(
+                "bot.embed.radar.probs_line",
+                lang=clean_lang,
+                calm=f"{reg.prob_calm * 100:.1f}",
+                noisy=f"{reg.prob_noisy * 100:.1f}",
+                crash=f"{reg.prob_crash * 100:.1f}",
+            )
+            + "\n"
+            + t("bot.embed.radar.long_line", lang=clean_lang, status=long_status)
         ),
         inline=False,
     )
 
     table_lines = [
-        f"{'SYM':<6} {'CLOSE':>9} {'TREND':>9} {'DEV%':>7} {'Z-SCORE':>8}  NOTE",
+        t("bot.embed.radar.table_header", lang=clean_lang),
         "-" * 52,
     ]
     for row in snapshot.rows:
@@ -138,9 +223,13 @@ def build_radar_embed(snapshot: RadarSnapshot) -> discord.Embed:
             continue
         note = ""
         if row.kalman_zscore <= snapshot.entry_zscore:
-            note = "BUY*" if reg.allows_long else "BLOCKED"
+            note = (
+                t("bot.embed.radar.note_buy", lang=clean_lang)
+                if reg.allows_long
+                else t("bot.embed.radar.note_blocked", lang=clean_lang)
+            )
         elif row.kalman_zscore >= snapshot.exit_zscore:
-            note = "EXIT*"
+            note = t("bot.embed.radar.note_exit", lang=clean_lang)
         dev_str = f"{row.deviation_pct:+.2f}%" if row.deviation_pct is not None else "-"
         table_lines.append(
             f"{row.symbol:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
@@ -151,16 +240,26 @@ def build_radar_embed(snapshot: RadarSnapshot) -> discord.Embed:
     if len(table_text) > 980:
         table_text = table_text[:975] + "\n..."
     embed.add_field(
-        name=f"Tier 2: Watchlist Kalman Z-Score (Buy <= {snapshot.entry_zscore:+.1f} | Exit >= {snapshot.exit_zscore:+.1f})",
+        name=t(
+            "bot.embed.radar.field_tier2",
+            lang=clean_lang,
+            entry_z=f"{snapshot.entry_zscore:+.1f}",
+            exit_z=f"{snapshot.exit_zscore:+.1f}",
+        ),
         value=f"```text\n{table_text}\n```",
         inline=False,
     )
-    embed.set_footer(text="Read-only closed-bar inference from local cache (data/)")
+    embed.set_footer(text=t("bot.embed.radar.footer", lang=clean_lang))
     return embed
 
 
-def build_backtest_embed(bt_result: BacktestCommandResult) -> discord.Embed:
+def build_backtest_embed(
+    bt_result: BacktestCommandResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
     """Build the Discord Embed for ``/backtest``."""
+    clean_lang = normalize_language(lang)
     ab = bt_result.ab_result
     cfg = ab.config
     eval_df = ab.aligned_df.iloc[ab.eval_start_idx :]
@@ -171,43 +270,70 @@ def build_backtest_embed(bt_result: BacktestCommandResult) -> discord.Embed:
     mbh = ab.buy_and_hold.metrics
 
     embed = discord.Embed(
-        title=f"📊 A/B Backtest: {cfg.target_symbol} ({cfg.timeframe})",
-        description=f"Out-of-sample: `{start_str}` -> `{end_str}` (`{len(eval_df)}` bars) | Slippage: `{cfg.slippage_rate * 100:.2f}%`/side",
+        title=t(
+            "bot.embed.backtest.title",
+            lang=clean_lang,
+            symbol=cfg.target_symbol,
+            timeframe=cfg.timeframe,
+        ),
+        description=t(
+            "bot.embed.backtest.description",
+            lang=clean_lang,
+            start=start_str,
+            end=end_str,
+            bars=len(eval_df),
+            slippage=f"{cfg.slippage_rate * 100:.2f}",
+        ),
         color=DISCORD_COLOR_HEARTBEAT_OK,
         timestamp=datetime.now(timezone.utc),
     )
     for label, m in (
-        ("Scenario A (Kalman Only)", ma),
-        ("Scenario B (HMM + Kalman)", mb),
-        ("Buy & Hold", mbh),
+        (t("bot.embed.backtest.scenario_a", lang=clean_lang), ma),
+        (t("bot.embed.backtest.scenario_b", lang=clean_lang), mb),
+        (t("bot.embed.backtest.scenario_bh", lang=clean_lang), mbh),
     ):
         embed.add_field(
             name=label,
-            value=(
-                f"Return: `{m['total_return_pct']:+.2f}%`\n"
-                f"Sharpe: `{m['sharpe_ratio']:.2f}` | MaxDD: `{m['max_drawdown_pct']:.2f}%`\n"
-                f"Win Rate: `{m['win_rate_pct']:.1f}%` ({int(m['num_trades'])} trades)"
+            value=t(
+                "bot.embed.backtest.metrics",
+                lang=clean_lang,
+                ret=f"{m['total_return_pct']:+.2f}",
+                sharpe=f"{m['sharpe_ratio']:.2f}",
+                maxdd=f"{m['max_drawdown_pct']:.2f}",
+                wr=f"{m['win_rate_pct']:.1f}",
+                trades=int(m["num_trades"]),
             ),
             inline=True,
         )
-    embed.set_footer(text=f"Blocked buys by HMM State 2: {bt_result.blocked_buys}")
+    embed.set_footer(
+        text=t("bot.embed.backtest.footer", lang=clean_lang, blocked=bt_result.blocked_buys)
+    )
     return embed
 
 
-def build_portfolio_embed(snapshot: PaperAccountSnapshot) -> discord.Embed:
+def build_portfolio_embed(
+    snapshot: PaperAccountSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
     """Build the Discord Embed for ``/portfolio``."""
+    clean_lang = normalize_language(lang)
     color = DISCORD_COLOR_CALM if snapshot.daily_pnl >= 0 else DISCORD_COLOR_ALERT_RED
     embed = discord.Embed(
-        title="💼 Alpaca Paper Portfolio (Read-Only)",
+        title=t("bot.embed.portfolio.title", lang=clean_lang),
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
     embed.add_field(
-        name="Account Summary",
-        value=(
-            f"Equity: **${snapshot.equity:,.2f}**\n"
-            f"Cash: `${snapshot.cash:,.2f}` | Buying Power: `${snapshot.buying_power:,.2f}`\n"
-            f"Daily P&L: `${snapshot.daily_pnl:+,.2f}` (`{snapshot.daily_pnl_pct:+.2f}%`)"
+        name=t("bot.embed.portfolio.field_summary", lang=clean_lang),
+        value=t(
+            "bot.embed.portfolio.summary_value",
+            lang=clean_lang,
+            equity=f"{snapshot.equity:,.2f}",
+            cash=f"{snapshot.cash:,.2f}",
+            buying_power=f"{snapshot.buying_power:,.2f}",
+            daily_pnl=f"{snapshot.daily_pnl:+,.2f}",
+            daily_pnl_pct=f"{snapshot.daily_pnl_pct:+.2f}",
         ),
         inline=False,
     )
@@ -222,34 +348,50 @@ def build_portfolio_embed(snapshot: PaperAccountSnapshot) -> discord.Embed:
             )
         pos_val = "\n".join(lines)[:1020]
     else:
-        pos_val = "Không có vị thế mở."
+        pos_val = t("bot.embed.portfolio.positions_empty", lang=clean_lang)
     embed.add_field(
-        name=f"Open Positions ({len(snapshot.positions)})", value=pos_val, inline=False
+        name=t("bot.embed.portfolio.field_positions", lang=clean_lang, count=len(snapshot.positions)),
+        value=pos_val,
+        inline=False,
     )
 
     open_orders = (
         ", ".join(sorted(snapshot.open_order_symbols))
         if snapshot.open_order_symbols
-        else "Không có"
+        else t("bot.embed.portfolio.pending_empty", lang=clean_lang)
     )
-    embed.add_field(name="Pending Orders", value=open_orders, inline=False)
+    embed.add_field(
+        name=t("bot.embed.portfolio.field_pending", lang=clean_lang),
+        value=open_orders,
+        inline=False,
+    )
     return embed
 
 
-def build_watchlist_status_embed(snapshot: WatchlistStatusSnapshot) -> discord.Embed:
+def build_watchlist_status_embed(
+    snapshot: WatchlistStatusSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
     """Build the Discord Embed for ``/watchlist list``."""
+    clean_lang = normalize_language(lang)
     embed = discord.Embed(
-        title=f"📋 Watchlist ({len(snapshot.symbols)}/{snapshot.max_size})",
+        title=t(
+            "bot.embed.wl_status.title",
+            lang=clean_lang,
+            count=len(snapshot.symbols),
+            max_size=snapshot.max_size,
+        ),
         color=DISCORD_COLOR_HEARTBEAT_OK,
         timestamp=datetime.now(timezone.utc),
     )
     symbols_line = (
         " ".join(f"`{sym}`" for sym in snapshot.symbols)
         if snapshot.symbols
-        else "(empty)"
+        else t("bot.embed.wl_status.empty", lang=clean_lang)
     )
     embed.add_field(
-        name="Effective Symbols",
+        name=t("bot.embed.wl_status.field_effective", lang=clean_lang),
         value=symbols_line[:1020],
         inline=False,
     )
@@ -257,43 +399,66 @@ def build_watchlist_status_embed(snapshot: WatchlistStatusSnapshot) -> discord.E
     if snapshot.is_customized:
         parts: list[str] = []
         if snapshot.added_overlay:
-            parts.append("Added: " + ", ".join(f"`+{s}`" for s in snapshot.added_overlay))
+            parts.append(
+                t(
+                    "bot.embed.wl_status.overlay_added",
+                    lang=clean_lang,
+                    items=", ".join(f"`+{s}`" for s in snapshot.added_overlay),
+                )
+            )
         if snapshot.removed_overlay:
             parts.append(
-                "Removed: " + ", ".join(f"`-{s}`" for s in snapshot.removed_overlay)
+                t(
+                    "bot.embed.wl_status.overlay_removed",
+                    lang=clean_lang,
+                    items=", ".join(f"`-{s}`" for s in snapshot.removed_overlay),
+                )
             )
         overlay_val = "\n".join(parts)
     else:
-        overlay_val = "Đang dùng nguyên bản `DEFAULT_WATCHLIST` từ `.env`."
+        overlay_val = t("bot.embed.wl_status.overlay_default", lang=clean_lang)
     embed.add_field(
-        name="Overlay vs .env (`data/watchlist.json`)",
+        name=t("bot.embed.wl_status.field_overlay", lang=clean_lang),
         value=overlay_val[:1020],
         inline=False,
     )
 
     if snapshot.missing_cache_symbols:
-        cache_val = (
-            f"Cached (`{snapshot.timeframe}`): `{len(snapshot.cached_symbols)}/{len(snapshot.symbols)}`\n"
-            "Thiếu cache: "
-            + ", ".join(f"`{s}`" for s in snapshot.missing_cache_symbols[:15])
+        cache_val = t(
+            "bot.embed.wl_status.cache_missing",
+            lang=clean_lang,
+            timeframe=snapshot.timeframe,
+            cached=len(snapshot.cached_symbols),
+            total=len(snapshot.symbols),
+            items=", ".join(f"`{s}`" for s in snapshot.missing_cache_symbols[:15]),
         )
     else:
-        cache_val = (
-            f"✅ Toàn bộ `{len(snapshot.symbols)}` mã đều đã có cache `{snapshot.timeframe}`."
+        cache_val = t(
+            "bot.embed.wl_status.cache_ok",
+            lang=clean_lang,
+            total=len(snapshot.symbols),
+            timeframe=snapshot.timeframe,
         )
-    embed.add_field(name="Cache Status", value=cache_val[:1020], inline=False)
-    embed.set_footer(
-        text="Scanner sẽ tự động hot-reload data/watchlist.json ở chu kỳ kế tiếp"
+    embed.add_field(
+        name=t("bot.embed.wl_status.field_cache", lang=clean_lang),
+        value=cache_val[:1020],
+        inline=False,
     )
+    embed.set_footer(text=t("bot.embed.wl_status.footer", lang=clean_lang))
     return embed
 
 
-def build_watchlist_mutation_embed(result: WatchlistMutationResult) -> discord.Embed:
+def build_watchlist_mutation_embed(
+    result: WatchlistMutationResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
     """Build the Discord Embed for ``/watchlist add|remove|reset``."""
+    clean_lang = normalize_language(lang)
     action_titles = {
-        "add": "➕ Watchlist — Add Symbols",
-        "remove": "➖ Watchlist — Remove Symbols",
-        "reset": "🔄 Watchlist — Reset to .env Default",
+        "add": t("bot.embed.wl_mut.title_add", lang=clean_lang),
+        "remove": t("bot.embed.wl_mut.title_remove", lang=clean_lang),
+        "reset": t("bot.embed.wl_mut.title_reset", lang=clean_lang),
     }
     has_issues = bool(result.invalid or result.failed_validation)
     color = (
@@ -302,48 +467,63 @@ def build_watchlist_mutation_embed(result: WatchlistMutationResult) -> discord.E
         else DISCORD_COLOR_CALM
     )
     embed = discord.Embed(
-        title=action_titles.get(result.action, "Watchlist Updated"),
+        title=action_titles.get(
+            result.action, t("bot.embed.wl_mut.title_default", lang=clean_lang)
+        ),
         color=color,
         timestamp=datetime.now(timezone.utc),
     )
 
+    none_label = t("bot.embed.wl_mut.none", lang=clean_lang)
     if result.action == "add":
         changed_str = (
-            ", ".join(f"`+{s}`" for s in result.changed) if result.changed else "Không có"
+            ", ".join(f"`+{s}`" for s in result.changed) if result.changed else none_label
         )
         suffix = (
-            f" (đã kiểm tra & tải cache `{result.prefetched_timeframe}`)"
+            t(
+                "bot.embed.wl_mut.prefetched_suffix",
+                lang=clean_lang,
+                timeframe=result.prefetched_timeframe,
+            )
             if result.changed and result.prefetched_timeframe
             else ""
         )
-        embed.add_field(name="Added", value=f"{changed_str}{suffix}", inline=False)
+        embed.add_field(
+            name=t("bot.embed.wl_mut.field_added", lang=clean_lang),
+            value=f"{changed_str}{suffix}",
+            inline=False,
+        )
         if result.skipped:
             embed.add_field(
-                name="Already in Watchlist",
+                name=t("bot.embed.wl_mut.field_skipped", lang=clean_lang),
                 value=", ".join(f"`{s}`" for s in result.skipped)[:1020],
                 inline=False,
             )
     elif result.action == "remove":
         changed_str = (
-            ", ".join(f"`-{s}`" for s in result.changed) if result.changed else "Không có"
+            ", ".join(f"`-{s}`" for s in result.changed) if result.changed else none_label
         )
-        embed.add_field(name="Removed", value=changed_str, inline=False)
+        embed.add_field(
+            name=t("bot.embed.wl_mut.field_removed", lang=clean_lang),
+            value=changed_str,
+            inline=False,
+        )
         if result.skipped:
             embed.add_field(
-                name="Not Found",
+                name=t("bot.embed.wl_mut.field_not_found", lang=clean_lang),
                 value=", ".join(f"`{s}`" for s in result.skipped)[:1020],
                 inline=False,
             )
     else:
         embed.add_field(
-            name="Status",
-            value="Đã xóa overlay `data/watchlist.json` và khôi phục về `DEFAULT_WATCHLIST` trong `.env`.",
+            name=t("bot.embed.wl_mut.field_status", lang=clean_lang),
+            value=t("bot.embed.wl_mut.reset_status", lang=clean_lang),
             inline=False,
         )
 
     if result.invalid:
         embed.add_field(
-            name="Invalid Ticker Syntax",
+            name=t("bot.embed.wl_mut.field_invalid", lang=clean_lang),
             value=", ".join(f"`{s}`" for s in result.invalid)[:1020],
             inline=False,
         )
@@ -352,7 +532,7 @@ def build_watchlist_mutation_embed(result: WatchlistMutationResult) -> discord.E
             f"• `{sym}`: {reason[:160]}" for sym, reason in result.failed_validation[:10]
         ]
         embed.add_field(
-            name="API Validation Failed (Not Added)",
+            name=t("bot.embed.wl_mut.field_api_failed", lang=clean_lang),
             value="\n".join(err_lines)[:1020],
             inline=False,
         )
@@ -360,13 +540,75 @@ def build_watchlist_mutation_embed(result: WatchlistMutationResult) -> discord.E
     wl_line = (
         " ".join(f"`{sym}`" for sym in result.watchlist)
         if result.watchlist
-        else "(empty)"
+        else t("bot.embed.wl_status.empty", lang=clean_lang)
     )
     embed.add_field(
-        name=f"Current Watchlist ({len(result.watchlist)})",
+        name=t(
+            "bot.embed.wl_mut.field_current",
+            lang=clean_lang,
+            count=len(result.watchlist),
+        ),
         value=wl_line[:1020],
         inline=False,
     )
+    return embed
+
+
+def build_language_embed(
+    state: LanguageState,
+    *,
+    effective_bot_lang: str,
+    effective_scanner_lang: str,
+    updated: bool = False,
+    cli_override: bool = False,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/language``."""
+    clean_lang = normalize_language(lang)
+    mode_label = t(f"bot.embed.lang.mode_{state.mode}", lang=clean_lang)
+    if cli_override:
+        desc = t("bot.embed.lang.desc_cli_override", lang=clean_lang)
+    elif updated:
+        desc = t("bot.embed.lang.desc_updated", lang=clean_lang, mode_label=mode_label)
+    else:
+        desc = t("bot.embed.lang.desc_current", lang=clean_lang)
+    embed = discord.Embed(
+        title=t("bot.embed.lang.title", lang=clean_lang),
+        description=desc,
+        color=DISCORD_COLOR_CALM if updated else DISCORD_COLOR_HEARTBEAT_OK,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(
+        name=t("bot.embed.lang.field_mode", lang=clean_lang),
+        value=f"`{state.mode}` — {mode_label}",
+        inline=False,
+    )
+    embed.add_field(
+        name=t("bot.embed.lang.field_bot_lang", lang=clean_lang),
+        value=t(f"bot.embed.lang.lang_name_{effective_bot_lang}", lang=clean_lang),
+        inline=True,
+    )
+    embed.add_field(
+        name=t("bot.embed.lang.field_scanner_lang", lang=clean_lang),
+        value=t(f"bot.embed.lang.lang_name_{effective_scanner_lang}", lang=clean_lang),
+        inline=True,
+    )
+    if cli_override:
+        source_val = t("bot.embed.lang.source_cli", lang=clean_lang)
+    elif state.is_customized:
+        source_val = t(
+            "bot.embed.lang.source_custom",
+            lang=clean_lang,
+            updated_by=state.updated_by or "discord",
+        )
+    else:
+        source_val = t("bot.embed.lang.source_env", lang=clean_lang)
+    embed.add_field(
+        name=t("bot.embed.lang.field_source", lang=clean_lang),
+        value=source_val,
+        inline=False,
+    )
+    embed.set_footer(text=t("bot.embed.lang.footer", lang=clean_lang))
     return embed
 
 
@@ -380,17 +622,21 @@ class RestartConfirmView(discord.ui.View):
         service_inspector: SystemdServiceInspector,
         restart_lock: asyncio.Lock,
         timeout: float = 30.0,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> None:
         super().__init__(timeout=timeout)
         self.requester_id = requester_id
         self.service_inspector = service_inspector
         self.restart_lock = restart_lock
+        self.lang = normalize_language(lang)
         self.message: discord.InteractionMessage | None = None
+        self.confirm_button.label = t("bot.view.restart.confirm_label", lang=self.lang)
+        self.cancel_button.label = t("bot.view.restart.cancel_label", lang=self.lang)
 
     async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
-                "Chỉ người gọi lệnh `/restart` mới có thể xác nhận thao tác này.",
+                t("bot.view.restart.only_requester", lang=self.lang),
                 ephemeral=True,
             )
             return False
@@ -406,7 +652,7 @@ class RestartConfirmView(discord.ui.View):
         if self.message is not None:
             try:
                 await self.message.edit(
-                    content="⌛ Hết thời gian xác nhận `/restart` (30s).", view=self
+                    content=t("bot.view.restart.timeout", lang=self.lang), view=self
                 )
             except discord.HTTPException:
                 pass
@@ -418,18 +664,24 @@ class RestartConfirmView(discord.ui.View):
         self._disable_all()
         if self.restart_lock.locked():
             await interaction.response.edit_message(
-                content="⚠️ Một thao tác restart khác đang chạy, vui lòng chờ.",
+                content=t("bot.view.restart.busy", lang=self.lang),
                 view=self,
             )
             self.stop()
             return
 
         await interaction.response.edit_message(
-            content=f"🔄 Đang restart `{self.service_inspector.service_name}.service`...",
+            content=t(
+                "bot.view.restart.restarting",
+                lang=self.lang,
+                service=self.service_inspector.service_name,
+            ),
             view=self,
         )
         async with self.restart_lock:
-            ok, msg = await asyncio.to_thread(self.service_inspector.restart_service)
+            ok, msg = await asyncio.to_thread(
+                self.service_inspector.restart_service, lang=self.lang
+            )
         prefix = "✅" if ok else "❌"
         await interaction.edit_original_response(content=f"{prefix} {msg}", view=self)
         self.stop()
@@ -440,6 +692,6 @@ class RestartConfirmView(discord.ui.View):
     ) -> None:
         self._disable_all()
         await interaction.response.edit_message(
-            content="🛑 Đã hủy thao tác restart.", view=self
+            content=t("bot.view.restart.cancelled", lang=self.lang), view=self
         )
         self.stop()

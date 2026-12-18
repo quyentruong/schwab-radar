@@ -18,6 +18,7 @@ from radar.bot.config import (
     load_bot_config_from_env,
 )
 from radar.data import DEFAULT_DATA_DIR, SUPPORTED_TIMEFRAMES, ConfigurationError
+from radar.i18n import SUPPORTED_LANGUAGE_MODES
 from radar.scanner import _collect_env_secrets
 from radar.telemetry import DEFAULT_LOG_DIR
 
@@ -78,6 +79,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--preflight",
         action="store_true",
         help="Validate bot environment variables and exit without connecting to Discord",
+    )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        choices=SUPPORTED_LANGUAGE_MODES,
+        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/language.json / RADAR_LANG)",
     )
     return parser
 
@@ -141,6 +148,7 @@ def run_from_args(args: argparse.Namespace) -> int:
             timeframe=args.timeframe,
             data_dir=args.data_dir,
             log_dir=args.log_dir,
+            language_mode=args.lang,
         )
     except (ConfigurationError, ValueError) as exc:
         logger.error("Bot startup configuration error: %s", exc)

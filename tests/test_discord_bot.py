@@ -207,7 +207,9 @@ def test_log_inspector_redaction_filtering_and_audit_summary(tmp_path: Path) -> 
     long_result = db.LogReadResult(source="journal", log_filter="all", lines=("x" * 2100,))
     msg, file_bytes, filename = inspector.format_discord_payload(long_result)
     assert file_bytes is not None and filename == "schwab-radar-logs-all.txt"
-    assert "đính kèm file" in msg
+    assert "attached" in msg
+    msg_vi, _, _ = inspector.format_discord_payload(long_result, lang="vi")
+    assert "đính kèm file" in msg_vi
     header = "📄 **Logs `schwab-radar`** (`source=journal`, `filter=all`, `lines=100`)\n"
     assert len(header + msg) <= 2000
 
@@ -661,6 +663,7 @@ def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
         "cooldowns",
         "scan-now",
         "restart",
+        "language",
     }
     assert set(commands.keys()) == expected
     for name, desc in commands.items():

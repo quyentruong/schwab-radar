@@ -16,6 +16,14 @@ from radar.data import (
     ConfigurationError,
     load_default_watchlist,
 )
+from radar.i18n import (
+    DEFAULT_LANGUAGE,
+    DEFAULT_LANGUAGE_MODE,
+    SUPPORTED_LANGUAGE_MODES,
+    load_language_mode_from_env,
+    normalize_language_mode,
+    t,
+)
 from radar.scanner import (
     DEFAULT_COOLDOWN_PATH,
     DISCORD_COLOR_ALERT_RED,
@@ -135,6 +143,8 @@ class BotConfig:
     entry_zscore: float = -1.5
     exit_zscore: float = 1.0
     auto_fetch_missing_cache: bool = True
+    language_mode: str = DEFAULT_LANGUAGE_MODE
+    language_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.systemd_mode not in SUPPORTED_SYSTEMD_MODES:
@@ -146,6 +156,11 @@ class BotConfig:
             raise ValueError(
                 f"Unsupported timeframe '{self.timeframe}'. "
                 f"Expected one of {SUPPORTED_TIMEFRAMES}."
+            )
+        if self.language_mode not in SUPPORTED_LANGUAGE_MODES:
+            raise ValueError(
+                f"Unsupported language_mode '{self.language_mode}'. "
+                f"Expected one of {SUPPORTED_LANGUAGE_MODES}."
             )
 
     def resolve_ephemeral(self, *, is_ops: bool) -> bool:
@@ -165,6 +180,7 @@ def load_bot_config_from_env(
     timeframe: str = "1h",
     data_dir: str | Path = DEFAULT_DATA_DIR,
     log_dir: str | Path = DEFAULT_LOG_DIR,
+    language_mode: str | None = None,
 ) -> BotConfig:
     """Load and validate Discord Gateway Bot configuration from environment / ``.env``."""
     if env_path is not None:
@@ -201,6 +217,12 @@ def load_bot_config_from_env(
     ephemeral_mode = _normalize_ephemeral_mode(get_val("DISCORD_BOT_EPHEMERAL"))
     resolved_data_dir = Path(data_dir)
     resolved_log_dir = Path(log_dir)
+    resolved_lang_mode = (
+        normalize_language_mode(language_mode)
+        if language_mode is not None
+        else load_language_mode_from_env(env_path=env_path)
+    )
+    resolved_lang_path = None if language_mode is not None else resolved_data_dir / "language.json"
 
     return BotConfig(
         bot_token=bot_token,
@@ -216,6 +238,8 @@ def load_bot_config_from_env(
         log_dir=resolved_log_dir,
         cooldown_path=resolved_data_dir / "alert_cooldowns.json",
         watchlist_path=resolved_data_dir / "watchlist.json",
+        language_mode=resolved_lang_mode,
+        language_path=resolved_lang_path,
     )
 
 
@@ -240,7 +264,13 @@ class AuthorizationGuard:
             return False
         return True
 
-    def denial_reason(self, user_id: int | None, channel_id: int | None) -> str:
+    def denial_reason(
+        self,
+        user_id: int | None,
+        channel_id: int | None,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> str:
         if user_id is None or user_id not in self.allowed_user_ids:
-            return "Bạn không nằm trong danh sách `DISCORD_ALLOWED_USER_IDS` được phép điều khiển bot."
-        return "Lệnh này chỉ được phép chạy trong các kênh thuộc `DISCORD_ALLOWED_CHANNEL_IDS`."
+            return t("bot.auth.denied_user", lang=lang)
+        return t("bot.auth.denied_channel", lang=lang)

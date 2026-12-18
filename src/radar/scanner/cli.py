@@ -32,6 +32,14 @@ from radar.execution import (
     AlpacaPaperTrader,
     PaperTradingConfig,
 )
+from radar.i18n import (
+    DEFAULT_LANGUAGE,
+    SUPPORTED_LANGUAGE_MODES,
+    LanguageStore,
+    load_language_mode_from_env,
+    resolve_effective_language,
+    t,
+)
 from radar.scanner.engine import SignalScanner
 from radar.scanner.models import (
     DEFAULT_MAX_BAR_LAG_SECONDS,
@@ -281,6 +289,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         action="store_true",
         help="Disable writing logs/signal_scanner.log and logs/scanner_evaluations*.jsonl",
     )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        choices=SUPPORTED_LANGUAGE_MODES,
+        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/language.json / RADAR_LANG)",
+    )
     return parser
 
 
@@ -317,8 +331,19 @@ def run_from_args(args: argparse.Namespace) -> int:
     provider = "schwab"
     loader: Any = None
     paper_trader: AlpacaPaperTrader | None = None
+    startup_lang_mode: str = "auto"
+    startup_lang: str = DEFAULT_LANGUAGE
 
     try:
+        startup_lang_mode = (
+            args.lang
+            if args.lang is not None
+            else LanguageStore(
+                state_path=data_dir / "language.json",
+                base_mode=load_language_mode_from_env(),
+            ).get_mode()
+        )
+        startup_lang = resolve_effective_language(startup_lang_mode)
         webhook_url = load_discord_webhook_url(
             required=not (args.dry_run or args.preflight)
         )
@@ -372,15 +397,17 @@ def run_from_args(args: argparse.Namespace) -> int:
     ) as exc:
         logger.error("Startup failed: %s", exc)
         if webhook_url and not args.dry_run and not args.preflight:
-            with DiscordNotifier(webhook_url=webhook_url, dry_run=False) as err_notifier:
+            with DiscordNotifier(
+                webhook_url=webhook_url, dry_run=False, language=startup_lang
+            ) as err_notifier:
                 err_notifier.send_embed(
                     {
-                        "title": "🚨 Schwab Radar — Startup Failed",
-                        "description": "Scanner failed to initialize during startup.",
+                        "title": t("scanner.startup.title", lang=startup_lang),
+                        "description": t("scanner.startup.description", lang=startup_lang),
                         "color": DISCORD_COLOR_ALERT_RED,
                         "fields": [
                             {
-                                "name": "Error Details",
+                                "name": t("scanner.hb.field_error", lang=startup_lang),
                                 "value": f"```{redact_secrets(str(exc))[:900]}```",
                                 "inline": False,
                             }
@@ -401,6 +428,13 @@ def run_from_args(args: argparse.Namespace) -> int:
     else:
         watchlist_state_path = data_dir / "watchlist.json"
         initial_watchlist = load_default_watchlist()
+
+    if args.lang is not None:
+        language_mode = args.lang
+        language_state_path: Path | None = None
+    else:
+        language_mode = load_language_mode_from_env()
+        language_state_path = data_dir / "language.json"
 
     config = ScannerConfig(
         watchlist=initial_watchlist,
@@ -430,10 +464,14 @@ def run_from_args(args: argparse.Namespace) -> int:
         audit_log_path=audit_log_path,
         audit_monthly_rotation=True,
         audit_retention_months=args.audit_retention_months,
+        language_mode=language_mode,
+        language_state_path=language_state_path,
     )
 
     notifier = DiscordNotifier(
-        webhook_url=config.discord_webhook_url, dry_run=config.dry_run
+        webhook_url=config.discord_webhook_url,
+        dry_run=config.dry_run,
+        language=resolve_effective_language(startup_lang_mode),
     )
     scanner = SignalScanner(
         config=config,

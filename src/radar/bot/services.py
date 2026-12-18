@@ -37,7 +37,8 @@ from radar.data import (
     parse_symbol_tokens,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
-from radar.quant import REGIME_COLORS, REGIME_LABELS, KalmanSignalGenerator
+from radar.i18n import DEFAULT_LANGUAGE, get_regime_label, normalize_language, t
+from radar.quant import REGIME_COLORS, KalmanSignalGenerator
 from radar.scanner import (
     SUPPORTED_SCANNER_TIMEFRAMES,
     RegimeSnapshot,
@@ -173,7 +174,11 @@ class WatchlistService:
         self._fetch_lock = threading.Lock()
 
     def _validate_and_prefetch(
-        self, symbols: Sequence[str], timeframe: str
+        self,
+        symbols: Sequence[str],
+        timeframe: str,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
         """Validate new symbols against the active provider and pre-warm OHLCV cache."""
         if not symbols:
@@ -189,7 +194,16 @@ class WatchlistService:
                     try:
                         df = loader.update_symbol_history(sym, timeframe=timeframe)
                         if df is None or df.empty:
-                            failed.append((sym, f"Không có dữ liệu {timeframe} trả về."))
+                            failed.append(
+                                (
+                                    sym,
+                                    t(
+                                        "bot.err.no_data_returned",
+                                        lang=lang,
+                                        timeframe=timeframe,
+                                    ),
+                                )
+                            )
                             continue
                         valid_symbols.append(sym)
                     except AuthenticationError as exc:
@@ -263,6 +277,7 @@ class WatchlistService:
         validate: bool = True,
         timeframe: str | None = None,
         updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> WatchlistMutationResult:
         """Validate, optionally pre-warm cache, and add symbols to the overlay watchlist."""
         tf = (timeframe or self.config.timeframe).strip().lower()
@@ -291,14 +306,22 @@ class WatchlistService:
         projected = len(current) + len(candidates)
         if projected > self.watchlist_store.max_size:
             raise ValueError(
-                f"Watchlist vượt quá giới hạn tối đa {self.watchlist_store.max_size} mã "
-                f"(hiện có {len(current)}, thêm mới {len(candidates)} -> {projected})."
+                t(
+                    "bot.err.watchlist_limit",
+                    lang=lang,
+                    max_size=self.watchlist_store.max_size,
+                    current=len(current),
+                    adding=len(candidates),
+                    projected=projected,
+                )
             )
 
         failed_validation: tuple[tuple[str, str], ...] = ()
         to_persist = candidates
         if validate:
-            to_persist, failed_validation = self._validate_and_prefetch(candidates, tf)
+            to_persist, failed_validation = self._validate_and_prefetch(
+                candidates, tf, lang=lang
+            )
 
         if not to_persist:
             return WatchlistMutationResult(
@@ -460,12 +483,28 @@ class QuantRadarService:
         return fetch_errors
 
     def _missing_cache_error(
-        self, symbol: str, timeframe: str, fetch_errors: dict[str, str]
+        self,
+        symbol: str,
+        timeframe: str,
+        fetch_errors: dict[str, str],
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> FileNotFoundError:
         reason = fetch_errors.get(symbol)
-        suffix = f" (lỗi tự tải: {reason})" if reason else ""
+        suffix = (
+            t("bot.err.missing_cache_suffix", lang=lang, reason=reason)
+            if reason
+            else ""
+        )
         return FileNotFoundError(
-            f"Không tìm thấy dữ liệu cache cho `{symbol}` ({timeframe}) trong `{self.config.data_dir}`{suffix}."
+            t(
+                "bot.err.missing_cache",
+                lang=lang,
+                symbol=symbol,
+                timeframe=timeframe,
+                data_dir=self.config.data_dir,
+                suffix=suffix,
+            )
         )
 
     def _load_closed_series(
@@ -497,6 +536,8 @@ class QuantRadarService:
         self,
         timeframe: str | None = None,
         now_utc: datetime | None = None,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> RadarSnapshot:
         """Compute SPY causal regime and rank cached watchlist symbols by Kalman Z-score."""
         tf = (timeframe or self.config.timeframe).strip().lower()
@@ -513,7 +554,7 @@ class QuantRadarService:
         spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
         if spy_df is None or spy_df.empty:
             raise self._missing_cache_error(
-                self.config.regime_symbol, tf, fetch_errors
+                self.config.regime_symbol, tf, fetch_errors, lang=lang
             )
 
         regime, _ = self._evaluate_regime_with_series(spy_df)
@@ -585,11 +626,14 @@ class QuantRadarService:
         symbol: str,
         timeframe: str | None = None,
         now_utc: datetime | None = None,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> ChartRenderResult:
         """Render a causal 2-panel Price/Kalman/HMM + Z-score PNG chart into memory."""
+        clean_lang = normalize_language(lang)
         norm = normalize_symbols([symbol])
         if not norm:
-            raise ValueError("Mã cổ phiếu không hợp lệ.")
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
         clean_sym = norm[0]
         tf = (timeframe or self.config.timeframe).strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
@@ -603,15 +647,22 @@ class QuantRadarService:
         sym_df = self._load_closed_series(clean_sym, tf, ref_utc)
         if spy_df is None or spy_df.empty:
             raise self._missing_cache_error(
-                self.config.regime_symbol, tf, fetch_errors
+                self.config.regime_symbol, tf, fetch_errors, lang=clean_lang
             )
         if sym_df is None or sym_df.empty:
-            raise self._missing_cache_error(clean_sym, tf, fetch_errors)
+            raise self._missing_cache_error(
+                clean_sym, tf, fetch_errors, lang=clean_lang
+            )
 
         common_idx = spy_df.index.intersection(sym_df.index).sort_values()
         if len(common_idx) < max(35, self.config.hmm_vol_window + 30):
             raise ValueError(
-                f"Không đủ nến trùng khớp giữa SPY và {clean_sym} ({len(common_idx)} bars)."
+                t(
+                    "bot.err.insufficient_overlap",
+                    lang=clean_lang,
+                    symbol=clean_sym,
+                    count=len(common_idx),
+                )
             )
 
         spy_aligned = spy_df.loc[common_idx]
@@ -622,7 +673,12 @@ class QuantRadarService:
         common_idx = spy_aligned.index
         if len(common_idx) < max(35, self.config.hmm_vol_window + 30):
             raise ValueError(
-                f"Không đủ nến hợp lệ giữa SPY và {clean_sym} ({len(common_idx)} bars)."
+                t(
+                    "bot.err.insufficient_valid",
+                    lang=clean_lang,
+                    symbol=clean_sym,
+                    count=len(common_idx),
+                )
             )
 
         regime_snap, hmm_out = self._evaluate_regime_with_series(spy_aligned)
@@ -667,7 +723,7 @@ class QuantRadarService:
                     close_tail,
                     color="#1f2d3d",
                     linewidth=1.6,
-                    label=f"{clean_sym} Close",
+                    label=t("chart.label_close", lang=clean_lang, symbol=clean_sym),
                 )
                 ax_price.plot(
                     plot_idx,
@@ -675,11 +731,13 @@ class QuantRadarService:
                     color="#2980b9",
                     linewidth=1.5,
                     linestyle="--",
-                    label="Kalman Trend",
+                    label=t("chart.label_kalman_trend", lang=clean_lang),
                 )
                 patches = [
                     mpatches.Patch(
-                        color=REGIME_COLORS[k], alpha=0.25, label=REGIME_LABELS[k]
+                        color=REGIME_COLORS[k],
+                        alpha=0.25,
+                        label=get_regime_label(k, lang=clean_lang),
                     )
                     for k in (0, 1, 2)
                 ]
@@ -691,10 +749,16 @@ class QuantRadarService:
                     ncol=2,
                     framealpha=0.92,
                 )
-                ax_price.set_ylabel("Price ($)")
+                ax_price.set_ylabel(t("chart.ylabel_price", lang=clean_lang))
                 ax_price.set_title(
-                    f"{clean_sym} ({tf}) — Causal Kalman & {self.config.regime_symbol} HMM Regime "
-                    f"(Last {tail_n} closed bars)",
+                    t(
+                        "chart.live.title",
+                        lang=clean_lang,
+                        symbol=clean_sym,
+                        timeframe=tf,
+                        regime_symbol=self.config.regime_symbol,
+                        bars=tail_n,
+                    ),
                     fontsize=11.5,
                     fontweight="bold",
                 )
@@ -704,23 +768,31 @@ class QuantRadarService:
                     z_tail,
                     color="#34495e",
                     linewidth=1.2,
-                    label="Kalman Z-score",
+                    label=t("chart.label_kalman_zscore", lang=clean_lang),
                 )
                 ax_z.axhline(
                     self.config.entry_zscore,
                     color="#00897b",
                     linestyle="--",
-                    label=f"Buy <= {self.config.entry_zscore:+.1f}",
+                    label=t(
+                        "chart.live.buy_threshold",
+                        lang=clean_lang,
+                        threshold=f"{self.config.entry_zscore:+.1f}",
+                    ),
                 )
                 ax_z.axhline(
                     self.config.exit_zscore,
                     color="#c0392b",
                     linestyle="--",
-                    label=f"Exit >= {self.config.exit_zscore:+.1f}",
+                    label=t(
+                        "chart.live.exit_threshold",
+                        lang=clean_lang,
+                        threshold=f"{self.config.exit_zscore:+.1f}",
+                    ),
                 )
                 ax_z.axhline(0.0, color="#7f8c8d", linestyle=":", linewidth=0.9)
-                ax_z.set_ylabel("Z-score")
-                ax_z.set_xlabel("Time (UTC)")
+                ax_z.set_ylabel(t("chart.ylabel_zscore", lang=clean_lang))
+                ax_z.set_xlabel(t("chart.xlabel_time_utc", lang=clean_lang))
                 ax_z.legend(loc="upper left", fontsize=8, ncol=3, framealpha=0.92)
                 ax_z.xaxis.set_major_formatter(
                     mdates.DateFormatter("%m-%d %H:%M" if tf != "1d" else "%Y-%m-%d")
@@ -749,11 +821,14 @@ class QuantRadarService:
         symbol: str,
         timeframe: str = "1d",
         exit_on_crash: bool = False,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> BacktestCommandResult:
         """Run causal A/B backtest on cached data and render equity PNG into memory."""
+        clean_lang = normalize_language(lang)
         norm = normalize_symbols([symbol])
         if not norm:
-            raise ValueError("Mã cổ phiếu không hợp lệ.")
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
         clean_sym = norm[0]
         tf = timeframe.strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
@@ -764,7 +839,7 @@ class QuantRadarService:
         fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
         for req_sym in (self.config.regime_symbol, clean_sym):
             if not _is_symbol_cached(self.store, req_sym, tf):
-                raise self._missing_cache_error(req_sym, tf, fetch_errors)
+                raise self._missing_cache_error(req_sym, tf, fetch_errors, lang=clean_lang)
 
         cfg = BacktestConfig(
             target_symbol=clean_sym,
@@ -792,7 +867,9 @@ class QuantRadarService:
         with tempfile.TemporaryDirectory(prefix="radar-bt-") as tmp_dir:
             chart_path = Path(tmp_dir) / f"backtest_{clean_sym}_{tf}.png"
             with _MATPLOTLIB_LOCK:
-                plot_backtest_results(ab_result, output_path=chart_path, show=False)
+                plot_backtest_results(
+                    ab_result, output_path=chart_path, show=False, lang=lang
+                )
             png_bytes = chart_path.read_bytes()
 
         return BacktestCommandResult(
@@ -832,6 +909,8 @@ class DryRunScanService:
         self,
         timeframe: str = "1h",
         timeout_sec: float = 90.0,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
     ) -> tuple[int, str]:
         if timeframe not in SUPPORTED_SCANNER_TIMEFRAMES:
             raise ValueError(
@@ -860,7 +939,7 @@ class DryRunScanService:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.communicate()
-            return 124, f"Dry-run scan quá thời gian chờ ({timeout_sec:.0f}s)."
+            return 124, t("bot.err.dry_scan_timeout", lang=lang, timeout=f"{timeout_sec:.0f}")
 
         raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
         return int(proc.returncode or 0), redact_secrets(raw_out, self.secrets)

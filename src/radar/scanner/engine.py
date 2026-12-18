@@ -23,6 +23,11 @@ from radar.data import (
     normalize_symbols,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, TradeExecutionResult
+from radar.i18n import (
+    LanguageStore,
+    resolve_effective_language,
+    t,
+)
 from radar.quant import (
     REGIME_LABELS,
     HMMRegimeFilter,
@@ -167,6 +172,16 @@ class SignalScanner:
             if self.watchlist_store is not None
             else normalize_symbols(config.watchlist)
         )
+        self.language_store: LanguageStore | None = (
+            LanguageStore(
+                state_path=config.language_state_path,
+                base_mode=config.language_mode,
+            )
+            if config.language_state_path is not None
+            else None
+        )
+        self._last_language: str = self._resolve_language(log_changes=False)
+        self.notifier.language = self._last_language
         self.audit_writer = (
             JsonlAuditWriter(
                 config.audit_log_path,
@@ -191,6 +206,31 @@ class SignalScanner:
             )
             self._last_watchlist = current
         return current
+
+    def _resolve_language(self, *, log_changes: bool = False) -> str:
+        """Resolve effective Discord webhook language, hot-reloading ``data/language.json``."""
+        mode = (
+            self.language_store.get_mode()
+            if self.language_store is not None
+            else self.config.language_mode
+        )
+        effective = resolve_effective_language(mode)
+        self.notifier.language = effective
+        if log_changes and effective != self._last_language:
+            source = (
+                str(self.language_store.state_path)
+                if self.language_store is not None
+                else "config"
+            )
+            logger.info(
+                "Discord language reloaded from '%s': %s -> %s (mode=%s)",
+                source,
+                self._last_language,
+                effective,
+                mode,
+            )
+            self._last_language = effective
+        return effective
 
     def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
         """Run Tier 1 causal HMM on closed ``SPY`` bars and return latest regime snapshot."""
@@ -854,6 +894,7 @@ class SignalScanner:
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cycle_id = ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         regime_sym = self.config.regime_symbol.strip().upper()
+        self._resolve_language(log_changes=True)
         watchlist = self._resolve_watchlist(log_changes=True)
         all_symbols = normalize_symbols((regime_sym, *watchlist))
 
@@ -1045,6 +1086,7 @@ class SignalScanner:
     def run_heartbeat(self, now_utc: datetime | None = None) -> HeartbeatReport:
         """Verify provider auth, market calendar, optional paper portfolio, and notify Discord."""
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        self._resolve_language(log_changes=True)
         today_et = ref_utc.astimezone(TIMEZONE_ET).date()
         started = time.perf_counter()
         provider = (
@@ -1184,22 +1226,23 @@ class SignalScanner:
     def _send_system_error_alert(
         self,
         *,
-        title: str,
+        title_key: str,
         exc: Exception,
         now_utc: datetime,
     ) -> None:
+        lang = self._resolve_language(log_changes=False)
         embed = {
-            "title": title,
-            "description": "Unhandled exception caught inside scanner loop; daemon remains alive.",
+            "title": t(title_key, lang=lang),
+            "description": t("scanner.loop.error_description", lang=lang),
             "color": DISCORD_COLOR_ALERT_RED,
             "fields": [
                 {
-                    "name": "Error Details",
+                    "name": t("scanner.hb.field_error", lang=lang),
                     "value": f"```{redact_secrets(str(exc))[:900]}```",
                     "inline": False,
                 }
             ],
-            "footer": {"text": "Schwab Radar • Runtime Guard"},
+            "footer": {"text": t("scanner.loop.error_footer", lang=lang)},
             "timestamp": now_utc.isoformat(),
         }
         try:
@@ -1361,7 +1404,7 @@ class SignalScanner:
                             exec_utc - last_system_alert_utc
                         ) >= timedelta(hours=1):
                             self._send_system_error_alert(
-                                title="🚨 Schwab Radar — Heartbeat Loop Error",
+                                title_key="scanner.loop.heartbeat_error_title",
                                 exc=exc,
                                 now_utc=exec_utc,
                             )
@@ -1383,7 +1426,7 @@ class SignalScanner:
                             exec_utc - last_system_alert_utc
                         ) >= timedelta(hours=1):
                             self._send_system_error_alert(
-                                title="🚨 Schwab Radar — Scan Cycle Error",
+                                title_key="scanner.loop.scan_error_title",
                                 exc=exc,
                                 now_utc=exec_utc,
                             )

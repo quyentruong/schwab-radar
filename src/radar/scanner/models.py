@@ -18,6 +18,7 @@ from radar.data import (
     load_default_watchlist,
 )
 from radar.execution import PaperAccountSnapshot, TradeExecutionResult
+from radar.i18n import DEFAULT_LANGUAGE_MODE
 from radar.telemetry import SymbolEvaluationRecord
 
 SUPPORTED_SCANNER_TIMEFRAMES: tuple[str, ...] = ("15m", "1h")
@@ -110,6 +111,8 @@ class ScannerConfig:
     audit_log_path: Path | None = None
     audit_monthly_rotation: bool = False
     audit_retention_months: int = 12
+    language_mode: str = DEFAULT_LANGUAGE_MODE
+    language_state_path: Path | None = None
 
 
 @dataclass(frozen=True)
