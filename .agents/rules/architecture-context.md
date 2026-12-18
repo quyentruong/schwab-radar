@@ -43,9 +43,13 @@ Tài liệu này tóm tắt kiến trúc, Data Schema, bất biến nhân quả 
 * `src/radar/scanner/`: `ScannerConfig`, `RegimeSnapshot`, `SignalEvent`, `HeartbeatReport`, `ScanSummary`, lịch phiên ET, `AlertCooldownManager`, `DiscordNotifier`, `SignalScanner`.
 * `src/radar/bot/`: `BotConfig`, `AuthorizationGuard`, `SystemdServiceInspector`, `LogInspector`, `QuantRadarService`, `SchwabRadarBot`.
 * `tests/`:
-  * `test_data_loader.py`: Config, resampling RTH, incremental merge, batch quotes, HTTP `401`/`429`/network retry.
-  * `test_backtest_engine.py`: Truncation invariance (expanding & rolling HMM), khớp lệnh `t-1 -> open[t]`, canonical state ordering, Kalman, metrics, A/B gating, plotting.
-  * `test_signal_scanner.py`: `15m` RTH bars, lịch đóng nến ET, `filter_closed_bars`, `next_scheduled_event`, cooldown 4h persistence, Discord embed & `429` retry, heartbeat.
+  * `test_data_loader.py`: Config, resampling RTH, incremental merge, batch quotes, HTTP `401`/`429`/network retry (`src/radar/data/`).
+  * `test_backtest_engine.py`: Truncation invariance (expanding & rolling HMM), khớp lệnh `t-1 -> open[t]`, canonical state ordering, Kalman, metrics, A/B gating, plotting (`src/radar/quant/`, `src/radar/backtest/`).
+  * `test_signal_scanner.py`: `15m` RTH bars, lịch đóng nến ET, `filter_closed_bars`, `next_scheduled_event`, cooldown 4h persistence, Discord embed & `429` retry, heartbeat (`src/radar/quant/`, `src/radar/scanner/`).
+  * `test_discord_bot.py`: Authorization guard, systemd inspector, bot commands (`src/radar/bot/`).
+  * `test_paper_trader.py`: Alpaca paper trading API (`src/radar/execution/`).
+  * `test_scanner_logging.py` & `test_analyze_logs.py`: Rotating log, redaction, JSONL audit & log analyzer (`src/radar/telemetry/`).
+  * `test_cli.py`: Entrypoint thống nhất `main.py` / `src/radar/cli.py` và các subcommand CLI.
 * `data/`: Cache `.parquet`/`.csv` và `alert_cooldowns.json` (đã có trong `.gitignore`, **không** commit).
 * `outputs/`: Biểu đồ backtest PNG (đã có trong `.gitignore`, **không** commit).
 * `.env.example` & `.env`: Cấu hình credential Schwab và Discord Webhook (`.env` bị gitignore, **không** commit).
@@ -53,11 +57,11 @@ Tài liệu này tóm tắt kiến trúc, Data Schema, bất biến nhân quả 
 ---
 
 ## 4. Quy Ước Chạy Lệnh & Kiểm Thử
-* **Chạy toàn bộ Unit Tests**:
+* **Chạy Unit Tests Theo File Liên Quan (Mặc Định Khi Chỉnh Sửa Code)**:
   ```bash
-  .venv/bin/python -m pytest -q
+  .venv/bin/python -m pytest -q <related_test_files>
   ```
-  *(Lưu ý: luôn dùng `.venv/bin/python -m pytest` thay vì gọi thẳng `.venv/bin/pytest` để thư mục gốc workspace nằm trong `sys.path`.)*
+  *(Chỉ chạy test file liên quan đến file đang chỉnh sửa theo ánh xạ trong `.agents/rules/code-quality.md`; chỉ chạy toàn bộ `.venv/bin/python -m pytest -q` khi người dùng yêu cầu hoặc sửa cấu hình test dùng chung. Luôn dùng `.venv/bin/python -m pytest` thay vì gọi thẳng `.venv/bin/pytest` để thư mục gốc workspace nằm trong `sys.path`.)*
 * **Kiểm tra Static Type Check tương thích Pylance (`[tool.pyright]` trong `pyproject.toml`)**:
   ```bash
   .venv/bin/pyright

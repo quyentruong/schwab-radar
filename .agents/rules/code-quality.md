@@ -23,8 +23,18 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   * **Async / Discord (`discord.py`)**: Kiểm tra thuộc tính có thể là `None` (`embed.fields[i].value or ""`), kiểm tra `isinstance(cmd, app_commands.Command)` khi duyệt `tree.get_commands()`, và tránh để coroutine/task không được gán kiểu rõ ràng.
 * **Cổng Xác Minh Bắt Buộc Sau Mọi Lần Sửa Code / PR Review Fix**:
   1. Chạy `.venv/bin/python -m py_compile <changed_py_files>` cho mọi file `.py` bị sửa hoặc tạo mới.
-  2. Chạy trình kiểm tra tương thích Pylance (Pyright engine) nếu khả dụng trong môi trường: ưu tiên `.venv/bin/pyright`, `pyright --pythonpath .venv/bin/python`, `.venv/bin/basedpyright`, hoặc `basedpyright` trên các file bị sửa (hoặc toàn repo), và sửa cho tới khi đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, **bắt buộc** rà soát thủ công từng dòng diff + ngữ cảnh hàm của tất cả file `.py` vừa sửa (kể cả `tests/*.py`) theo 7 quy tắc Pylance ở trên và ghi rõ trạng thái trong báo cáo.
-  3. Chạy `.venv/bin/python -m pytest -q` (hoặc test suite liên quan và toàn bộ suite trước khi kết thúc) sau lần sửa cuối cùng.
+  2. Chạy trình kiểm tra tương thích Pylance (Pyright engine) nếu khả dụng trong môi trường: ưu tiên `.venv/bin/pyright <changed_py_files>`, `pyright --pythonpath .venv/bin/python <changed_py_files>`, `.venv/bin/basedpyright`, hoặc `basedpyright` trên các file bị sửa (hoặc toàn repo nếu sửa interface/type dùng chung), và sửa cho tới khi đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, **bắt buộc** rà soát thủ công từng dòng diff + ngữ cảnh hàm của tất cả file `.py` vừa sửa (kể cả `tests/*.py`) theo 7 quy tắc Pylance ở trên và ghi rõ trạng thái trong báo cáo.
+  3. **Chỉ chạy test file liên quan đến file đang chỉnh sửa** (`.venv/bin/python -m pytest -q <related_test_files>`) sau lần sửa cuối cùng; **không** chạy toàn bộ bộ test khi chỉ sửa một vài module cục bộ (trừ khi sửa cấu hình pytest/dependency dùng chung hoặc người dùng yêu cầu rõ). Nếu thay đổi chỉ nằm ở tài liệu, `.agents/`, hoặc file không có test tương ứng thì bỏ qua `pytest`. Khi dùng skill `commit`, **tuyệt đối không chạy test**.
+     * Ánh xạ module → file test tương ứng:
+       * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/quant/*` → `tests/test_backtest_engine.py tests/test_signal_scanner.py`
+       * `src/radar/backtest/*` → `tests/test_backtest_engine.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/scanner/*` → `tests/test_signal_scanner.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/bot/*` → `tests/test_discord_bot.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/execution/*` → `tests/test_paper_trader.py`
+       * `src/radar/telemetry/*` → `tests/test_scanner_logging.py tests/test_analyze_logs.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `main.py`, `src/radar/cli.py`, `src/radar/__init__.py`, `src/radar/__main__.py` → `tests/test_cli.py`
+       * `tests/test_*.py` → chạy đúng file `tests/test_*.py` đang chỉnh sửa.
 * **Phân Tầng Rõ Ràng**:
   * Giao tiếp Schwab/Alpaca API & lưu trữ cache OHLCV → `src/radar/data/`.
   * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`) → `src/radar/quant/`.

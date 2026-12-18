@@ -66,19 +66,23 @@ if git diff --staged --quiet; then
   exit 0
 fi
 
-NEEDS_TEST=0
+HAS_PY_CHANGES=0
+STAGED_PY_FILES=""
 while IFS= read -r -d '' staged_path; do
   case "$staged_path" in
-    *.py|tests/*|requirements.txt|pyproject.toml|pytest.ini|setup.cfg)
-      NEEDS_TEST=1
-      break
+    *.py)
+      HAS_PY_CHANGES=1
+      STAGED_PY_FILES+="$staged_path"$'\n'
       ;;
   esac
-done < <(git diff --staged --name-only -z)
+done < <(git diff --staged --diff-filter=ACMR --name-only -z)
+
+STAGED_PY_LIST="$(printf "%s" "$STAGED_PY_FILES" | sed '/^$/d' | tr '\n' ' ' | sed 's/ *$//')"
 
 echo "STATUS=staged"
 echo "BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'HEAD')"
-echo "NEEDS_TEST=$NEEDS_TEST"
+echo "HAS_PY_CHANGES=$HAS_PY_CHANGES"
+echo "STAGED_PY_FILES=${STAGED_PY_LIST:-none}"
 echo ""
 echo "--- RECENT COMMITS ---"
 if git rev-parse --verify HEAD >/dev/null 2>&1; then

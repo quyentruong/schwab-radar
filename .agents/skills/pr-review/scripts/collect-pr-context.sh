@@ -102,25 +102,105 @@ PAPER_TRADER_CHANGED=0
 LOGGING_CHANGED=0
 TESTS_CHANGED=0
 INFRA_CHANGED=0
+SHARED_TEST_CONFIG_CHANGED=0
 OTHER_PY_CHANGED=0
 CHANGED_PY_FILES=""
+RELATED_TESTS=""
+
+add_related_test() {
+  local test_path="$1"
+  if [[ -f "$test_path" ]]; then
+    RELATED_TESTS+="$test_path"$'\n'
+  fi
+}
 
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
-  if [[ "$file" == *.py ]]; then
+  if [[ "$file" == *.py && -f "$file" ]]; then
     CHANGED_PY_FILES+="$file"$'\n'
   fi
   case "$file" in
-    src/radar/data/*) DATA_LOADER_CHANGED=1 ;;
-    src/radar/quant/*|src/radar/backtest/*) BACKTEST_CHANGED=1 ;;
-    src/radar/scanner/*) SCANNER_CHANGED=1 ;;
-    src/radar/bot/*) DISCORD_BOT_CHANGED=1 ;;
-    src/radar/execution/*) PAPER_TRADER_CHANGED=1 ;;
-    src/radar/telemetry/*) LOGGING_CHANGED=1 ;;
-    main.py|src/radar/*.py) OTHER_PY_CHANGED=1 ;;
-    tests/*) TESTS_CHANGED=1 ;;
-    requirements.txt|.env.example|.gitignore|.agents/*|AGENTS.md|pyproject.toml|pytest.ini|README.md|deploy/*) INFRA_CHANGED=1 ;;
-    *.py) OTHER_PY_CHANGED=1 ;;
+    src/radar/data/cli.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_data_loader.py"
+      add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/data/*)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_data_loader.py"
+      ;;
+    src/radar/quant/*)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_backtest_engine.py"
+      add_related_test "tests/test_signal_scanner.py"
+      ;;
+    src/radar/backtest/cli.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_backtest_engine.py"
+      add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/backtest/*)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_backtest_engine.py"
+      ;;
+    src/radar/scanner/cli.py)
+      SCANNER_CHANGED=1
+      add_related_test "tests/test_signal_scanner.py"
+      add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/scanner/*)
+      SCANNER_CHANGED=1
+      add_related_test "tests/test_signal_scanner.py"
+      ;;
+    src/radar/bot/cli.py)
+      DISCORD_BOT_CHANGED=1
+      add_related_test "tests/test_discord_bot.py"
+      add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/bot/*)
+      DISCORD_BOT_CHANGED=1
+      add_related_test "tests/test_discord_bot.py"
+      ;;
+    src/radar/execution/*)
+      PAPER_TRADER_CHANGED=1
+      add_related_test "tests/test_paper_trader.py"
+      ;;
+    src/radar/telemetry/cli.py)
+      LOGGING_CHANGED=1
+      add_related_test "tests/test_scanner_logging.py"
+      add_related_test "tests/test_analyze_logs.py"
+      add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/telemetry/*)
+      LOGGING_CHANGED=1
+      add_related_test "tests/test_scanner_logging.py"
+      add_related_test "tests/test_analyze_logs.py"
+      ;;
+    main.py|src/radar/*.py)
+      OTHER_PY_CHANGED=1
+      add_related_test "tests/test_cli.py"
+      ;;
+    tests/test_*.py)
+      TESTS_CHANGED=1
+      add_related_test "$file"
+      ;;
+    tests/conftest.py)
+      TESTS_CHANGED=1
+      SHARED_TEST_CONFIG_CHANGED=1
+      ;;
+    tests/*)
+      TESTS_CHANGED=1
+      ;;
+    requirements.txt|pyproject.toml|pytest.ini)
+      INFRA_CHANGED=1
+      SHARED_TEST_CONFIG_CHANGED=1
+      ;;
+    .env.example|.gitignore|.agents/*|AGENTS.md|README.md|deploy/*)
+      INFRA_CHANGED=1
+      ;;
+    *.py)
+      OTHER_PY_CHANGED=1
+      ;;
   esac
 done <<< "$CHANGED_FILES"
 
@@ -137,6 +217,11 @@ AFFECTED=()
 [[ "${#AFFECTED[@]}" -eq 0 ]] && AFFECTED+=("none")
 
 CHANGED_PY_LIST="$(printf "%s" "$CHANGED_PY_FILES" | sed '/^$/d' | tr '\n' ' ' | sed 's/ *$//')"
+if [[ "$SHARED_TEST_CONFIG_CHANGED" -eq 1 && -d "tests" ]]; then
+  RELATED_TEST_LIST="tests/"
+else
+  RELATED_TEST_LIST="$(printf "%s" "$RELATED_TESTS" | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+fi
 
 echo "=== SCHWAB-RADAR PR REVIEW CONTEXT ==="
 if [[ "$IN_GIT_REPO" -eq 1 ]]; then
@@ -153,6 +238,7 @@ fi
 echo "MODE: $MODE"
 echo "AFFECTED_COMPONENTS: ${AFFECTED[*]}"
 echo "CHANGED_PY_FILES: ${CHANGED_PY_LIST:-none}"
+echo "RELATED_TEST_FILES: ${RELATED_TEST_LIST:-none}"
 echo ""
 echo "--- CHANGED FILES ---"
 if [[ -n "$CHANGED_FILES" ]]; then

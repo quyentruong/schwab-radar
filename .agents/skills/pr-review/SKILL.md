@@ -47,9 +47,9 @@ Dựa vào trường `AFFECTED_COMPONENTS` và `CHANGED_PY_FILES` từ Bước 1
    * Hoặc nếu `pyright` có trong `PATH`: `pyright --pythonpath .venv/bin/python <changed_py_files>`.
    * Hoặc nếu `basedpyright` tồn tại (`.venv/bin/basedpyright` hoặc trong `PATH`): `basedpyright --pythonpath .venv/bin/python <changed_py_files>`.
    *(Mục tiêu bắt buộc là `0 errors`; bất kỳ lỗi Pyright/Pylance nào trong code chính hoặc `tests/` đều là finding cần sửa.)*
-3. **Unit Tests (`pytest`)** (khi có mã nguồn Python hoặc `tests/` thay đổi):
+3. **Unit Tests (`pytest`)** (chỉ chạy các file test liên quan trong `RELATED_TEST_FILES` khi khác `none`; `RELATED_TEST_FILES` sẽ là `tests/` nếu có thay đổi cấu hình pytest/dependency dùng chung như `pyproject.toml`, `pytest.ini`, `requirements.txt`, `tests/conftest.py`; nếu `none`, đánh dấu `⏭️ SKIPPED`):
    ```bash
-   .venv/bin/python -m pytest -q
+   .venv/bin/python -m pytest -q <RELATED_TEST_FILES>
    ```
 4. **Linter / Typechecker bổ sung (Tùy chọn nếu có trong `.venv/bin/`)**:
    * Nếu `.venv/bin/ruff` tồn tại: `.venv/bin/ruff check .`
@@ -143,4 +143,4 @@ Khi người dùng đồng ý hoặc yêu cầu sửa các điểm từ PR Revie
 2. **Xác minh bắt buộc sau lần sửa cuối cùng**:
    * Chạy `.venv/bin/python -m py_compile` trên **tất cả** file `.py` vừa sửa (bao gồm cả `tests/*.py`).
    * Chạy `pyright` / `basedpyright` (nếu có trong `.venv/bin/` hoặc `PATH`) trên các file đã sửa (và/hoặc toàn dự án) cho tới khi `0 errors`. Nếu không có binary `pyright`/`basedpyright`, rà soát thủ công từng file `.py` đã chạm theo checklist Pylance và nêu rõ trong báo cáo.
-   * Chạy `.venv/bin/python -m pytest -q` sau lần sửa cuối cùng và xác nhận toàn bộ test pass.
+   * Chạy `.venv/bin/python -m pytest -q <related_test_files>` chỉ cho các file test liên quan tới những file `.py` vừa sửa (theo ánh xạ trong `.agents/rules/code-quality.md`), và xác nhận toàn bộ các test liên quan đều pass.

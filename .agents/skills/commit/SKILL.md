@@ -1,7 +1,7 @@
 ---
 name: commit
 description: >-
-  Tự động stage toàn bộ thay đổi (unstaged và untracked), chạy kiểm tra cú pháp & pytest khi có thay đổi Python,
+  Tự động stage toàn bộ thay đổi (unstaged và untracked), kiểm tra cú pháp & typecheck nhanh (không chạy test),
   phân tích git diff và tạo commit message tiếng Anh chuẩn Conventional Commits để thực hiện git commit.
   Kích hoạt skill này khi người dùng yêu cầu commit, tạo commit, stage và commit,
   hoặc viết commit message dựa trên những thay đổi hiện tại.
@@ -9,7 +9,7 @@ description: >-
 
 # schwab-radar Auto Stage & Commit Skill
 
-Quy trình chuẩn để tự động stage toàn bộ thay đổi trong workspace, kiểm tra an toàn bí mật & quality gate, phân tích diff và tạo `git commit` cho dự án **schwab-radar**.
+Quy trình chuẩn để tự động stage toàn bộ thay đổi trong workspace, kiểm tra an toàn bí mật & cú pháp nhanh, phân tích diff và tạo `git commit` cho dự án **schwab-radar**.
 
 ---
 
@@ -31,18 +31,20 @@ Xử lý theo trạng thái `STATUS` trả về:
 
 ---
 
-### Bước 2: Chạy Quality Gate (Khi Có Thay Đổi Mã Nguồn Python)
+### Bước 2: Kiểm Tra Cú Pháp & Type Check Nhanh (Không Chạy Test)
 
-Nếu output Bước 1 có `NEEDS_TEST=1` (có thay đổi trong `*.py`, `tests/`, `requirements.txt`, hoặc cấu hình test):
+> [!IMPORTANT]
+> **Không chạy `pytest` / unit tests trong skill `commit`**: Việc chạy test liên quan đã thực hiện ở bước chỉnh sửa code theo `.agents/rules/code-quality.md`.
 
-1. Kiểm tra cú pháp trên tất cả file `.py` đã stage và chạy toàn bộ bộ test:
+Nếu output Bước 1 có `HAS_PY_CHANGES=1` (có file `*.py` thêm mới/chỉnh sửa trong `STAGED_PY_FILES`):
+
+1. Kiểm tra cú pháp trên các file `.py` đã stage:
    ```bash
-   .venv/bin/python -m py_compile <staged_py_files> && .venv/bin/python -m pytest -q
+   .venv/bin/python -m py_compile <STAGED_PY_FILES>
    ```
-2. Kiểm tra Pylance/Pyright (ưu tiên `.venv/bin/pyright`, `pyright --pythonpath .venv/bin/python`, `.venv/bin/basedpyright`, hoặc `basedpyright` nếu đã cài): phải đạt `0 errors` trên cả module chính và `tests/`. Nếu chưa cài `pyright`/`basedpyright`, rà soát thủ công diff `.py` theo quy tắc Pylance trong `.agents/rules/code-quality.md`.
-3. Nếu `ruff` hoặc `mypy` đã được cài trong `.venv/bin/`, chạy bổ sung (không bắt buộc nếu chưa cài).
-* Nếu kiểm tra cú pháp, `pyright`/`basedpyright`, hoặc `pytest` **thất bại**: **DỪNG LẠI**, không thực hiện `git commit` và báo chi tiết lỗi cho người dùng khắc phục.
-* Nếu `NEEDS_TEST=0` hoặc mọi kiểm tra đều pass: tiếp tục sang Bước 3.
+2. Kiểm tra Pylance/Pyright trên các file `.py` đã stage (ưu tiên `.venv/bin/pyright <STAGED_PY_FILES>`, `pyright --pythonpath .venv/bin/python <STAGED_PY_FILES>`, `.venv/bin/basedpyright`, hoặc `basedpyright` nếu đã cài): phải đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, rà soát nhanh diff `.py` theo quy tắc Pylance trong `.agents/rules/code-quality.md`.
+* Nếu kiểm tra cú pháp hoặc `pyright`/`basedpyright` **thất bại**: **DỪNG LẠI**, không thực hiện `git commit` và báo chi tiết lỗi cho người dùng khắc phục.
+* Nếu `HAS_PY_CHANGES=0` hoặc kiểm tra cú pháp/typecheck đều pass: tiếp tục sang Bước 3.
 
 ---
 
@@ -81,4 +83,4 @@ Nếu output Bước 1 có `NEEDS_TEST=1` (có thay đổi trong `*.py`, `tests/
    ```bash
    git log -1 --stat && git status --short
    ```
-3. Báo cáo ngắn gọn cho người dùng: commit hash, branch, commit message đã tạo, kết quả `pytest` (nếu có chạy), và danh sách file đã commit.
+3. Báo cáo ngắn gọn cho người dùng: commit hash, branch, commit message đã tạo, và danh sách file đã commit.
