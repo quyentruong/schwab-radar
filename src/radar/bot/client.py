@@ -1,4 +1,4 @@
-"""Discord Gateway Bot client exposing 9 Slash Commands."""
+"""Discord Gateway Bot client exposing Slash Commands."""
 
 from __future__ import annotations
 
@@ -27,9 +27,16 @@ from radar.bot.embeds import (
     build_portfolio_embed,
     build_radar_embed,
     build_status_embed,
+    build_watchlist_mutation_embed,
+    build_watchlist_status_embed,
 )
 from radar.bot.inspectors import LogInspector, SystemdServiceInspector
-from radar.bot.services import DryRunScanService, PortfolioService, QuantRadarService
+from radar.bot.services import (
+    DryRunScanService,
+    PortfolioService,
+    QuantRadarService,
+    WatchlistService,
+)
 from radar.data import TIMEZONE_ET
 from radar.scanner import SUPPORTED_SCANNER_TIMEFRAMES, AlertCooldownManager
 from radar.telemetry import RedactingFormatter, SecretRedactingFilter, redact_secrets
@@ -60,7 +67,7 @@ def configure_bot_logging(
 
 
 class SchwabRadarBot(discord.Client):
-    """Discord Gateway Bot exposing 9 Slash Commands for ``schwab-radar``."""
+    """Discord Gateway Bot exposing Slash Commands for ``schwab-radar``."""
 
     def __init__(self, config: BotConfig, secrets: Sequence[str] = ()) -> None:
         intents = discord.Intents.default()
@@ -84,6 +91,7 @@ class SchwabRadarBot(discord.Client):
             secrets=self.secrets,
         )
         self.quant_service = QuantRadarService(config=config)
+        self.watchlist_service = WatchlistService(config=config, secrets=self.secrets)
         self.portfolio_service = PortfolioService()
         self.dry_scan_service = DryRunScanService(secrets=self.secrets)
         self.heavy_semaphore = asyncio.Semaphore(2)
@@ -447,6 +455,102 @@ class SchwabRadarBot(discord.Client):
                 ephemeral=ephemeral,
             )
             view.message = await interaction.original_response()
+
+        watchlist_group = app_commands.Group(
+            name="watchlist",
+            description="Quản lý danh sách cổ phiếu theo dõi (watchlist overlay trên .env)",
+        )
+
+        @watchlist_group.command(
+            name="list",
+            description="Xem watchlist hiệu lực, overlay so với .env và trạng thái cache",
+        )
+        async def watchlist_list_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=False)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            snapshot = await asyncio.to_thread(self.watchlist_service.get_status)
+            await interaction.followup.send(
+                embed=build_watchlist_status_embed(snapshot), ephemeral=ephemeral
+            )
+
+        @watchlist_group.command(
+            name="add",
+            description="Thêm 1 hoặc nhiều mã cổ phiếu vào watchlist (ví dụ: TSLA, AMD)",
+        )
+        @app_commands.describe(
+            symbols="Mã cổ phiếu phân tách bằng dấu phẩy hoặc khoảng trắng (ví dụ: TSLA, AMD)",
+            validate="Kiểm tra mã trên API và tải sẵn cache OHLCV trước khi lưu (mặc định: True)",
+        )
+        async def watchlist_add_cmd(
+            interaction: discord.Interaction,
+            symbols: str,
+            validate: bool = True,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated_by = f"discord:{interaction.user.id}"
+            if validate:
+                async with self.heavy_semaphore:
+                    result = await asyncio.to_thread(
+                        self.watchlist_service.add_symbols,
+                        symbols,
+                        validate=True,
+                        updated_by=updated_by,
+                    )
+            else:
+                result = await asyncio.to_thread(
+                    self.watchlist_service.add_symbols,
+                    symbols,
+                    validate=False,
+                    updated_by=updated_by,
+                )
+            await interaction.followup.send(
+                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+            )
+
+        @watchlist_group.command(
+            name="remove",
+            description="Xóa 1 hoặc nhiều mã cổ phiếu khỏi watchlist hiệu lực",
+        )
+        @app_commands.describe(
+            symbols="Mã cổ phiếu cần xóa phân tách bằng dấu phẩy hoặc khoảng trắng"
+        )
+        async def watchlist_remove_cmd(
+            interaction: discord.Interaction,
+            symbols: str,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await asyncio.to_thread(
+                self.watchlist_service.remove_symbols,
+                symbols,
+                updated_by=f"discord:{interaction.user.id}",
+            )
+            await interaction.followup.send(
+                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+            )
+
+        @watchlist_group.command(
+            name="reset",
+            description="Xóa overlay tùy chỉnh và khôi phục về DEFAULT_WATCHLIST trong .env",
+        )
+        async def watchlist_reset_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await asyncio.to_thread(self.watchlist_service.reset)
+            await interaction.followup.send(
+                embed=build_watchlist_mutation_embed(result), ephemeral=ephemeral
+            )
+
+        self.tree.add_command(watchlist_group)
 
     async def setup_hook(self) -> None:
         if self.config.guild_id is not None:

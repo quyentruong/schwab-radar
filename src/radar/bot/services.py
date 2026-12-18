@@ -30,9 +30,11 @@ from radar.data import (
     AuthenticationError,
     DataLoaderError,
     MarketDataStore,
+    WatchlistStore,
     create_data_loader,
     load_alpaca_config_from_env,
     normalize_symbols,
+    parse_symbol_tokens,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
 from radar.quant import REGIME_COLORS, REGIME_LABELS, KalmanSignalGenerator
@@ -63,6 +65,12 @@ class _HistoryDataLoader(Protocol):
 
 def _default_loader_factory(store: MarketDataStore) -> _HistoryDataLoader:
     return create_data_loader(store=store, non_interactive=True)
+
+
+def _is_symbol_cached(store: MarketDataStore, symbol: str, timeframe: str) -> bool:
+    """Return True when ``store`` has a non-empty cached OHLCV frame for ``(symbol, timeframe)``."""
+    df = store.load(symbol, timeframe)
+    return df is not None and not df.empty
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,253 @@ class BacktestCommandResult:
     blocked_buys: int
 
 
+@dataclass(frozen=True)
+class WatchlistStatusSnapshot:
+    """Effective watchlist, overlay delta vs ``.env``, and cache readiness snapshot."""
+
+    symbols: tuple[str, ...]
+    base_symbols: tuple[str, ...]
+    added_overlay: tuple[str, ...]
+    removed_overlay: tuple[str, ...]
+    is_customized: bool
+    timeframe: str
+    cached_symbols: tuple[str, ...]
+    missing_cache_symbols: tuple[str, ...]
+    max_size: int
+
+
+@dataclass(frozen=True)
+class WatchlistMutationResult:
+    """Outcome of a ``/watchlist add|remove|reset`` operation."""
+
+    action: str  # "add" | "remove" | "reset"
+    changed: tuple[str, ...]
+    skipped: tuple[str, ...]
+    invalid: tuple[str, ...]
+    failed_validation: tuple[tuple[str, str], ...]
+    watchlist: tuple[str, ...]
+    prefetched_timeframe: str | None = None
+
+
+class WatchlistService:
+    """Manages persistent overlay watchlist mutations and optional cache pre-warming."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self.config = config
+        self.store = MarketDataStore(
+            data_dir=config.data_dir, file_format=config.file_format
+        )
+        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        self.watchlist_store = WatchlistStore(
+            state_path=watchlist_path,
+            base_watchlist=config.watchlist,
+        )
+        self._loader_factory = loader_factory or _default_loader_factory
+        self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
+        self._fetch_lock = threading.Lock()
+
+    def _validate_and_prefetch(
+        self, symbols: Sequence[str], timeframe: str
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+        """Validate new symbols against the active provider and pre-warm OHLCV cache."""
+        if not symbols:
+            return (), ()
+
+        valid_symbols: list[str] = []
+        failed: list[tuple[str, str]] = []
+        loader: _HistoryDataLoader | None = None
+        with self._fetch_lock:
+            try:
+                loader = self._loader_factory(self.store)
+                for idx, sym in enumerate(symbols):
+                    try:
+                        df = loader.update_symbol_history(sym, timeframe=timeframe)
+                        if df is None or df.empty:
+                            failed.append((sym, f"Không có dữ liệu {timeframe} trả về."))
+                            continue
+                        valid_symbols.append(sym)
+                    except AuthenticationError as exc:
+                        safe_err = redact_secrets(str(exc), self.secrets)
+                        logger.warning(
+                            "Watchlist validation aborted on auth error (%s): %s",
+                            sym,
+                            safe_err,
+                        )
+                        for remaining in symbols[idx:]:
+                            failed.append((remaining, safe_err))
+                        break
+                    except (DataLoaderError, ValueError, OSError) as exc:
+                        safe_err = redact_secrets(str(exc), self.secrets)
+                        logger.warning(
+                            "Watchlist validation failed for %s [%s]: %s",
+                            sym,
+                            timeframe,
+                            safe_err,
+                        )
+                        failed.append((sym, safe_err))
+            except (DataLoaderError, ValueError, OSError) as exc:
+                safe_err = redact_secrets(str(exc), self.secrets)
+                logger.warning(
+                    "Unable to initialize data loader for watchlist validation: %s",
+                    safe_err,
+                )
+                for sym in symbols:
+                    failed.append((sym, safe_err))
+            finally:
+                close_fn = getattr(loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        return tuple(valid_symbols), tuple(failed)
+
+    def get_status(self, timeframe: str | None = None) -> WatchlistStatusSnapshot:
+        """Return the effective watchlist, overlay diff, and cache status per symbol."""
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        state = self.watchlist_store.get_state()
+        effective = state.effective_symbols
+        cached: list[str] = []
+        missing: list[str] = []
+        for sym in effective:
+            if _is_symbol_cached(self.store, sym, tf):
+                cached.append(sym)
+            else:
+                missing.append(sym)
+
+        return WatchlistStatusSnapshot(
+            symbols=effective,
+            base_symbols=state.base_symbols,
+            added_overlay=state.added,
+            removed_overlay=state.removed,
+            is_customized=state.is_customized,
+            timeframe=tf,
+            cached_symbols=tuple(cached),
+            missing_cache_symbols=tuple(missing),
+            max_size=self.watchlist_store.max_size,
+        )
+
+    def add_symbols(
+        self,
+        raw_symbols: str,
+        *,
+        validate: bool = True,
+        timeframe: str | None = None,
+        updated_by: str | None = None,
+    ) -> WatchlistMutationResult:
+        """Validate, optionally pre-warm cache, and add symbols to the overlay watchlist."""
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        valid_tokens, invalid_tokens = parse_symbol_tokens(raw_symbols)
+        current = self.watchlist_store.load()
+        current_set = set(current)
+        already_present = tuple(sym for sym in valid_tokens if sym in current_set)
+        candidates = tuple(sym for sym in valid_tokens if sym not in current_set)
+
+        if not candidates:
+            return WatchlistMutationResult(
+                action="add",
+                changed=(),
+                skipped=already_present,
+                invalid=invalid_tokens,
+                failed_validation=(),
+                watchlist=current,
+                prefetched_timeframe=tf if validate else None,
+            )
+
+        projected = len(current) + len(candidates)
+        if projected > self.watchlist_store.max_size:
+            raise ValueError(
+                f"Watchlist vượt quá giới hạn tối đa {self.watchlist_store.max_size} mã "
+                f"(hiện có {len(current)}, thêm mới {len(candidates)} -> {projected})."
+            )
+
+        failed_validation: tuple[tuple[str, str], ...] = ()
+        to_persist = candidates
+        if validate:
+            to_persist, failed_validation = self._validate_and_prefetch(candidates, tf)
+
+        if not to_persist:
+            return WatchlistMutationResult(
+                action="add",
+                changed=(),
+                skipped=already_present,
+                invalid=invalid_tokens,
+                failed_validation=failed_validation,
+                watchlist=current,
+                prefetched_timeframe=tf if validate else None,
+            )
+
+        added_now, skipped_on_write, updated_watchlist = self.watchlist_store.add_symbols(
+            to_persist, updated_by=updated_by
+        )
+        skipped_all = tuple(dict.fromkeys([*already_present, *skipped_on_write]))
+        return WatchlistMutationResult(
+            action="add",
+            changed=added_now,
+            skipped=skipped_all,
+            invalid=invalid_tokens,
+            failed_validation=failed_validation,
+            watchlist=updated_watchlist,
+            prefetched_timeframe=tf if validate else None,
+        )
+
+    def remove_symbols(
+        self,
+        raw_symbols: str,
+        *,
+        updated_by: str | None = None,
+    ) -> WatchlistMutationResult:
+        """Remove one or more ticker symbols from the effective watchlist."""
+        valid_tokens, invalid_tokens = parse_symbol_tokens(raw_symbols)
+        if not valid_tokens:
+            return WatchlistMutationResult(
+                action="remove",
+                changed=(),
+                skipped=(),
+                invalid=invalid_tokens,
+                failed_validation=(),
+                watchlist=self.watchlist_store.load(),
+            )
+
+        removed_now, not_found, updated_watchlist = self.watchlist_store.remove_symbols(
+            valid_tokens, updated_by=updated_by
+        )
+        return WatchlistMutationResult(
+            action="remove",
+            changed=removed_now,
+            skipped=not_found,
+            invalid=invalid_tokens,
+            failed_validation=(),
+            watchlist=updated_watchlist,
+        )
+
+    def reset(self) -> WatchlistMutationResult:
+        """Clear overlay delta and restore base ``DEFAULT_WATCHLIST`` from ``.env``."""
+        restored = self.watchlist_store.reset()
+        return WatchlistMutationResult(
+            action="reset",
+            changed=(),
+            skipped=(),
+            invalid=(),
+            failed_validation=(),
+            watchlist=restored,
+        )
+
+
 class QuantRadarService:
     """Causal quant inference and visualization over OHLCV cache (auto-hydrates on miss)."""
 
@@ -126,12 +381,17 @@ class QuantRadarService:
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
         )
+        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        self.watchlist_store = WatchlistStore(
+            state_path=watchlist_path,
+            base_watchlist=config.watchlist,
+        )
         self._loader_factory = loader_factory or _default_loader_factory
         self._fetch_lock = threading.Lock()
 
-    def _is_symbol_cached(self, symbol: str, timeframe: str) -> bool:
-        df = self.store.load(symbol, timeframe)
-        return df is not None and not df.empty
+    def _get_active_watchlist(self) -> tuple[str, ...]:
+        """Return latest effective watchlist (hot-reloaded from overlay JSON)."""
+        return self.watchlist_store.load()
 
     def _ensure_cached_symbols(
         self, symbols: Sequence[str], timeframe: str
@@ -141,14 +401,18 @@ class QuantRadarService:
             return {}
 
         unique_symbols = tuple(dict.fromkeys(sym.strip().upper() for sym in symbols if sym.strip()))
-        missing = [sym for sym in unique_symbols if not self._is_symbol_cached(sym, timeframe)]
+        missing = [
+            sym for sym in unique_symbols if not _is_symbol_cached(self.store, sym, timeframe)
+        ]
         if not missing:
             return {}
 
         fetch_errors: dict[str, str] = {}
         with self._fetch_lock:
             still_missing = [
-                sym for sym in unique_symbols if not self._is_symbol_cached(sym, timeframe)
+                sym
+                for sym in unique_symbols
+                if not _is_symbol_cached(self.store, sym, timeframe)
             ]
             if not still_missing:
                 return {}
@@ -242,8 +506,9 @@ class QuantRadarService:
             )
 
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        active_watchlist = self._get_active_watchlist()
         fetch_errors = self._ensure_cached_symbols(
-            [self.config.regime_symbol, *self.config.watchlist], tf
+            [self.config.regime_symbol, *active_watchlist], tf
         )
         spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
         if spy_df is None or spy_df.empty:
@@ -261,7 +526,7 @@ class QuantRadarService:
 
         ok_rows: list[RadarSymbolRow] = []
         issue_rows: list[RadarSymbolRow] = []
-        for sym in self.config.watchlist:
+        for sym in active_watchlist:
             sym_df = self._load_closed_series(sym, tf, ref_utc)
             if sym_df is None or sym_df.empty:
                 issue_rows.append(RadarSymbolRow(symbol=sym, status="MISSING"))
@@ -498,7 +763,7 @@ class QuantRadarService:
 
         fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
         for req_sym in (self.config.regime_symbol, clean_sym):
-            if not self._is_symbol_cached(req_sym, tf):
+            if not _is_symbol_cached(self.store, req_sym, tf):
                 raise self._missing_cache_error(req_sym, tf, fetch_errors)
 
         cfg = BacktestConfig(

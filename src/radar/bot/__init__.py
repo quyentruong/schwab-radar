@@ -30,6 +30,8 @@ from radar.bot.embeds import (
     build_portfolio_embed,
     build_radar_embed,
     build_status_embed,
+    build_watchlist_mutation_embed,
+    build_watchlist_status_embed,
 )
 from radar.bot.inspectors import (
     AuditSummary,
@@ -47,6 +49,9 @@ from radar.bot.services import (
     QuantRadarService,
     RadarSnapshot,
     RadarSymbolRow,
+    WatchlistMutationResult,
+    WatchlistService,
+    WatchlistStatusSnapshot,
 )
 
 __all__ = [
@@ -75,6 +80,9 @@ __all__ = [
     "SchwabRadarBot",
     "ServiceStatusSnapshot",
     "SystemdServiceInspector",
+    "WatchlistMutationResult",
+    "WatchlistService",
+    "WatchlistStatusSnapshot",
     "_normalize_ephemeral_mode",
     "_parse_int_set",
     "_parse_optional_int",
@@ -84,6 +92,8 @@ __all__ = [
     "build_portfolio_embed",
     "build_radar_embed",
     "build_status_embed",
+    "build_watchlist_mutation_embed",
+    "build_watchlist_status_embed",
     "configure_bot_logging",
     "format_bytes_human",
     "format_duration_compact",

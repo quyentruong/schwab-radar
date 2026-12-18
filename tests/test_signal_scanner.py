@@ -510,9 +510,11 @@ def test_scanner_defaults_respect_env_watchlist(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("DEFAULT_WATCHLIST", "spy, amd, nvda")
     cfg = ss.ScannerConfig()
     args = ss.parse_args([])
+    override_args = ss.parse_args(["--symbols", "TSLA", "AMD"])
 
     assert cfg.watchlist == ("SPY", "AMD", "NVDA")
-    assert args.symbols == ["SPY", "AMD", "NVDA"]
+    assert args.symbols is None  # Default leaves overlay WatchlistStore active
+    assert override_args.symbols == ["TSLA", "AMD"]
 
 
 @pytest.mark.parametrize(
@@ -938,3 +940,55 @@ def test_run_preflight_checks_pass_and_fail(tmp_path: Path) -> None:
         audit_log_path=tmp_path / "logs" / "scanner_evaluations.jsonl",
     )
     assert ss.run_preflight_checks(config=cfg_missing_hook, loader=loader, paper_trader=trader) is False
+
+
+def test_scanner_hot_reloads_watchlist_overlay_between_cycles(tmp_path: Path) -> None:
+    wl_path = tmp_path / "watchlist.json"
+    wl_store = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "NVDA"))
+
+    seen_symbol_batches: list[tuple[str, ...]] = []
+    spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
+    tsla_df = nvda_df.copy()
+    frames = {"SPY": spy_df, "NVDA": nvda_df, "TSLA": tsla_df}
+
+    class FakeLoader:
+        def update_watchlist_history(
+            self,
+            symbols: tuple[str, ...],
+            timeframes: tuple[str, ...],
+            extended_hours: bool = False,
+        ) -> dict[str, dict[str, pd.DataFrame]]:
+            seen_symbol_batches.append(tuple(symbols))
+            return {sym: {timeframes[0]: frames[sym]} for sym in symbols if sym in frames}
+
+        def get_realtime_quotes(self, symbols: tuple[str, ...]) -> pd.DataFrame:
+            return pd.DataFrame(
+                {
+                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in symbols],
+                    "net_percent_change": [0.0 for _ in symbols],
+                },
+                index=pd.Index(symbols, name="symbol"),
+            )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("SPY", "NVDA"),
+        watchlist_state_path=wl_path,
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "alert_cooldowns.json",
+        dry_run=True,
+    )
+    notifier = ss.DiscordNotifier(webhook_url="", dry_run=True)
+    scanner = ss.SignalScanner(config=cfg, loader=FakeLoader(), notifier=notifier)
+
+    ref_utc = spy_df.index[-1].to_pydatetime() + timedelta(hours=2)
+    summary1 = scanner.run_scan_cycle(now_utc=ref_utc)
+    assert seen_symbol_batches[0] == ("SPY", "NVDA")
+    assert summary1.evaluated_symbols == 2
+
+    # Bot updates overlay JSON while scanner is running
+    wl_store.add_symbols(["TSLA"], updated_by="discord:123")
+
+    summary2 = scanner.run_scan_cycle(now_utc=ref_utc)
+    assert seen_symbol_batches[1] == ("SPY", "NVDA", "TSLA")
+    assert summary2.evaluated_symbols == 3

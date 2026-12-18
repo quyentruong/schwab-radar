@@ -18,6 +18,7 @@ from radar.data import (
     DataLoaderError,
     MarketSession,
     NetworkConnectionError,
+    WatchlistStore,
     get_refresh_token_remaining,
     normalize_symbols,
 )
@@ -153,6 +154,19 @@ class SignalScanner:
             cooldown_hours=config.cooldown_hours,
             state_path=config.cooldown_state_path,
         )
+        self.watchlist_store: WatchlistStore | None = (
+            WatchlistStore(
+                state_path=config.watchlist_state_path,
+                base_watchlist=config.watchlist,
+            )
+            if config.watchlist_state_path is not None
+            else None
+        )
+        self._last_watchlist: tuple[str, ...] = (
+            self.watchlist_store.load()
+            if self.watchlist_store is not None
+            else normalize_symbols(config.watchlist)
+        )
         self.audit_writer = (
             JsonlAuditWriter(
                 config.audit_log_path,
@@ -162,6 +176,21 @@ class SignalScanner:
             if config.audit_log_path is not None
             else None
         )
+
+    def _resolve_watchlist(self, *, log_changes: bool = False) -> tuple[str, ...]:
+        """Return effective watchlist, hot-reloading overlay JSON when configured."""
+        if self.watchlist_store is None:
+            return normalize_symbols(self.config.watchlist)
+        current = self.watchlist_store.load()
+        if log_changes and current != self._last_watchlist:
+            logger.info(
+                "Watchlist reloaded from '%s': %s -> %s",
+                self.watchlist_store.state_path,
+                ",".join(self._last_watchlist),
+                ",".join(current),
+            )
+            self._last_watchlist = current
+        return current
 
     def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
         """Run Tier 1 causal HMM on closed ``SPY`` bars and return latest regime snapshot."""
@@ -413,7 +442,7 @@ class SignalScanner:
         )
         self.notifier.send_heartbeat(
             report=report,
-            watchlist=self.config.watchlist,
+            watchlist=self._resolve_watchlist(),
             timeframe=self.config.timeframe,
             entry_zscore=self.config.entry_zscore,
         )
@@ -825,7 +854,7 @@ class SignalScanner:
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cycle_id = ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         regime_sym = self.config.regime_symbol.strip().upper()
-        watchlist = normalize_symbols(self.config.watchlist)
+        watchlist = self._resolve_watchlist(log_changes=True)
         all_symbols = normalize_symbols((regime_sym, *watchlist))
 
         errors: list[str] = []
@@ -1123,7 +1152,7 @@ class SignalScanner:
 
         self.notifier.send_heartbeat(
             report=report,
-            watchlist=self.config.watchlist,
+            watchlist=self._resolve_watchlist(),
             timeframe=self.config.timeframe,
             entry_zscore=self.config.entry_zscore,
         )
@@ -1215,7 +1244,7 @@ class SignalScanner:
             mode_desc,
             self.config.provider,
             self.config.timeframe,
-            ",".join(self.config.watchlist),
+            ",".join(self._resolve_watchlist()),
             self.config.cooldown_hours,
         )
 

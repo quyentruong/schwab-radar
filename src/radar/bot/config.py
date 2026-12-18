@@ -120,6 +120,7 @@ class BotConfig:
     file_format: str = "parquet"
     log_dir: Path = DEFAULT_LOG_DIR
     cooldown_path: Path = DEFAULT_COOLDOWN_PATH
+    watchlist_path: Path | None = None
     cooldown_hours: float = 4.0
     hmm_n_states: int = 3
     hmm_vol_window: int = 20
@@ -214,6 +215,7 @@ def load_bot_config_from_env(
         data_dir=resolved_data_dir,
         log_dir=resolved_log_dir,
         cooldown_path=resolved_data_dir / "alert_cooldowns.json",
+        watchlist_path=resolved_data_dir / "watchlist.json",
     )
 
 

@@ -12,12 +12,12 @@ from radar.data.config import (
     SUPPORTED_FORMATS,
     SUPPORTED_PROVIDERS,
     SUPPORTED_TIMEFRAMES,
-    load_default_watchlist,
     parse_watchlist,
 )
 from radar.data.exceptions import DataLoaderError
 from radar.data.factory import create_data_loader
 from radar.data.store import MarketDataStore
+from radar.data.watchlist import WatchlistStore
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,9 @@ def run_from_args(args: argparse.Namespace) -> int:
             if not watchlist:
                 raise ValueError("Target --symbols cannot be empty.")
         else:
-            watchlist = load_default_watchlist()
+            watchlist = WatchlistStore(
+                state_path=Path(args.data_dir) / "watchlist.json"
+            ).load()
         logger.info("Updating historical OHLCV for watchlist: %s", watchlist)
         history = loader.update_watchlist_history(
             symbols=watchlist,

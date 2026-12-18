@@ -555,3 +555,113 @@ def test_alpaca_config_blocks_live_url(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("ALPACA_PAPER_URL", "https://api.alpaca.markets")
     with pytest.raises(dl.ConfigurationError, match="Safety guard"):
         dl.load_alpaca_config_from_env()
+
+
+def test_parse_symbol_tokens_valid_and_invalid() -> None:
+    valid, invalid = dl.parse_symbol_tokens("nvda, brk.b  bf-b ../etc BAD$SYM nvda 123")
+    assert valid == ("NVDA", "BRK.B", "BF-B")
+    assert invalid == ("../etc", "BAD$SYM", "123")
+
+
+def test_watchlist_store_overlay_hot_reload_and_env_update(tmp_path: Path) -> None:
+    wl_path = tmp_path / "watchlist.json"
+    store_a = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "NVDA", "AAPL"))
+    store_b = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "NVDA", "AAPL"))
+
+    assert store_a.load() == ("SPY", "NVDA", "AAPL")
+    assert store_a.get_state().is_customized is False
+
+    added, skipped, effective = store_a.add_symbols(["TSLA", "NVDA", "AMD"], updated_by="discord:1")
+    assert added == ("TSLA", "AMD")
+    assert skipped == ("NVDA",)
+    assert effective == ("SPY", "NVDA", "AAPL", "TSLA", "AMD")
+    assert wl_path.exists()
+
+    # Second instance hot-reloads without restarting
+    assert store_b.load() == ("SPY", "NVDA", "AAPL", "TSLA", "AMD")
+
+    # Removing a base symbol records it in overlay `removed`
+    removed, not_found, effective = store_b.remove_symbols(["AAPL", "META"], updated_by="discord:2")
+    assert removed == ("AAPL",)
+    assert not_found == ("META",)
+    assert effective == ("SPY", "NVDA", "TSLA", "AMD")
+
+    # Simulate editing DEFAULT_WATCHLIST in .env (+META, -NVDA) and restarting service
+    restarted = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "META", "AAPL"))
+    state = restarted.get_state()
+    assert state.added == ("TSLA", "AMD")
+    assert state.removed == ("AAPL",)
+    assert state.effective_symbols == ("SPY", "META", "TSLA", "AMD")
+
+    # Re-adding a previously removed base symbol clears it from `removed`
+    re_added, _, effective = restarted.add_symbols(["AAPL"])
+    assert re_added == ("AAPL",)
+    assert restarted.get_state().removed == ()
+    assert effective == ("SPY", "META", "AAPL", "TSLA", "AMD")
+
+    # Reset deletes overlay JSON and restores base list
+    restored = restarted.reset()
+    assert restored == ("SPY", "META", "AAPL")
+    assert not wl_path.exists()
+    assert store_a.get_state().is_customized is False
+
+
+def test_watchlist_store_guards_empty_and_max_size(tmp_path: Path) -> None:
+    wl_path = tmp_path / "watchlist.json"
+    store = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "NVDA"), max_size=3)
+
+    with pytest.raises(ValueError, match="ít nhất 1 mã"):
+        store.remove_symbols(["SPY", "NVDA"])
+
+    with pytest.raises(ValueError, match="giới hạn tối đa 3"):
+        store.add_symbols(["TSLA", "AMD"])
+
+
+def test_watchlist_store_hides_stale_removed_and_data_cli_uses_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import radar.data.cli as data_cli
+
+    wl_path = tmp_path / "watchlist.json"
+    monkeypatch.setenv("DEFAULT_WATCHLIST", "SPY,NVDA")
+
+    # Simulate removing NVDA, then later deleting NVDA from .env leaving only SPY
+    store = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY", "NVDA"))
+    store.remove_symbols(["NVDA"])
+    shrunk = dl.WatchlistStore(state_path=wl_path, base_watchlist=("SPY",))
+    state = shrunk.get_state()
+    assert state.removed == ()
+    assert state.is_customized is False
+    assert state.effective_symbols == ("SPY",)
+
+    # Simulate all base symbols being in `removed` -> fallback to base
+    all_removed = dl.WatchlistStore(state_path=wl_path, base_watchlist=("NVDA",))
+    assert all_removed.get_state().effective_symbols == ("NVDA",)
+    assert all_removed.load() == ("NVDA",)
+
+    # Verify `main.py data` without --symbols reads overlay watchlist.json
+    store.reset()
+    store.add_symbols(["TSLA"])
+    captured_symbols: list[tuple[str, ...]] = []
+
+    class FakeLoader:
+        provider_name = "alpaca"
+
+        def update_watchlist_history(
+            self,
+            symbols: tuple[str, ...],
+            timeframes: tuple[str, ...],
+            force_full: bool = False,
+        ) -> dict[str, dict[str, pd.DataFrame]]:
+            captured_symbols.append(tuple(symbols))
+            return {}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(data_cli, "create_data_loader", lambda **kwargs: FakeLoader())
+    args = data_cli.build_parser().parse_args(
+        ["--data-dir", str(tmp_path), "--skip-quotes", "--timeframes", "1d"]
+    )
+    assert data_cli.run_from_args(args) == 0
+    assert captured_symbols == [("SPY", "NVDA", "TSLA")]

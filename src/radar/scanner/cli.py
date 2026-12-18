@@ -76,10 +76,10 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--symbols",
         nargs="+",
-        default=default_watchlist,
+        default=None,
         help=(
-            "Watchlist ticker symbols "
-            f"(default from DEFAULT_WATCHLIST env: {' '.join(default_watchlist)})"
+            "Watchlist ticker symbols override "
+            f"(default: data/watchlist.json overlay over DEFAULT_WATCHLIST: {' '.join(default_watchlist)})"
         ),
     )
     parser.add_argument(
@@ -395,8 +395,16 @@ def run_from_args(args: argparse.Namespace) -> int:
     max_bar_lag = (
         args.max_bar_lag if args.max_bar_lag and args.max_bar_lag > 0 else None
     )
+    if args.symbols is not None:
+        initial_watchlist = normalize_symbols(args.symbols)
+        watchlist_state_path: Path | None = None
+    else:
+        watchlist_state_path = data_dir / "watchlist.json"
+        initial_watchlist = load_default_watchlist()
+
     config = ScannerConfig(
-        watchlist=normalize_symbols(args.symbols),
+        watchlist=initial_watchlist,
+        watchlist_state_path=watchlist_state_path,
         regime_symbol=args.regime_symbol.strip().upper(),
         timeframe=args.timeframe,
         data_dir=data_dir,

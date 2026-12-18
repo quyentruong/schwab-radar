@@ -624,27 +624,33 @@ def test_portfolio_embed_and_dry_scan(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_bot_registers_all_nine_slash_commands(tmp_path: Path) -> None:
+def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
     cfg = db.BotConfig(
         bot_token="tok",
         allowed_user_ids=frozenset({12345}),
         data_dir=tmp_path,
         log_dir=tmp_path,
         cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
     )
 
-    async def _build_and_inspect() -> dict[str, str]:
+    async def _build_and_inspect() -> tuple[dict[str, str], dict[str, str]]:
         bot = db.SchwabRadarBot(config=cfg)
         try:
-            return {
-                cmd.name: cmd.description
-                for cmd in bot.tree.get_commands()
-                if isinstance(cmd, app_commands.Command)
-            }
+            top_cmds: dict[str, str] = {}
+            wl_subcmds: dict[str, str] = {}
+            for cmd in bot.tree.get_commands():
+                if isinstance(cmd, app_commands.Command):
+                    top_cmds[cmd.name] = cmd.description
+                elif isinstance(cmd, app_commands.Group) and cmd.name == "watchlist":
+                    for sub in cmd.commands:
+                        if isinstance(sub, app_commands.Command):
+                            wl_subcmds[sub.name] = sub.description
+            return top_cmds, wl_subcmds
         finally:
             await bot.close()
 
-    commands = asyncio.run(_build_and_inspect())
+    commands, wl_subcmds = asyncio.run(_build_and_inspect())
     expected = {
         "status",
         "logs",
@@ -659,3 +665,100 @@ def test_bot_registers_all_nine_slash_commands(tmp_path: Path) -> None:
     assert set(commands.keys()) == expected
     for name, desc in commands.items():
         assert desc.strip(), f"Command /{name} must have a non-empty description"
+    assert set(wl_subcmds.keys()) == {"list", "add", "remove", "reset"}
+    for name, desc in wl_subcmds.items():
+        assert desc.strip(), f"Subcommand /watchlist {name} must have a non-empty description"
+
+
+def test_watchlist_service_validation_auth_failfast_and_radar_reload(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    wl_path = tmp_path / "watchlist.json"
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({12345}),
+        timeframe="1d",
+        watchlist=("SPY", "NVDA"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=wl_path,
+        auto_fetch_missing_cache=False,
+    )
+
+    fetched: list[str] = []
+
+    class FakeLoader:
+        def __init__(self, store: dl.MarketDataStore) -> None:
+            self.store = store
+
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            fetched.append(symbol)
+            if symbol == "BADTICK":
+                raise dl.APIResponseError("Symbol not found (token=super-secret-xyz)")
+            if symbol == "AUTHFAIL":
+                raise dl.AuthenticationError("401 unauthorized (token=super-secret-xyz)")
+            df = _make_daily_ohlcv(np.linspace(100.0, 120.0, 320))
+            self.store.save(symbol, timeframe, df)
+            return df
+
+        def close(self) -> None:
+            pass
+
+    svc = db.WatchlistService(
+        config=cfg, loader_factory=FakeLoader, secrets=("super-secret-xyz",)
+    )
+    radar_svc = db.QuantRadarService(config=cfg, loader_factory=FakeLoader)
+
+    # Add mix of valid, already-present, invalid syntax, and API-failing symbols
+    res = svc.add_symbols(
+        "TSLA, NVDA, ../BAD, BADTICK",
+        validate=True,
+        updated_by="discord:12345",
+    )
+    assert res.changed == ("TSLA",)
+    assert res.skipped == ("NVDA",)
+    assert res.invalid == ("../BAD",)
+    assert len(res.failed_validation) == 1
+    assert res.failed_validation[0][0] == "BADTICK"
+    assert "super-secret-xyz" not in res.failed_validation[0][1]
+    assert "<redacted-secret>" in res.failed_validation[0][1]
+    assert res.watchlist == ("SPY", "NVDA", "TSLA")
+    assert fetched == ["TSLA", "BADTICK"]
+
+    mut_embed = db.build_watchlist_mutation_embed(res)
+    assert "TSLA" in (mut_embed.fields[0].value or "")
+
+    # QuantRadarService immediately sees TSLA via hot-reload
+    radar_snap = radar_svc.build_radar_snapshot(timeframe="1d")
+    assert {r.symbol for r in radar_snap.rows} == {"SPY", "NVDA", "TSLA"}
+
+    # Status embed reflects overlay delta and cache readiness
+    status = svc.get_status(timeframe="1d")
+    assert status.is_customized is True
+    assert status.added_overlay == ("TSLA",)
+    assert status.missing_cache_symbols == ()
+    status_embed = db.build_watchlist_status_embed(status)
+    assert "+TSLA" in (status_embed.fields[1].value or "")
+
+    # AuthenticationError fails fast without continuing to remaining symbols
+    fetched.clear()
+    auth_res = svc.add_symbols("AUTHFAIL, AMD", validate=True)
+    assert auth_res.changed == ()
+    assert [sym for sym, _ in auth_res.failed_validation] == ["AUTHFAIL", "AMD"]
+    assert all("super-secret-xyz" not in err for _, err in auth_res.failed_validation)
+    assert fetched == ["AUTHFAIL"]
+
+    # Remove & reset
+    rm_res = svc.remove_symbols("TSLA")
+    assert rm_res.changed == ("TSLA",)
+    assert rm_res.watchlist == ("SPY", "NVDA")
+
+    reset_res = svc.reset()
+    assert reset_res.watchlist == ("SPY", "NVDA")
+    assert not wl_path.exists()

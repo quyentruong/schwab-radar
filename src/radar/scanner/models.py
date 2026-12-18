@@ -73,6 +73,7 @@ class ScannerConfig:
     """Configuration for the live alert-only signal scanner."""
 
     watchlist: tuple[str, ...] = field(default_factory=load_default_watchlist)
+    watchlist_state_path: Path | None = None
     regime_symbol: str = "SPY"
     timeframe: str = "1h"
     data_dir: str | Path = DEFAULT_DATA_DIR

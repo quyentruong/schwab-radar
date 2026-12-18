@@ -14,7 +14,12 @@ from radar.bot.inspectors import (
     ServiceStatusSnapshot,
     SystemdServiceInspector,
 )
-from radar.bot.services import BacktestCommandResult, RadarSnapshot
+from radar.bot.services import (
+    BacktestCommandResult,
+    RadarSnapshot,
+    WatchlistMutationResult,
+    WatchlistStatusSnapshot,
+)
 from radar.data import TIMEZONE_ET
 from radar.execution import PaperAccountSnapshot
 from radar.scanner import (
@@ -228,6 +233,140 @@ def build_portfolio_embed(snapshot: PaperAccountSnapshot) -> discord.Embed:
         else "Không có"
     )
     embed.add_field(name="Pending Orders", value=open_orders, inline=False)
+    return embed
+
+
+def build_watchlist_status_embed(snapshot: WatchlistStatusSnapshot) -> discord.Embed:
+    """Build the Discord Embed for ``/watchlist list``."""
+    embed = discord.Embed(
+        title=f"📋 Watchlist ({len(snapshot.symbols)}/{snapshot.max_size})",
+        color=DISCORD_COLOR_HEARTBEAT_OK,
+        timestamp=datetime.now(timezone.utc),
+    )
+    symbols_line = (
+        " ".join(f"`{sym}`" for sym in snapshot.symbols)
+        if snapshot.symbols
+        else "(empty)"
+    )
+    embed.add_field(
+        name="Effective Symbols",
+        value=symbols_line[:1020],
+        inline=False,
+    )
+
+    if snapshot.is_customized:
+        parts: list[str] = []
+        if snapshot.added_overlay:
+            parts.append("Added: " + ", ".join(f"`+{s}`" for s in snapshot.added_overlay))
+        if snapshot.removed_overlay:
+            parts.append(
+                "Removed: " + ", ".join(f"`-{s}`" for s in snapshot.removed_overlay)
+            )
+        overlay_val = "\n".join(parts)
+    else:
+        overlay_val = "Đang dùng nguyên bản `DEFAULT_WATCHLIST` từ `.env`."
+    embed.add_field(
+        name="Overlay vs .env (`data/watchlist.json`)",
+        value=overlay_val[:1020],
+        inline=False,
+    )
+
+    if snapshot.missing_cache_symbols:
+        cache_val = (
+            f"Cached (`{snapshot.timeframe}`): `{len(snapshot.cached_symbols)}/{len(snapshot.symbols)}`\n"
+            "Thiếu cache: "
+            + ", ".join(f"`{s}`" for s in snapshot.missing_cache_symbols[:15])
+        )
+    else:
+        cache_val = (
+            f"✅ Toàn bộ `{len(snapshot.symbols)}` mã đều đã có cache `{snapshot.timeframe}`."
+        )
+    embed.add_field(name="Cache Status", value=cache_val[:1020], inline=False)
+    embed.set_footer(
+        text="Scanner sẽ tự động hot-reload data/watchlist.json ở chu kỳ kế tiếp"
+    )
+    return embed
+
+
+def build_watchlist_mutation_embed(result: WatchlistMutationResult) -> discord.Embed:
+    """Build the Discord Embed for ``/watchlist add|remove|reset``."""
+    action_titles = {
+        "add": "➕ Watchlist — Add Symbols",
+        "remove": "➖ Watchlist — Remove Symbols",
+        "reset": "🔄 Watchlist — Reset to .env Default",
+    }
+    has_issues = bool(result.invalid or result.failed_validation)
+    color = (
+        DISCORD_COLOR_ALERT_RED
+        if (has_issues and not result.changed and result.action != "reset")
+        else DISCORD_COLOR_CALM
+    )
+    embed = discord.Embed(
+        title=action_titles.get(result.action, "Watchlist Updated"),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    if result.action == "add":
+        changed_str = (
+            ", ".join(f"`+{s}`" for s in result.changed) if result.changed else "Không có"
+        )
+        suffix = (
+            f" (đã kiểm tra & tải cache `{result.prefetched_timeframe}`)"
+            if result.changed and result.prefetched_timeframe
+            else ""
+        )
+        embed.add_field(name="Added", value=f"{changed_str}{suffix}", inline=False)
+        if result.skipped:
+            embed.add_field(
+                name="Already in Watchlist",
+                value=", ".join(f"`{s}`" for s in result.skipped)[:1020],
+                inline=False,
+            )
+    elif result.action == "remove":
+        changed_str = (
+            ", ".join(f"`-{s}`" for s in result.changed) if result.changed else "Không có"
+        )
+        embed.add_field(name="Removed", value=changed_str, inline=False)
+        if result.skipped:
+            embed.add_field(
+                name="Not Found",
+                value=", ".join(f"`{s}`" for s in result.skipped)[:1020],
+                inline=False,
+            )
+    else:
+        embed.add_field(
+            name="Status",
+            value="Đã xóa overlay `data/watchlist.json` và khôi phục về `DEFAULT_WATCHLIST` trong `.env`.",
+            inline=False,
+        )
+
+    if result.invalid:
+        embed.add_field(
+            name="Invalid Ticker Syntax",
+            value=", ".join(f"`{s}`" for s in result.invalid)[:1020],
+            inline=False,
+        )
+    if result.failed_validation:
+        err_lines = [
+            f"• `{sym}`: {reason[:160]}" for sym, reason in result.failed_validation[:10]
+        ]
+        embed.add_field(
+            name="API Validation Failed (Not Added)",
+            value="\n".join(err_lines)[:1020],
+            inline=False,
+        )
+
+    wl_line = (
+        " ".join(f"`{sym}`" for sym in result.watchlist)
+        if result.watchlist
+        else "(empty)"
+    )
+    embed.add_field(
+        name=f"Current Watchlist ({len(result.watchlist)})",
+        value=wl_line[:1020],
+        inline=False,
+    )
     return embed
 
 
