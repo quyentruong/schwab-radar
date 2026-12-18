@@ -239,6 +239,10 @@
   "bot.embed.lang.lang_name_en": "English (`en`)",
   "bot.embed.lang.lang_name_vi": "Tiếng Việt (`vi`)",
   "bot.embed.lang.footer": "Scanner sẽ tự động hot-reload data/language.json ở chu kỳ kế tiếp",
+  "bot.embed.lang.field_sync": "Đồng bộ mô tả lệnh",
+  "bot.embed.lang.sync_guild": "✅ Đã đồng bộ lên guild. Nhấn `Ctrl+R` trên Discord nếu còn cache cũ.",
+  "bot.embed.lang.sync_global": "✅ Đã đồng bộ global (Discord có thể mất tới ~1 giờ để cập nhật).",
+  "bot.embed.lang.sync_failed": "⚠️ Đã lưu ngôn ngữ, nhưng đồng bộ lại mô tả lệnh thất bại. Hãy restart bot hoặc thử lại sau.",
 
   "chart.label_close": "Giá đóng {symbol}",
   "chart.label_kalman_trend": "Kalman Trend",

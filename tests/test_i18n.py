@@ -7,7 +7,7 @@ import json
 import string
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import discord
 import pandas as pd
@@ -161,6 +161,19 @@ def test_discord_command_translator() -> None:
     assert vi_text is not None and "Kiểm tra trạng thái" in vi_text
     assert en_text is not None and "Check schwab-radar" in en_text
     assert ja_text is None
+
+    # Fixed mode overrides Discord client locale for command descriptions
+    vi_translator = RadarCommandTranslator(mode_provider=lambda: "vi")
+    vi_for_en = asyncio.run(
+        vi_translator.translate(ls, discord.Locale.american_english, ctx)
+    )
+    vi_for_ja = asyncio.run(vi_translator.translate(ls, discord.Locale.japanese, ctx))
+    assert vi_for_en is not None and "Kiểm tra trạng thái" in vi_for_en
+    assert vi_for_ja is not None and "Kiểm tra trạng thái" in vi_for_ja
+
+    en_translator = RadarCommandTranslator(mode_provider=lambda: "en")
+    en_for_vi = asyncio.run(en_translator.translate(ls, discord.Locale.vietnamese, ctx))
+    assert en_for_vi is not None and "Check schwab-radar" in en_for_vi
 
 
 def test_scanner_embeds_localized_en_and_vi() -> None:
@@ -394,3 +407,90 @@ def test_audit_summary_regime_and_cli_override_and_bot_lang_for(tmp_path: Path) 
     )
     assert "CLI `--lang` override" in (cli_embed.description or "")
     assert "CLI `--lang` override" in (cli_embed.fields[3].value or "")
+
+
+def test_language_command_resync_and_http_error_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        guild_id=999,
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+        language_mode="auto",
+        language_path=tmp_path / "language.json",
+    )
+
+    class _FakeResponse:
+        async def defer(self, **kwargs: object) -> None:
+            pass
+
+    class _FakeFollowup:
+        def __init__(self) -> None:
+            self.embeds: list[discord.Embed] = []
+
+        async def send(self, *, embed: discord.Embed, **kwargs: object) -> None:
+            self.embeds.append(embed)
+
+    class _FakeUser:
+        id = 1
+
+    class _FakeCmdInteraction:
+        def __init__(self) -> None:
+            self.user = _FakeUser()
+            self.channel_id = None
+            self.locale = discord.Locale.american_english
+            self.response = _FakeResponse()
+            self.followup = _FakeFollowup()
+
+    class _FakeHTTPResp:
+        status = 429
+        reason = "Too Many Requests"
+
+    async def _run() -> None:
+        bot = SchwabRadarBot(config=cfg)
+        try:
+            lang_cmd = bot.tree.get_command("language")
+            assert isinstance(lang_cmd, app_commands.Command)
+            sync_calls: list[str] = []
+            fail_next = False
+
+            async def _fake_sync() -> int:
+                sync_calls.append(bot._effective_language_mode())
+                if fail_next:
+                    raise discord.HTTPException(
+                        cast(Any, _FakeHTTPResp()), "rate limited"
+                    )
+                return 10
+
+            monkeypatch.setattr(bot, "_sync_commands", _fake_sync)
+
+            # 1) auto -> vi triggers sync and reports guild sync note
+            ix1 = _FakeCmdInteraction()
+            await cast(Any, lang_cmd.callback)(ix1, mode="vi")
+            assert sync_calls == ["vi"]
+            assert any("Ctrl+R" in (f.value or "") for f in ix1.followup.embeds[0].fields)
+
+            # 2) vi -> vi skips redundant sync
+            ix2 = _FakeCmdInteraction()
+            await cast(Any, lang_cmd.callback)(ix2, mode="vi")
+            assert sync_calls == ["vi"]
+            assert not any("Ctrl+R" in (f.value or "") for f in ix2.followup.embeds[0].fields)
+
+            # 3) vi -> en with HTTPException saves mode and reports sync failure
+            fail_next = True
+            ix3 = _FakeCmdInteraction()
+            await cast(Any, lang_cmd.callback)(ix3, mode="en")
+            assert sync_calls == ["vi", "en"]
+            assert bot._effective_language_mode() == "en"
+            assert any(
+                "re-syncing command descriptions failed" in (f.value or "")
+                for f in ix3.followup.embeds[0].fields
+            )
+        finally:
+            await bot.close()
+
+    asyncio.run(_run())

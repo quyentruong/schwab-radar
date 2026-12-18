@@ -118,6 +118,7 @@ class SchwabRadarBot(discord.Client):
         )
         self.heavy_semaphore = asyncio.Semaphore(2)
         self.restart_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
 
         self._register_commands()
         self.tree.error(self._on_app_command_error)
@@ -580,6 +581,8 @@ class SchwabRadarBot(discord.Client):
             store = self.language_store
             cli_override = store is None
             updated = False
+            sync_status: str | None = None
+            prev_mode = self._effective_language_mode()
             if store is None:
                 state = LanguageState(
                     mode=self.config.language_mode,
@@ -593,6 +596,19 @@ class SchwabRadarBot(discord.Client):
                     mode,
                     updated_by=f"discord:{interaction.user.id}",
                 )
+                if state.mode != prev_mode:
+                    try:
+                        await self._sync_commands()
+                        sync_status = (
+                            "guild" if self.config.guild_id is not None else "global"
+                        )
+                    except discord.HTTPException as exc:
+                        sync_status = "failed"
+                        logger.warning(
+                            "Failed to re-sync slash command descriptions after /language %s: %s",
+                            state.mode,
+                            redact_secrets(str(exc), self.secrets),
+                        )
             else:
                 state = await asyncio.to_thread(store.get_state)
 
@@ -607,6 +623,7 @@ class SchwabRadarBot(discord.Client):
                 effective_scanner_lang=eff_scanner,
                 updated=updated,
                 cli_override=cli_override,
+                sync_status=sync_status,
                 lang=eff_bot,
             )
             await interaction.followup.send(embed=embed, ephemeral=ephemeral)
@@ -715,20 +732,34 @@ class SchwabRadarBot(discord.Client):
 
         self.tree.add_command(watchlist_group)
 
+    async def _sync_commands(self) -> int:
+        """Sync slash commands (and localized descriptions) to guild or globally."""
+        async with self._sync_lock:
+            mode = self._effective_language_mode()
+            if self.config.guild_id is not None:
+                guild_obj = discord.Object(id=self.config.guild_id)
+                self.tree.copy_global_to(guild=guild_obj)
+                synced = await self.tree.sync(guild=guild_obj)
+                logger.info(
+                    "Synced %d slash command(s) to guild %s (lang_mode=%s).",
+                    len(synced),
+                    self.config.guild_id,
+                    mode,
+                )
+            else:
+                synced = await self.tree.sync()
+                logger.info(
+                    "Synced %d global slash command(s) (lang_mode=%s).",
+                    len(synced),
+                    mode,
+                )
+            return len(synced)
+
     async def setup_hook(self) -> None:
-        await self.tree.set_translator(RadarCommandTranslator())
-        if self.config.guild_id is not None:
-            guild_obj = discord.Object(id=self.config.guild_id)
-            self.tree.copy_global_to(guild=guild_obj)
-            synced = await self.tree.sync(guild=guild_obj)
-            logger.info(
-                "Synced %d slash command(s) to guild %s.",
-                len(synced),
-                self.config.guild_id,
-            )
-        else:
-            synced = await self.tree.sync()
-            logger.info("Synced %d global slash command(s).", len(synced))
+        await self.tree.set_translator(
+            RadarCommandTranslator(mode_provider=self._effective_language_mode)
+        )
+        await self._sync_commands()
 
     async def on_ready(self) -> None:
         logger.info(

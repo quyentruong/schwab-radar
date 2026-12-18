@@ -239,6 +239,10 @@
   "bot.embed.lang.lang_name_en": "English (`en`)",
   "bot.embed.lang.lang_name_vi": "Tiếng Việt (`vi`)",
   "bot.embed.lang.footer": "Scanner hot-reloads data/language.json on the next cycle",
+  "bot.embed.lang.field_sync": "Command Descriptions Sync",
+  "bot.embed.lang.sync_guild": "✅ Synced to guild. Press `Ctrl+R` in Discord if cached.",
+  "bot.embed.lang.sync_global": "✅ Synced globally (Discord may take up to ~1h to propagate).",
+  "bot.embed.lang.sync_failed": "⚠️ Saved language mode, but re-syncing command descriptions failed. Restart the bot or try again later.",
 
   "chart.label_close": "{symbol} Close",
   "chart.label_kalman_trend": "Kalman Trend",

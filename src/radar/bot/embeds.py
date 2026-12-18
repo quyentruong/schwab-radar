@@ -561,6 +561,7 @@ def build_language_embed(
     effective_scanner_lang: str,
     updated: bool = False,
     cli_override: bool = False,
+    sync_status: str | None = None,
     lang: str = DEFAULT_LANGUAGE,
 ) -> discord.Embed:
     """Build the Discord Embed for ``/language``."""
@@ -608,6 +609,12 @@ def build_language_embed(
         value=source_val,
         inline=False,
     )
+    if sync_status in {"guild", "global", "failed"}:
+        embed.add_field(
+            name=t("bot.embed.lang.field_sync", lang=clean_lang),
+            value=t(f"bot.embed.lang.sync_{sync_status}", lang=clean_lang),
+            inline=False,
+        )
     embed.set_footer(text=t("bot.embed.lang.footer", lang=clean_lang))
     return embed
 
