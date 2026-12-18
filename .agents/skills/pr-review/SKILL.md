@@ -8,7 +8,7 @@ description: >-
 
 # schwab-radar PR Review & Quant Code Quality Skill
 
-Quy trình chuẩn để thực hiện **Pull Request Review & Code Quality Audit** cho dự án **schwab-radar** (`data_loader.py`, `backtest_engine.py`, `signal_scanner.py`, `tests/`, `.agents/`).
+Quy trình chuẩn để thực hiện **Pull Request Review & Code Quality Audit** cho dự án **schwab-radar** (các module Python chính ở root, `tests/`, `.agents/`).
 
 > [!IMPORTANT]
 > **Nguyên tắc vàng khi Review:**
@@ -34,32 +34,41 @@ bash .agents/skills/pr-review/scripts/collect-pr-context.sh [optional_git_ref_or
 
 ### Bước 2: Chạy Automated Quality Gates theo phân hệ bị ảnh hưởng
 
-Dựa vào trường `AFFECTED_COMPONENTS` từ Bước 1, chạy các cổng kiểm tra khả dụng (kết hợp bằng `;` để ghi nhận đầy đủ kết quả). Nếu công cụ nào chưa cài trong `.venv` (ví dụ `ruff` hoặc `mypy`), ghi nhận trạng thái `⏭️ SKIPPED` kèm lý do:
+Dựa vào trường `AFFECTED_COMPONENTS` và `CHANGED_PY_FILES` từ Bước 1, chạy các cổng kiểm tra khả dụng (kết hợp bằng `;` để ghi nhận đầy đủ kết quả). Nếu công cụ nào chưa cài trong môi trường (ví dụ `pyright`, `basedpyright`, `ruff`, hoặc `mypy`), ghi nhận trạng thái `⏭️ SKIPPED` kèm lý do và **bắt buộc thực hiện rà soát Pylance thủ công ở Bước 3**:
 
 1. **Syntax Check (`py_compile`)** (khi có file `.py` thay đổi):
+   Chạy trên toàn bộ file `.py` liệt kê trong `CHANGED_PY_FILES` (bao gồm module root, `tests/*.py`, hoặc script `.py` trong `.agents/`):
    ```bash
-   .venv/bin/python -m py_compile data_loader.py backtest_engine.py signal_scanner.py
+   .venv/bin/python -m py_compile <changed_py_files>
    ```
-   *(Bao gồm cả script `.py` mới trong `.agents/skills/` hoặc `tests/` nếu nằm trong danh sách thay đổi.)*
-2. **Unit Tests (`pytest`)** (khi `data_loader`, `backtest`, `scanner`, hoặc `tests` thay đổi):
+2. **Pylance / Pyright Typecheck (Ưu tiên cao nhất cho Zero Pylance Errors)**:
+   Kiểm tra theo thứ tự ưu tiên công cụ dùng chung engine Pyright với Pylance:
+   * Nếu `.venv/bin/pyright` tồn tại: `.venv/bin/pyright <changed_py_files>` (hoặc toàn repo nếu sửa public interface/shared types).
+   * Hoặc nếu `pyright` có trong `PATH`: `pyright --pythonpath .venv/bin/python <changed_py_files>`.
+   * Hoặc nếu `basedpyright` tồn tại (`.venv/bin/basedpyright` hoặc trong `PATH`): `basedpyright --pythonpath .venv/bin/python <changed_py_files>`.
+   *(Mục tiêu bắt buộc là `0 errors`; bất kỳ lỗi Pyright/Pylance nào trong code chính hoặc `tests/` đều là finding cần sửa.)*
+3. **Unit Tests (`pytest`)** (khi có mã nguồn Python hoặc `tests/` thay đổi):
    ```bash
    .venv/bin/python -m pytest -q
    ```
-3. **Linter / Typechecker (Tùy chọn nếu có trong `.venv/bin/`)**:
+4. **Linter / Typechecker bổ sung (Tùy chọn nếu có trong `.venv/bin/`)**:
    * Nếu `.venv/bin/ruff` tồn tại: `.venv/bin/ruff check .`
-   * Nếu `.venv/bin/mypy` tồn tại: `.venv/bin/mypy data_loader.py backtest_engine.py signal_scanner.py`
-4. **Data Cache Validation** (nếu kiểm định dữ liệu `data/` hoặc đổi schema OHLCV):
+   * Nếu `.venv/bin/mypy` tồn tại: `.venv/bin/mypy <changed_py_files>`
+5. **Data Cache Validation** (nếu kiểm định dữ liệu `data/` hoặc đổi schema OHLCV):
    ```bash
    .venv/bin/python .agents/skills/quant-backtest-audit/scripts/validate-data-cache.py data/
    ```
 
 ---
 
-### Bước 3: Phân tích chuyên sâu theo Checklist (Deep Code Review)
+### Bước 3: Phân tích chuyên sâu theo Checklist (Deep Code Review & Pylance Audit)
 
 1. Đọc tài liệu tiêu chí chi tiết tại [references/review-checklist.md](./references/review-checklist.md).
 2. Xem chi tiết `git diff` của các file thay đổi và dùng `read_file` đọc ngữ cảnh xung quanh các hàm/class bị sửa (bao gồm cả file untracked mới tạo).
 3. Đối chiếu từng thay đổi với **5 trụ cột Code Quality** (`.agents/rules/code-quality.md`) và **Checklist đặc thù từng phân hệ** trong `references/review-checklist.md`.
+4. **Kiểm tra Pylance Diagnostic Audit (bắt buộc cho mọi file `.py` thay đổi, đặc biệt khi `pyright`/`basedpyright` chưa được cài)**:
+   * Kiểm tra từng hàm/test mới hoặc bị sửa: narrowing `Optional` (`T | None`), không có `reportPossiblyUnboundVariable` / `reportRedeclaration`, an toàn kiểu Pandas (`df.iloc[i]["col"]` + ép kiểu thay vì `df.loc[i, col]` thô) & NumPy scalar (`float(...)`/`int(...)`), collection variance (`[*a, *b]` thay vì `list_a + list_b`), sạch `unused import`/biến unpack (`_`), guard optional module (`if fcntl is not None:`), và signature mock trong `tests/`.
+   * Mọi lỗi có thể làm Pylance báo đỏ trong IDE đều phải được gắn cờ 🔴 Critical hoặc 🟡 Warning kèm bản vá sạch.
 
 ---
 
@@ -89,8 +98,9 @@ Dựa vào trường `AFFECTED_COMPONENTS` từ Bước 1, chạy các cổng ki
 | Kiểm tra (Quality Gate) | Trạng thái | Chi tiết |
 | :--- | :--- | :--- |
 | Syntax (`py_compile`) | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
+| Pylance / Pyright (`pyright` / `basedpyright`) | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
 | Unit Tests (`pytest`) | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
-| Lint / Typecheck (`ruff`/`mypy`) | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
+| Lint / Extra Typecheck (`ruff`/`mypy`) | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
 | Data Cache Audit | ✅ PASS / ❌ FAIL / ⏭️ SKIPPED | ... |
 
 ---
@@ -122,3 +132,15 @@ Dựa vào trường `AFFECTED_COMPONENTS` từ Bước 1, chạy các cổng ki
 * **Kết luận**: `✅ APPROVE` | `⚠️ APPROVE WITH SUGGESTIONS` | `❌ REQUEST CHANGES`
 * **Tóm tắt hành động tiếp theo**: Hỏi người dùng xem họ có muốn agent tự động áp dụng các đề xuất sửa đổi ở mục 🔴 / 🟡 / 🔵 hay không.
 ```
+
+---
+
+### Bước 5: Quy Trình Áp Dụng Bản Vá Sau Review (Post-Review Fix Gate)
+
+Khi người dùng đồng ý hoặc yêu cầu sửa các điểm từ PR Review (`pr review fix`):
+
+1. **Áp dụng bản vá sạch kiểu (Type-Safe Fix)**: Đọc ngữ cảnh đầy đủ trước khi sửa, tuân thủ toàn bộ quy tắc Pylance trong `.agents/rules/code-quality.md` (không tạo thêm biến unbound, redeclaration, hay `Optional` chưa narrow).
+2. **Xác minh bắt buộc sau lần sửa cuối cùng**:
+   * Chạy `.venv/bin/python -m py_compile` trên **tất cả** file `.py` vừa sửa (bao gồm cả `tests/*.py`).
+   * Chạy `pyright` / `basedpyright` (nếu có trong `.venv/bin/` hoặc `PATH`) trên các file đã sửa (và/hoặc toàn dự án) cho tới khi `0 errors`. Nếu không có binary `pyright`/`basedpyright`, rà soát thủ công từng file `.py` đã chạm theo checklist Pylance và nêu rõ trong báo cáo.
+   * Chạy `.venv/bin/python -m pytest -q` sau lần sửa cuối cùng và xác nhận toàn bộ test pass.

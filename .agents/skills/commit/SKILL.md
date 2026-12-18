@@ -35,14 +35,14 @@ Xử lý theo trạng thái `STATUS` trả về:
 
 Nếu output Bước 1 có `NEEDS_TEST=1` (có thay đổi trong `*.py`, `tests/`, `requirements.txt`, hoặc cấu hình test):
 
-1. Kiểm tra cú pháp và chạy toàn bộ bộ test:
+1. Kiểm tra cú pháp trên tất cả file `.py` đã stage và chạy toàn bộ bộ test:
    ```bash
-   .venv/bin/python -m py_compile data_loader.py backtest_engine.py signal_scanner.py && .venv/bin/python -m pytest -q
+   .venv/bin/python -m py_compile <staged_py_files> && .venv/bin/python -m pytest -q
    ```
-   *(Nếu thêm file `.py` mới ở root hoặc trong script, chạy `py_compile` kèm file đó.)*
-2. Nếu `ruff` hoặc `mypy` đã được cài trong `.venv/bin/`, chạy bổ sung (không bắt buộc nếu chưa cài).
-* Nếu kiểm tra cú pháp hoặc `pytest` **thất bại**: **DỪNG LẠI**, không thực hiện `git commit` và báo chi tiết lỗi cho người dùng khắc phục.
-* Nếu `NEEDS_TEST=0` hoặc mọi test đều pass: tiếp tục sang Bước 3.
+2. Kiểm tra Pylance/Pyright (ưu tiên `.venv/bin/pyright`, `pyright --pythonpath .venv/bin/python`, `.venv/bin/basedpyright`, hoặc `basedpyright` nếu đã cài): phải đạt `0 errors` trên cả module chính và `tests/`. Nếu chưa cài `pyright`/`basedpyright`, rà soát thủ công diff `.py` theo quy tắc Pylance trong `.agents/rules/code-quality.md`.
+3. Nếu `ruff` hoặc `mypy` đã được cài trong `.venv/bin/`, chạy bổ sung (không bắt buộc nếu chưa cài).
+* Nếu kiểm tra cú pháp, `pyright`/`basedpyright`, hoặc `pytest` **thất bại**: **DỪNG LẠI**, không thực hiện `git commit` và báo chi tiết lỗi cho người dùng khắc phục.
+* Nếu `NEEDS_TEST=0` hoặc mọi kiểm tra đều pass: tiếp tục sang Bước 3.
 
 ---
 

@@ -53,6 +53,11 @@ Tài liệu này tóm tắt kiến trúc, Data Schema, bất biến nhân quả 
   .venv/bin/python -m pytest -q
   ```
   *(Lưu ý: luôn dùng `.venv/bin/python -m pytest` thay vì gọi thẳng `.venv/bin/pytest` để thư mục gốc workspace nằm trong `sys.path`.)*
+* **Kiểm tra Static Type Check tương thích Pylance (`[tool.pyright]` trong `pyproject.toml`)**:
+  ```bash
+  .venv/bin/pyright
+  ```
+  *(Dùng `pyright` + `pandas-stubs` trong `.venv/` với `typeCheckingMode = "standard"`, khớp cấu hình Pylance trong `.vscode/settings.json`; nếu môi trường mới chưa có thì cài bằng `uv pip install --python .venv/bin/python pyright pandas-stubs`.)*
 * **Chạy A/B Backtest trên dữ liệu cache**:
   ```bash
   .venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1d

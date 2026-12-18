@@ -109,10 +109,10 @@ def test_jsonl_audit_writer_handles_nan_and_io_errors(tmp_path: Path) -> None:
 
     df = pd.read_json(audit_path, lines=True)
     assert len(df) == 1
-    assert df.loc[0, "symbol"] == "QQQI"
-    assert df.loc[0, "decision"] == sl.DECISION_BUY_SENT
-    assert pd.isna(df.loc[0, "live_price"])
-    assert pd.isna(df.loc[0, "daily_change_pct"])
+    assert df.iloc[0]["symbol"] == "QQQI"
+    assert df.iloc[0]["decision"] == sl.DECISION_BUY_SENT
+    assert bool(pd.isna(df.iloc[0]["live_price"]))
+    assert bool(pd.isna(df.iloc[0]["daily_change_pct"]))
     assert "<redacted-webhook-url>" in str(df.iloc[0]["error_message"])
 
     # Pointing writer at a directory path should fail gracefully without raising.

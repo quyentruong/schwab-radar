@@ -4,10 +4,29 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
 
 ---
 
-## 1. Refactor, Modularity & Type Safety
+## 1. Refactor, Modularity & Type Safety (Zero Pylance Errors)
 * **Type Annotations Đầy Đủ**: Mọi module Python sử dụng `from __future__ import annotations`, khai báo type hints rõ ràng cho tham số và giá trị trả về; ưu tiên `@dataclass(frozen=True)` cho cấu hình và record bất biến (`SchwabConfig`, `BacktestConfig`, `ScannerConfig`, `TradeRecord`, `SignalEvent`).
+* **Bất Biến Zero Pylance / Pyright Errors (Production, Tests & Scripts)**:
+  * Mọi lần viết code mới, refactor, hoặc áp dụng bản vá từ PR Review (`pr-review` fix) **tuyệt đối không** được tạo ra lỗi hay cảnh báo Pylance/Pyright trong bất kỳ file `.py` nào (kể cả `tests/*.py` và script trong `.agents/skills/`).
+  * **Narrowing `Optional` (`T | None`) tường minh**: Trước khi truy cập thuộc tính, index, ép kiểu hoặc truyền vào hàm yêu cầu non-optional, bắt buộc thu hẹp kiểu bằng `if x is None: raise ...` / `if x is not None:` / fallback (`x if x is not None else ...`) hoặc `assert x is not None` sau kiểm tra hợp lệ. Không dùng `# type: ignore` để che lỗi; chỉ dùng khi bất khả kháng do thư viện ngoài thiếu stub và phải ghi rõ mã lỗi cụ thể.
+  * **Không để biến có thể unbound hoặc redeclare type (`reportPossiblyUnboundVariable`, `reportRedeclaration`)**: Khai báo biến kèm type annotation một lần ở scope ngoài trước `if/elif/else` hoặc `try/except` (ví dụ `files: list[Path]`), không gán lại cùng tên biến với type annotation mới trong nhánh khác, và bảo đảm mọi nhánh đều gán giá trị trước khi dùng.
+  * **An toàn với Pandas / NumPy Stubs**:
+    * Tránh dùng `df.loc[idx, col]` trực tiếp trong phép tính hay `assert` vì type stub trả về union quá rộng (`Scalar | Series | DataFrame`); ưu tiên `df.iloc[0]["col"]` kèm ép kiểu tường minh (`str(...)`, `float(...)`, `int(...)`) hoặc kiểm tra `pd.isna(...)`.
+    * Ép kiểu tường minh `float(...)` / `int(...)` cho giá trị scalar trả về từ NumPy (như `np.linalg.slogdet`, phần tử `ndarray`) trước khi gán vào biến/field kiểu `float` hoặc `int`.
+    * Luôn thu hẹp `pd.DataFrame | None` (ví dụ `store.load(...)`) trước khi gọi `len(...)`, indexing, hoặc truyền vào hàm nhận `pd.DataFrame`.
+  * **Collection Variance & Mock Signatures**:
+    * Không nối 2 `list` khác kiểu con bằng `+` (ví dụ `handles + regime_patches`); dùng unpacking `[*handles, *regime_patches]` và ưu tiên nhận `Sequence[...]` / `Mapping[...]` cho tham số chỉ đọc.
+    * Trong `tests/`, helper mock nhận payload đa dạng phải dùng signature tương thích (ví dụ `json_data: object = None` thay vì `dict | None` nếu test truyền `list`), và class/hàm fake cho `monkeypatch` phải khớp tham số/kiểu trả về.
+  * **Sạch Import, Unpack & Optional Platform Module**:
+    * Xóa ngay `unused import` và `unused variable`; thay biến unpack không dùng bằng `_` (`handles, _ = ...`).
+    * Module nhập qua `try/except ImportError` (như `fcntl = None`) phải kiểm tra `if fcntl is not None:` tại mọi điểm sử dụng.
+  * **Async / Discord (`discord.py`)**: Kiểm tra thuộc tính có thể là `None` (`embed.fields[i].value or ""`), kiểm tra `isinstance(cmd, app_commands.Command)` khi duyệt `tree.get_commands()`, và tránh để coroutine/task không được gán kiểu rõ ràng.
+* **Cổng Xác Minh Bắt Buộc Sau Mọi Lần Sửa Code / PR Review Fix**:
+  1. Chạy `.venv/bin/python -m py_compile <changed_py_files>` cho mọi file `.py` bị sửa hoặc tạo mới.
+  2. Chạy trình kiểm tra tương thích Pylance (Pyright engine) nếu khả dụng trong môi trường: ưu tiên `.venv/bin/pyright`, `pyright --pythonpath .venv/bin/python`, `.venv/bin/basedpyright`, hoặc `basedpyright` trên các file bị sửa (hoặc toàn repo), và sửa cho tới khi đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, **bắt buộc** rà soát thủ công từng dòng diff + ngữ cảnh hàm của tất cả file `.py` vừa sửa (kể cả `tests/*.py`) theo 7 quy tắc Pylance ở trên và ghi rõ trạng thái trong báo cáo.
+  3. Chạy `.venv/bin/python -m pytest -q` (hoặc test suite liên quan và toàn bộ suite trước khi kết thúc) sau lần sửa cuối cùng.
 * **Phân Tầng Rõ Ràng**:
-  * Giao tiếp Schwab API & lưu trữ cache OHLCV → `data_loader.py`.
+  * Giao tiếp Schwab/Alpaca API & lưu trữ cache OHLCV → `data_loader.py`.
   * Mô hình định lượng nhân quả (`HMMRegimeFilter`, `KalmanSignalGenerator`), mô phỏng danh mục & biểu đồ → `backtest_engine.py`.
   * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `signal_scanner.py`.
 * **Single Responsibility**: Tách hàm lớn (> 60–80 dòng) hoặc logic lồng nhiều tầng thành các helper thuần, dễ kiểm thử đơn vị bằng dữ liệu tổng hợp (synthetic DataFrame) mà không cần mạng thật.

@@ -6,10 +6,18 @@ Tài liệu tham chiếu này quy định chi tiết các tiêu chí để đán
 
 ## Phần 1: 5 Trụ Cột Cốt Lõi (Áp dụng cho mọi phân hệ)
 
-### 1. Refactor, Modularity & Type Safety
+### 1. Refactor, Modularity & Type Safety (Pylance Clean)
 * [ ] **Type Annotations & Dataclasses**: Có `from __future__ import annotations`, type hints đầy đủ, dùng `@dataclass(frozen=True)` cho cấu hình/record bất biến không?
+* [ ] **Zero Pylance Diagnostics (`Optional`, Unbound, Redeclaration)**:
+  * Mọi biến `T | None` có được narrow (`if x is None: raise ...` / `if x is not None:` / fallback) trước khi truy cập thuộc tính, index hoặc truyền hàm không? Không lạm dụng `# type: ignore`?
+  * Không có biến bị dùng trước khi gán ở một nhánh (`reportPossiblyUnboundVariable`) hoặc re-annotate kiểu ở nhánh khác (`reportRedeclaration`)?
+  * Module optional kiểu `try/except ImportError` (ví dụ `fcntl = None`) có được kiểm tra `if fcntl is not None:` trước khi dùng không?
+* [ ] **Pandas / NumPy / Collection Typing**:
+  * Không truyền `pd.DataFrame | None` vào hàm nhận `pd.DataFrame`; cell lookup trên DataFrame tránh `df.loc[i, col]` trả union rộng (ưu tiên `df.iloc[i]["col"]` + ép kiểu tường minh).
+  * Scalar trả về từ NumPy (`np.linalg.slogdet`, phần tử `ndarray`) được ép `float(...)`/`int(...)` khi gán cho biến/field chuẩn.
+  * Không nối `list` khác kiểu con bằng `+` (dùng `[*a, *b]` hoặc `Sequence[...]`), không để `unused import` hay `unused variable` (dùng `_`).
 * [ ] **Phân Tầng Đúng Nơi**:
-  * I/O Schwab API & OHLCV storage → `data_loader.py`
+  * I/O Schwab/Alpaca API & OHLCV storage → `data_loader.py`
   * Mô hình nhân quả & backtest → `backtest_engine.py`
   * Live scheduling, cooldown & Discord → `signal_scanner.py`
 * [ ] **Single Responsibility**: Hàm dài hoặc lồng nhiều tầng đã được tách helper thuần, dễ test không?
@@ -65,4 +73,5 @@ Tài liệu tham chiếu này quy định chi tiết các tiêu chí để đán
 
 ### D. Unit Tests (`tests/`)
 * [ ] **Offline & Deterministic**: Mọi unit test chạy nhanh, không gọi mạng Schwab/Discord thật (dùng mock/stub và synthetic OHLCV), đặt seed cố định.
+* [ ] **Pylance Clean trong Tests**: Không có `unused import`/`unused variable`, helper mock nhận payload linh hoạt (`json_data: object = None`), narrowing `None` (ví dụ `loaded = store.load(...); assert loaded is not None`), `df.iloc[0]["col"]` với ép kiểu rõ ràng, và signature fake function/class cho `monkeypatch` khớp kiểu gọi.
 * [ ] **Invariant Coverage**: Thay đổi trong `backtest_engine.py` phải có test kiểm chứng truncation invariance (`df[:t+1]` vs `df[:T]`), và thay đổi trong `signal_scanner.py` phải test closed-bar filtering, cooldown và `--dry-run`.

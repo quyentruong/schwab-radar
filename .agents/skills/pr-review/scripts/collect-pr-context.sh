@@ -97,17 +97,29 @@ detect_scope
 DATA_LOADER_CHANGED=0
 BACKTEST_CHANGED=0
 SCANNER_CHANGED=0
+DISCORD_BOT_CHANGED=0
+PAPER_TRADER_CHANGED=0
+LOGGING_CHANGED=0
 TESTS_CHANGED=0
 INFRA_CHANGED=0
+OTHER_PY_CHANGED=0
+CHANGED_PY_FILES=""
 
 while IFS= read -r file; do
   [[ -z "$file" ]] && continue
+  if [[ "$file" == *.py ]]; then
+    CHANGED_PY_FILES+="$file"$'\n'
+  fi
   case "$file" in
     data_loader.py) DATA_LOADER_CHANGED=1 ;;
     backtest_engine.py) BACKTEST_CHANGED=1 ;;
     signal_scanner.py) SCANNER_CHANGED=1 ;;
+    discord_bot.py) DISCORD_BOT_CHANGED=1 ;;
+    paper_trader.py) PAPER_TRADER_CHANGED=1 ;;
+    scanner_logging.py|analyze_logs.py) LOGGING_CHANGED=1 ;;
     tests/*) TESTS_CHANGED=1 ;;
-    requirements.txt|.env.example|.gitignore|.agents/*|AGENTS.md|pyproject.toml|pytest.ini|README.md) INFRA_CHANGED=1 ;;
+    requirements.txt|.env.example|.gitignore|.agents/*|AGENTS.md|pyproject.toml|pytest.ini|README.md|deploy/*) INFRA_CHANGED=1 ;;
+    *.py) OTHER_PY_CHANGED=1 ;;
   esac
 done <<< "$CHANGED_FILES"
 
@@ -115,9 +127,15 @@ AFFECTED=()
 [[ "$DATA_LOADER_CHANGED" -eq 1 ]] && AFFECTED+=("data_loader")
 [[ "$BACKTEST_CHANGED" -eq 1 ]] && AFFECTED+=("backtest")
 [[ "$SCANNER_CHANGED" -eq 1 ]] && AFFECTED+=("scanner")
+[[ "$DISCORD_BOT_CHANGED" -eq 1 ]] && AFFECTED+=("discord_bot")
+[[ "$PAPER_TRADER_CHANGED" -eq 1 ]] && AFFECTED+=("paper_trader")
+[[ "$LOGGING_CHANGED" -eq 1 ]] && AFFECTED+=("logging")
 [[ "$TESTS_CHANGED" -eq 1 ]] && AFFECTED+=("tests")
 [[ "$INFRA_CHANGED" -eq 1 ]] && AFFECTED+=("infra")
+[[ "$OTHER_PY_CHANGED" -eq 1 ]] && AFFECTED+=("python")
 [[ "${#AFFECTED[@]}" -eq 0 ]] && AFFECTED+=("none")
+
+CHANGED_PY_LIST="$(printf "%s" "$CHANGED_PY_FILES" | sed '/^$/d' | tr '\n' ' ' | sed 's/ *$//')"
 
 echo "=== SCHWAB-RADAR PR REVIEW CONTEXT ==="
 if [[ "$IN_GIT_REPO" -eq 1 ]]; then
@@ -133,6 +151,7 @@ else
 fi
 echo "MODE: $MODE"
 echo "AFFECTED_COMPONENTS: ${AFFECTED[*]}"
+echo "CHANGED_PY_FILES: ${CHANGED_PY_LIST:-none}"
 echo ""
 echo "--- CHANGED FILES ---"
 if [[ -n "$CHANGED_FILES" ]]; then
