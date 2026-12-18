@@ -10,27 +10,27 @@ from __future__ import annotations
 import logging
 import math
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
 import pandas as pd
 import requests
 
-from data_loader import (
+from radar.data import (
     ALPACA_PAPER_TRADING_BASE_URL,
     AlpacaConfig,
     AuthenticationError,
     ConfigurationError,
 )
+from radar.execution.models import (
+    DEFAULT_POSITION_PCT,
+    PaperAccountSnapshot,
+    PaperPosition,
+    PaperTradingConfig,
+    TradeExecutionResult,
+)
 
 logger = logging.getLogger(__name__)
-
-SUPPORTED_CRASH_EXIT_POLICIES: tuple[str, ...] = ("profitable", "all", "none")
-DEFAULT_FIXED_ORDER_NOTIONAL = 2000.0
-DEFAULT_POSITION_PCT = 0.10
-DEFAULT_MAX_OPEN_POSITIONS = 5
-DEFAULT_MIN_CASH_RESERVE_PCT = 0.05
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -66,92 +66,24 @@ def _extract_alpaca_error(resp: Any) -> str:
 def build_client_order_id(symbol: str, side: str, bar_ts: pd.Timestamp | datetime) -> str:
     """Build an idempotent <=48-char ``client_order_id`` for Alpaca orders."""
     if isinstance(bar_ts, pd.Timestamp):
-        ts_utc = bar_ts.tz_localize("UTC") if bar_ts.tzinfo is None else bar_ts.tz_convert("UTC")
+        ts_utc = (
+            bar_ts.tz_localize("UTC")
+            if bar_ts.tzinfo is None
+            else bar_ts.tz_convert("UTC")
+        )
         stamp = ts_utc.strftime("%Y%m%dT%H%M%SZ")
     else:
-        dt_utc = bar_ts.replace(tzinfo=timezone.utc) if bar_ts.tzinfo is None else bar_ts.astimezone(timezone.utc)
+        dt_utc = (
+            bar_ts.replace(tzinfo=timezone.utc)
+            if bar_ts.tzinfo is None
+            else bar_ts.astimezone(timezone.utc)
+        )
         stamp = dt_utc.strftime("%Y%m%dT%H%M%SZ")
-    clean_sym = "".join(ch for ch in symbol.strip().upper() if ch.isalnum() or ch in ".-_")[:16]
+    clean_sym = "".join(
+        ch for ch in symbol.strip().upper() if ch.isalnum() or ch in ".-_"
+    )[:16]
     clean_side = side.strip().upper()[:6]
     return f"radar-{clean_sym}-{clean_side}-{stamp}"[:48]
-
-
-@dataclass(frozen=True)
-class PaperTradingConfig:
-    """Configuration & risk parameters for Alpaca Paper Trading."""
-
-    enabled: bool = False
-    fixed_notional: float | None = DEFAULT_FIXED_ORDER_NOTIONAL
-    position_pct: float | None = None
-    max_open_positions: int = DEFAULT_MAX_OPEN_POSITIONS
-    min_cash_reserve_pct: float = DEFAULT_MIN_CASH_RESERVE_PCT
-    order_type: str = "market"
-    time_in_force: str = "day"
-    crash_exit_policy: str = "profitable"  # "profitable", "all", or "none"
-    dry_run: bool = False
-
-    def __post_init__(self) -> None:
-        if self.crash_exit_policy not in SUPPORTED_CRASH_EXIT_POLICIES:
-            raise ValueError(
-                f"Unsupported crash_exit_policy '{self.crash_exit_policy}'. "
-                f"Expected one of {SUPPORTED_CRASH_EXIT_POLICIES}."
-            )
-        if self.fixed_notional is not None and self.fixed_notional <= 0:
-            raise ValueError("fixed_notional must be positive.")
-        if self.position_pct is not None and not (0 < self.position_pct <= 1.0):
-            raise ValueError("position_pct must be in (0, 1.0].")
-        if self.max_open_positions < 1:
-            raise ValueError("max_open_positions must be >= 1.")
-        if not (0.0 <= self.min_cash_reserve_pct < 1.0):
-            raise ValueError("min_cash_reserve_pct must be in [0.0, 1.0).")
-
-
-@dataclass(frozen=True)
-class PaperPosition:
-    """Normalized open position from Alpaca Paper ``/v2/positions``."""
-
-    symbol: str
-    qty: float
-    market_value: float
-    avg_entry_price: float
-    current_price: float
-    unrealized_pl: float
-    unrealized_plpc: float
-
-
-@dataclass(frozen=True)
-class PaperAccountSnapshot:
-    """Point-in-time Alpaca Paper account & open positions snapshot."""
-
-    equity: float
-    cash: float
-    buying_power: float
-    last_equity: float
-    daily_pnl: float
-    daily_pnl_pct: float
-    positions: dict[str, PaperPosition]
-    open_order_symbols: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True)
-class TradeExecutionResult:
-    """Structured outcome of an automated paper-trade attempt or skip."""
-
-    action: str  # "BUY_SUBMITTED", "EXIT_SUBMITTED", "CRASH_TP_SUBMITTED", "SKIPPED", "FAILED", "DRY_RUN"
-    symbol: str
-    side: str  # "BUY" or "SELL"
-    executed: bool
-    order_id: str | None = None
-    client_order_id: str | None = None
-    status: str | None = None
-    notional: float | None = None
-    qty: float | None = None
-    reason: str | None = None
-    unrealized_pl: float | None = None
-    unrealized_plpc: float | None = None
-    account_equity: float | None = None
-    account_cash: float | None = None
-    open_positions_count: int | None = None
 
 
 class AlpacaPaperTrader:
@@ -227,7 +159,9 @@ class AlpacaPaperTrader:
                     )
                     time.sleep(wait_sec)
                     continue
-                raise RuntimeError(f"Alpaca paper request error ({method} {path}): {exc}") from exc
+                raise RuntimeError(
+                    f"Alpaca paper request error ({method} {path}): {exc}"
+                ) from exc
 
             if resp.status_code in (401, 403):
                 raise AuthenticationError(
@@ -235,7 +169,10 @@ class AlpacaPaperTrader:
                     f"{_extract_alpaca_error(resp)}"
                 )
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < self.max_retries:
+            if (
+                resp.status_code in (429, 500, 502, 503, 504)
+                and attempt + 1 < self.max_retries
+            ):
                 retry_after_raw = getattr(resp, "headers", {}).get("Retry-After")
                 try:
                     wait_sec = (
@@ -259,11 +196,15 @@ class AlpacaPaperTrader:
         raise RuntimeError(f"Alpaca paper request failed ({method} {path}): {last_exc}")
 
     @staticmethod
-    def _parse_json_payload(resp: Any, expected_type: type[dict] | type[list], context: str) -> Any:
+    def _parse_json_payload(
+        resp: Any, expected_type: type[dict] | type[list], context: str
+    ) -> Any:
         try:
             payload = resp.json()
         except ValueError as exc:
-            raise RuntimeError(f"Invalid JSON in Alpaca Paper response ({context}): {exc}") from exc
+            raise RuntimeError(
+                f"Invalid JSON in Alpaca Paper response ({context}): {exc}"
+            ) from exc
         if not isinstance(payload, expected_type):
             raise RuntimeError(
                 f"Unexpected JSON payload type in Alpaca Paper response ({context}): "
@@ -271,16 +212,22 @@ class AlpacaPaperTrader:
             )
         return payload
 
-    def get_account_snapshot(self, *, include_open_orders: bool = True) -> PaperAccountSnapshot:
+    def get_account_snapshot(
+        self, *, include_open_orders: bool = True
+    ) -> PaperAccountSnapshot:
         """Fetch current Paper account equity, cash, positions, and pending order symbols."""
         acc_resp = self._request("GET", "/v2/account")
         if acc_resp.status_code >= 400:
-            raise RuntimeError(f"Failed fetching Alpaca paper account: {_extract_alpaca_error(acc_resp)}")
+            raise RuntimeError(
+                f"Failed fetching Alpaca paper account: {_extract_alpaca_error(acc_resp)}"
+            )
         acc = self._parse_json_payload(acc_resp, dict, "GET /v2/account")
 
         pos_resp = self._request("GET", "/v2/positions")
         if pos_resp.status_code >= 400:
-            raise RuntimeError(f"Failed fetching Alpaca paper positions: {_extract_alpaca_error(pos_resp)}")
+            raise RuntimeError(
+                f"Failed fetching Alpaca paper positions: {_extract_alpaca_error(pos_resp)}"
+            )
         raw_positions = self._parse_json_payload(pos_resp, list, "GET /v2/positions")
 
         positions: dict[str, PaperPosition] = {}
@@ -302,10 +249,14 @@ class AlpacaPaperTrader:
 
         open_order_symbols: set[str] = set()
         if include_open_orders:
-            ord_resp = self._request("GET", "/v2/orders", params={"status": "open", "limit": 100})
+            ord_resp = self._request(
+                "GET", "/v2/orders", params={"status": "open", "limit": 100}
+            )
             if ord_resp.status_code < 400:
                 try:
-                    raw_orders = self._parse_json_payload(ord_resp, list, "GET /v2/orders")
+                    raw_orders = self._parse_json_payload(
+                        ord_resp, list, "GET /v2/orders"
+                    )
                 except RuntimeError as exc:
                     logger.warning("%s", exc)
                     raw_orders = []
@@ -459,7 +410,6 @@ class AlpacaPaperTrader:
                 open_positions_count=len(snap.positions),
             )
 
-        # Fallback to whole-share qty if asset is not fractionable on Alpaca.
         if resp.status_code == 422 and reference_price and reference_price > 0:
             err_lower = _extract_alpaca_error(resp).lower()
             if "fractionable" in err_lower:
@@ -580,10 +530,7 @@ class AlpacaPaperTrader:
         snapshot: PaperAccountSnapshot | None = None,
         action_label: str = "EXIT_SUBMITTED",
     ) -> TradeExecutionResult | None:
-        """Close an existing Alpaca Paper position for ``symbol``.
-
-        Returns ``None`` if no open position exists for ``symbol``.
-        """
+        """Close an existing Alpaca Paper position for ``symbol``."""
         clean_sym = symbol.strip().upper()
         try:
             snap = snapshot or self.get_account_snapshot(include_open_orders=True)
@@ -674,7 +621,9 @@ class AlpacaPaperTrader:
             )
 
         try:
-            order = self._parse_json_payload(resp, dict, f"DELETE /v2/positions/{clean_sym}")
+            order = self._parse_json_payload(
+                resp, dict, f"DELETE /v2/positions/{clean_sym}"
+            )
         except RuntimeError as exc:
             return TradeExecutionResult(
                 action="FAILED",
@@ -716,14 +665,7 @@ class AlpacaPaperTrader:
         bar_timestamp: pd.Timestamp | datetime,
         snapshot: PaperAccountSnapshot | None = None,
     ) -> list[TradeExecutionResult]:
-        """Apply crash-regime policy to open positions in ``watchlist`` when SPY HMM == State 2.
-
-        Policies:
-            - ``profitable`` (default): take profit on winning positions (``unrealized_pl > 0``);
-              hold losing positions and block new buys.
-            - ``all``: liquidate all open positions in ``watchlist``.
-            - ``none``: do not close any existing positions; block new buys only.
-        """
+        """Apply crash-regime policy to open positions in ``watchlist`` when SPY HMM == State 2."""
         policy = self.trading_config.crash_exit_policy
         if policy == "none":
             return []
@@ -731,7 +673,9 @@ class AlpacaPaperTrader:
         try:
             snap = snapshot or self.get_account_snapshot(include_open_orders=True)
         except Exception as exc:
-            logger.warning("Failed reading Alpaca Paper account during crash regime: %s", exc)
+            logger.warning(
+                "Failed reading Alpaca Paper account during crash regime: %s", exc
+            )
             return [
                 TradeExecutionResult(
                     action="FAILED",
@@ -765,12 +709,15 @@ class AlpacaPaperTrader:
                 bar_timestamp=bar_timestamp,
                 reason=reason,
                 snapshot=snap,
-                action_label="CRASH_TP_SUBMITTED" if policy == "profitable" else "EXIT_SUBMITTED",
+                action_label=(
+                    "CRASH_TP_SUBMITTED"
+                    if policy == "profitable"
+                    else "EXIT_SUBMITTED"
+                ),
             )
             if res is not None:
                 results.append(res)
                 if res.executed:
-                    # Keep running snapshot view accurate across sequential closes.
                     updated_positions = dict(snap.positions)
                     updated_positions.pop(sym, None)
                     snap = PaperAccountSnapshot(

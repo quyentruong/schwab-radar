@@ -1,0 +1,483 @@
+"""CLI parser and runner for the live signal scanner & optional paper trader."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+from dotenv import load_dotenv
+
+from radar.data import (
+    DEFAULT_DATA_DIR,
+    SUPPORTED_PROVIDERS,
+    AuthenticationError,
+    ConfigurationError,
+    MarketDataStore,
+    NetworkConnectionError,
+    _parse_env_bool,
+    create_data_loader,
+    load_alpaca_config_from_env,
+    load_default_watchlist,
+    normalize_symbols,
+    resolve_data_provider,
+)
+from radar.execution import (
+    DEFAULT_FIXED_ORDER_NOTIONAL,
+    DEFAULT_MAX_OPEN_POSITIONS,
+    SUPPORTED_CRASH_EXIT_POLICIES,
+    AlpacaPaperTrader,
+    PaperTradingConfig,
+)
+from radar.scanner.engine import SignalScanner
+from radar.scanner.models import (
+    DEFAULT_MAX_BAR_LAG_SECONDS,
+    DEFAULT_TOKEN_WARN_HOURS,
+    DISCORD_COLOR_ALERT_RED,
+    SUPPORTED_SCANNER_TIMEFRAMES,
+    ScannerConfig,
+    load_discord_webhook_url,
+)
+from radar.scanner.notifier import DiscordNotifier
+from radar.scanner.preflight import (
+    _acquire_instance_lock,
+    _collect_env_secrets,
+    run_preflight_checks,
+)
+from radar.telemetry import (
+    DEFAULT_AUDIT_LOG_NAME,
+    DEFAULT_LOG_DIR,
+    close_scanner_logging_handlers,
+    configure_scanner_logging,
+    redact_secrets,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Register CLI flags for the ``scan`` subcommand."""
+    parser.add_argument(
+        "--provider",
+        default=None,
+        choices=SUPPORTED_PROVIDERS,
+        help="Market data provider ('alpaca' or 'schwab'; default: DATA_PROVIDER from .env)",
+    )
+    parser.add_argument(
+        "--timeframe",
+        default="1h",
+        choices=SUPPORTED_SCANNER_TIMEFRAMES,
+        help="Candle close interval to scan (default: 1h)",
+    )
+    default_watchlist = list(load_default_watchlist())
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        default=default_watchlist,
+        help=(
+            "Watchlist ticker symbols "
+            f"(default from DEFAULT_WATCHLIST env: {' '.join(default_watchlist)})"
+        ),
+    )
+    parser.add_argument(
+        "--regime-symbol",
+        default="SPY",
+        help="Market regime ticker for Tier 1 HMM (default: SPY)",
+    )
+    parser.add_argument(
+        "--window-type",
+        default="expanding",
+        choices=("expanding", "rolling"),
+        help="HMM training window mode (default: expanding)",
+    )
+    parser.add_argument(
+        "--rolling-window",
+        type=int,
+        default=504,
+        help="Lookback bars when --window-type rolling (default: 504)",
+    )
+    parser.add_argument(
+        "--min-train-bars",
+        type=int,
+        default=252,
+        help="Minimum bars before first HMM fit (default: 252)",
+    )
+    parser.add_argument(
+        "--retrain-interval",
+        type=int,
+        default=21,
+        help="Bars between causal HMM refits (default: 21)",
+    )
+    parser.add_argument(
+        "--kalman-q",
+        type=float,
+        default=1e-4,
+        help="Kalman process variance Q (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--kalman-r",
+        type=float,
+        default=1e-3,
+        help="Kalman measurement variance R (default: 1e-3)",
+    )
+    parser.add_argument(
+        "--kalman-window",
+        type=int,
+        default=20,
+        help="Rolling window for causal Kalman Z-score (default: 20)",
+    )
+    parser.add_argument(
+        "--entry-z",
+        type=float,
+        default=-1.5,
+        help="Kalman Z-score BUY alert/order threshold (default: -1.5)",
+    )
+    parser.add_argument(
+        "--exit-z",
+        type=float,
+        default=1.0,
+        help="Kalman Z-score EXIT alert/order threshold (default: 1.0)",
+    )
+    parser.add_argument(
+        "--alert-on-exit",
+        action="store_true",
+        help="Also send Discord alerts when Z-score >= --exit-z",
+    )
+    parser.add_argument(
+        "--enable-paper-trade",
+        action="store_true",
+        default=None,
+        help="Enable Alpaca Paper auto-trading (or set ALPACA_PAPER_TRADE=true in .env)",
+    )
+    parser.add_argument(
+        "--order-notional",
+        type=float,
+        default=DEFAULT_FIXED_ORDER_NOTIONAL,
+        help=f"Fixed dollar notional per Paper BUY order (default: {DEFAULT_FIXED_ORDER_NOTIONAL:.0f})",
+    )
+    parser.add_argument(
+        "--position-pct",
+        type=float,
+        default=None,
+        help="Optional equity fraction per order (overrides --order-notional if provided, e.g. 0.10)",
+    )
+    parser.add_argument(
+        "--max-open-positions",
+        type=int,
+        default=DEFAULT_MAX_OPEN_POSITIONS,
+        help=f"Maximum concurrent Paper positions (default: {DEFAULT_MAX_OPEN_POSITIONS})",
+    )
+    parser.add_argument(
+        "--min-cash-reserve-pct",
+        type=float,
+        default=0.05,
+        help="Minimum equity %% kept as cash reserve (default: 0.05)",
+    )
+    parser.add_argument(
+        "--crash-exit-policy",
+        default="profitable",
+        choices=SUPPORTED_CRASH_EXIT_POLICIES,
+        help="Action on open Paper positions when SPY HMM enters State 2 (default: profitable)",
+    )
+    parser.add_argument(
+        "--exit-on-crash",
+        action="store_true",
+        help="Shortcut for --crash-exit-policy all (liquidate all positions on State 2)",
+    )
+    parser.add_argument(
+        "--cooldown-hours",
+        type=float,
+        default=4.0,
+        help="Anti-spam cooldown hours per symbol & signal (default: 4.0)",
+    )
+    parser.add_argument(
+        "--settle-seconds",
+        type=int,
+        default=10,
+        help="Seconds to wait after candle close before querying market data (default: 10)",
+    )
+    parser.add_argument(
+        "--max-bar-lag",
+        type=float,
+        default=DEFAULT_MAX_BAR_LAG_SECONDS,
+        help=(
+            f"Max closed-bar lag seconds before blocking stale signals/trades; 0 disables "
+            f"(default: {DEFAULT_MAX_BAR_LAG_SECONDS:.0f})"
+        ),
+    )
+    parser.add_argument(
+        "--token-warn-hours",
+        type=float,
+        default=DEFAULT_TOKEN_WARN_HOURS,
+        help=(
+            f"Warn in Schwab Heartbeat when refresh token TTL < hours "
+            f"(default: {DEFAULT_TOKEN_WARN_HOURS:.0f})"
+        ),
+    )
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Fail-fast if Schwab OAuth requires browser login (recommended for systemd/servers)",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=str(DEFAULT_DATA_DIR),
+        help="Directory for OHLCV cache and cooldown state (default: data)",
+    )
+    parser.add_argument(
+        "--format",
+        default="parquet",
+        choices=("parquet", "csv"),
+        help="Local cache file format (default: parquet)",
+    )
+    parser.add_argument(
+        "--run-once",
+        action="store_true",
+        help="Run a single scan cycle immediately and exit",
+    )
+    parser.add_argument(
+        "--test-heartbeat",
+        action="store_true",
+        help="Run the 09:25 AM ET heartbeat check immediately and exit",
+    )
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Verify config, timezone, market data, and paper account connectivity, then exit",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Evaluate models and log alerts/trades without sending Discord webhooks, orders, or cooldown",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=str(DEFAULT_LOG_DIR),
+        help="Directory for rotating text log and JSONL audit log (default: logs)",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Minimum logging severity for console and text log file (default: INFO)",
+    )
+    parser.add_argument(
+        "--log-retention-days",
+        type=int,
+        default=30,
+        help="Number of daily rotated text log backups to keep (default: 30)",
+    )
+    parser.add_argument(
+        "--audit-retention-months",
+        type=int,
+        default=12,
+        help="Number of monthly JSONL audit files to retain (default: 12)",
+    )
+    parser.add_argument(
+        "--no-file-log",
+        action="store_true",
+        help="Disable writing logs/signal_scanner.log and logs/scanner_evaluations*.jsonl",
+    )
+    return parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build standalone parser for ``radar.scanner.cli``."""
+    parser = argparse.ArgumentParser(
+        description="Live market scanner & Alpaca Paper auto-trader (Tier 1 SPY HMM + Tier 2 Kalman -> Discord)."
+    )
+    return configure_parser(parser)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI options for the live signal scanner."""
+    return build_parser().parse_args(argv)
+
+
+def run_from_args(args: argparse.Namespace) -> int:
+    """Initialize data provider, Discord notifier, optional paper trader, and run scanner."""
+    load_dotenv()
+
+    log_dir = Path(args.log_dir)
+    initial_secrets = _collect_env_secrets()
+    configure_scanner_logging(
+        log_dir=log_dir,
+        log_level=args.log_level,
+        retention_days=args.log_retention_days,
+        enable_file_log=not args.no_file_log,
+        extra_secrets=initial_secrets,
+    )
+
+    data_dir = Path(args.data_dir)
+    store = MarketDataStore(data_dir=data_dir, file_format=args.format)
+    webhook_url = ""
+    provider = "schwab"
+    loader: Any = None
+    paper_trader: AlpacaPaperTrader | None = None
+
+    try:
+        webhook_url = load_discord_webhook_url(
+            required=not (args.dry_run or args.preflight)
+        )
+        if webhook_url and webhook_url not in initial_secrets:
+            configure_scanner_logging(
+                log_dir=log_dir,
+                log_level=args.log_level,
+                retention_days=args.log_retention_days,
+                enable_file_log=not args.no_file_log,
+                extra_secrets=_collect_env_secrets((webhook_url,)),
+            )
+
+        provider = resolve_data_provider(provider=args.provider)
+        non_interactive = args.non_interactive or _parse_env_bool(
+            os.getenv("SCHWAB_NON_INTERACTIVE"),
+            default=False,
+        )
+        loader = create_data_loader(
+            provider=provider,
+            store=store,
+            non_interactive=non_interactive,
+        )
+
+        paper_enabled = (
+            args.enable_paper_trade
+            if args.enable_paper_trade is not None
+            else _parse_env_bool(os.getenv("ALPACA_PAPER_TRADE"), default=False)
+        )
+        if paper_enabled:
+            alpaca_cfg = load_alpaca_config_from_env()
+            crash_policy = "all" if args.exit_on_crash else args.crash_exit_policy
+            trading_cfg = PaperTradingConfig(
+                enabled=True,
+                fixed_notional=(
+                    None if args.position_pct is not None else args.order_notional
+                ),
+                position_pct=args.position_pct,
+                max_open_positions=args.max_open_positions,
+                min_cash_reserve_pct=args.min_cash_reserve_pct,
+                crash_exit_policy=crash_policy,
+                dry_run=args.dry_run,
+            )
+            paper_trader = AlpacaPaperTrader(
+                alpaca_config=alpaca_cfg, trading_config=trading_cfg
+            )
+    except (
+        ConfigurationError,
+        AuthenticationError,
+        NetworkConnectionError,
+        ValueError,
+    ) as exc:
+        logger.error("Startup failed: %s", exc)
+        if webhook_url and not args.dry_run and not args.preflight:
+            with DiscordNotifier(webhook_url=webhook_url, dry_run=False) as err_notifier:
+                err_notifier.send_embed(
+                    {
+                        "title": "🚨 Schwab Radar — Startup Failed",
+                        "description": "Scanner failed to initialize during startup.",
+                        "color": DISCORD_COLOR_ALERT_RED,
+                        "fields": [
+                            {
+                                "name": "Error Details",
+                                "value": f"```{redact_secrets(str(exc))[:900]}```",
+                                "inline": False,
+                            }
+                        ],
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+        close_scanner_logging_handlers()
+        raise SystemExit(1) from exc
+
+    audit_log_path = None if args.no_file_log else log_dir / DEFAULT_AUDIT_LOG_NAME
+    max_bar_lag = (
+        args.max_bar_lag if args.max_bar_lag and args.max_bar_lag > 0 else None
+    )
+    config = ScannerConfig(
+        watchlist=normalize_symbols(args.symbols),
+        regime_symbol=args.regime_symbol.strip().upper(),
+        timeframe=args.timeframe,
+        data_dir=data_dir,
+        file_format=args.format,
+        hmm_min_train_bars=args.min_train_bars,
+        hmm_retrain_interval=args.retrain_interval,
+        hmm_window_type=args.window_type,
+        hmm_rolling_window=args.rolling_window,
+        kalman_process_var=args.kalman_q,
+        kalman_measurement_var=args.kalman_r,
+        kalman_zscore_window=args.kalman_window,
+        entry_zscore=args.entry_z,
+        exit_zscore=args.exit_z,
+        alert_on_exit=args.alert_on_exit,
+        provider=provider,
+        discord_webhook_url=webhook_url,
+        cooldown_hours=args.cooldown_hours,
+        cooldown_state_path=data_dir / "alert_cooldowns.json",
+        settle_delay_seconds=args.settle_seconds,
+        dry_run=args.dry_run,
+        max_bar_lag_seconds=max_bar_lag,
+        token_warn_hours=args.token_warn_hours,
+        audit_log_path=audit_log_path,
+        audit_monthly_rotation=True,
+        audit_retention_months=args.audit_retention_months,
+    )
+
+    notifier = DiscordNotifier(
+        webhook_url=config.discord_webhook_url, dry_run=config.dry_run
+    )
+    scanner = SignalScanner(
+        config=config,
+        loader=loader,
+        notifier=notifier,
+        paper_trader=paper_trader,
+    )
+
+    try:
+        if args.preflight:
+            ok = run_preflight_checks(
+                config=config, loader=loader, paper_trader=paper_trader
+            )
+            if not ok:
+                raise SystemExit(1)
+            return 0
+
+        if args.test_heartbeat:
+            report = scanner.run_heartbeat()
+            if not report.healthy:
+                raise SystemExit(1)
+            return 0
+
+        if args.run_once:
+            summary = scanner.run_scan_cycle()
+            print(
+                f"Scan complete | Evaluated: {summary.evaluated_symbols} | "
+                f"Triggered: {len(summary.triggered_signals)} | "
+                f"Trades: {len(summary.trade_executions)} | "
+                f"Cooldown suppressed: {len(summary.suppressed_cooldown)} | "
+                f"Errors: {len(summary.errors)}"
+            )
+            return 0
+
+        lock_path = data_dir / f".scanner_{config.timeframe}.lock"
+        with _acquire_instance_lock(lock_path):
+            scanner.run_forever()
+        return 0
+    except RuntimeError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
+    finally:
+        notifier.close()
+        if paper_trader is not None:
+            paper_trader.close()
+        loader_close = getattr(loader, "close", None)
+        if callable(loader_close):
+            loader_close()
+        close_scanner_logging_handlers()
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run ``scan`` CLI entrypoint."""
+    args = parse_args(argv)
+    run_from_args(args)

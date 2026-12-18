@@ -8,9 +8,8 @@ from pathlib import Path
 
 import pandas as pd
 
-import analyze_logs as al
-from data_loader import MarketDataStore
-import scanner_logging as sl
+from radar.data import MarketDataStore
+import radar.telemetry as sl
 
 
 def _write_jsonl(path: Path, records: list[dict]) -> None:
@@ -132,29 +131,29 @@ def test_load_summarize_near_miss_and_compare(tmp_path: Path) -> None:
     _write_jsonl(log_path, records)
 
     # Dry-run excluded by default
-    eval_df, hb_df = al.load_audit_events(log_path)
+    eval_df, hb_df = sl.load_audit_events(log_path)
     assert len(eval_df) == 4
     assert len(hb_df) == 1
 
     # Include dry-run
-    eval_all, _ = al.load_audit_events(log_path, include_dry_run=True)
+    eval_all, _ = sl.load_audit_events(log_path, include_dry_run=True)
     assert len(eval_all) == 5
 
-    summary = al.summarize_decisions(eval_df)
+    summary = sl.summarize_decisions(eval_df)
     assert summary.loc["QQQI", sl.DECISION_BUY_SENT] == 1
     assert summary.loc["QQQI", sl.DECISION_NO_SIGNAL] == 1
     assert summary.loc["QNDX", sl.DECISION_NO_SIGNAL] == 2
 
-    near_df = al.find_near_misses(eval_df, margin=0.3)
+    near_df = sl.find_near_misses(eval_df, margin=0.3)
     assert len(near_df) == 1
     assert near_df.iloc[0]["symbol"] == "QQQI"
     assert abs(near_df.iloc[0]["gap_to_entry"] - 0.15) < 1e-9
 
-    fresh_df = al.summarize_data_freshness(eval_df)
+    fresh_df = sl.summarize_data_freshness(eval_df)
     assert set(fresh_df["symbol"]) == {"QQQI", "QNDX"}
     assert fresh_df.loc[fresh_df["symbol"] == "QNDX", "min_bars"].iloc[0] == 860
 
-    cmp_df = al.compare_symbols(eval_df, "QQQI", "QNDX")
+    cmp_df = sl.compare_symbols(eval_df, "QQQI", "QNDX")
     assert len(cmp_df) == 2
     divergent = cmp_df[cmp_df["decision_diff"]]
     assert len(divergent) == 1
@@ -204,7 +203,7 @@ def test_evaluate_forward_outcomes_uses_strictly_future_bars(tmp_path: Path) -> 
         ]
     )
 
-    detail_df, summary_df = al.evaluate_forward_outcomes(
+    detail_df, summary_df = sl.evaluate_forward_outcomes(
         eval_df,
         data_dir=tmp_path,
         file_format="parquet",
@@ -229,7 +228,7 @@ def test_evaluate_forward_outcomes_uses_strictly_future_bars(tmp_path: Path) -> 
     # Also verify string bar_timestamp_utc is safely coerced when passed directly
     str_eval_df = eval_df.iloc[[0]].copy()
     str_eval_df["bar_timestamp_utc"] = [idx[0].isoformat()]
-    detail_str, _ = al.evaluate_forward_outcomes(
+    detail_str, _ = sl.evaluate_forward_outcomes(
         str_eval_df,
         data_dir=tmp_path,
         file_format="parquet",
@@ -303,13 +302,13 @@ def test_load_audit_events_handles_null_booleans_malformed_lines_and_dedup_compa
     ]
     log_path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
 
-    eval_df, hb_df = al.load_audit_events(log_path, include_dry_run=False)
+    eval_df, hb_df = sl.load_audit_events(log_path, include_dry_run=False)
     assert len(eval_df) == 3
     assert len(hb_df) == 1
-    assert int((~al._bool_col(hb_df, "healthy")).sum()) == 1
+    assert int((~sl._bool_col(hb_df, "healthy")).sum()) == 1
 
     # Duplicate (cycle_id, timeframe) for QQQI should deduplicate cleanly to 1 row
-    cmp_df = al.compare_symbols(eval_df, "QQQI", "QNDX")
+    cmp_df = sl.compare_symbols(eval_df, "QQQI", "QNDX")
     assert len(cmp_df) == 1
     assert cmp_df.loc[0, "decision_QQQI"] == sl.DECISION_BUY_SENT
     assert bool(cmp_df.loc[0, "decision_diff"]) is True
@@ -347,7 +346,7 @@ def test_load_audit_events_merges_monthly_rotated_files(tmp_path: Path) -> None:
         ],
     )
 
-    eval_df, _ = al.load_audit_events(tmp_path / "scanner_evaluations.jsonl")
+    eval_df, _ = sl.load_audit_events(tmp_path / "scanner_evaluations.jsonl")
     assert len(eval_df) == 2
-    freshness = al.summarize_data_freshness(eval_df)
+    freshness = sl.summarize_data_freshness(eval_df)
     assert freshness.loc[0, "data_issues"] == 1

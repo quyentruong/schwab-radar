@@ -13,10 +13,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import data_loader as dl
-import discord_bot as db
-import paper_trader as pt
-import signal_scanner as ss
+import radar.data as dl
+import radar.bot as db
+import radar.execution as pt
+import radar.scanner as ss
 
 
 def _make_daily_ohlcv(closes: np.ndarray, start: str = "2024-01-02") -> pd.DataFrame:
@@ -442,6 +442,7 @@ def test_portfolio_embed_and_dry_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     scanner_svc = db.DryRunScanService(secrets=("secret-abc",))
     code, out = asyncio.run(scanner_svc.run_dry_scan(timeframe="1h"))
     assert code == 0
+    assert "scan" in captured_cmd
     assert "--run-once" in captured_cmd
     assert "--dry-run" in captured_cmd
     assert "secret-abc" not in out

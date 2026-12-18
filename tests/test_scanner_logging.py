@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-import scanner_logging as sl
+import radar.telemetry as sl
 
 
 def test_secret_redaction_and_rotating_file_logging(tmp_path: Path) -> None:

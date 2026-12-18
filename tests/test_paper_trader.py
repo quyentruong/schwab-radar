@@ -7,8 +7,9 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-import data_loader as dl
-import paper_trader as pt
+import radar.data as dl
+import radar.execution as pt
+import radar.execution.alpaca_paper as pt_impl
 
 
 def _make_response(status_code: int = 200, json_data: object = None, text: str = "") -> MagicMock:
@@ -216,7 +217,7 @@ def test_max_open_positions_counts_pending_orders_and_non_fractionable_too_expen
 
 
 def test_paper_trader_auth_fail_fast_429_retry_and_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pt.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(pt_impl.time, "sleep", lambda _s: None)
     session = MagicMock()
     trader = pt.AlpacaPaperTrader(
         alpaca_config=_alpaca_cfg(),

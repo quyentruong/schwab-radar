@@ -12,9 +12,9 @@ tokens.json
 *.key
 
 # Local Market Data Cache, State & Generated Outputs
-data/
-outputs/
-logs/
+/data/
+/outputs/
+/logs/
 *.log
 
 # Python

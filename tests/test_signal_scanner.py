@@ -12,8 +12,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import data_loader as dl
-import signal_scanner as ss
+import radar.data as dl
+import radar.scanner as ss
+import radar.scanner.notifier as ss_notifier
 
 
 def _make_response(
@@ -291,7 +292,7 @@ def test_cooldown_manager_4h_suppression_and_persistence(tmp_path: Path) -> None
 
 
 def test_discord_notifier_embed_fields_and_429_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ss.time_mod, "sleep", lambda _sec: None)
+    monkeypatch.setattr(ss_notifier.time, "sleep", lambda _sec: None)
 
     rate_resp = _make_response(429, {"retry_after": 0.1})
     ok_resp = _make_response(204, None, "")
@@ -485,7 +486,7 @@ def test_discord_notifier_redacts_webhook_url_and_closes_owned_session(
 ) -> None:
     import requests
 
-    monkeypatch.setattr(ss.time_mod, "sleep", lambda _sec: None)
+    monkeypatch.setattr(ss_notifier.time, "sleep", lambda _sec: None)
     secret_url = "https://discord.com/api/webhooks/999888777/super_secret_token"
     session = MagicMock()
     session.post.side_effect = requests.ConnectionError(f"Failed to connect to {secret_url}")
@@ -538,7 +539,7 @@ def test_scanner_writes_jsonl_audit_and_auto_switches_verbosity(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import scanner_logging as sl
+    import radar.telemetry as sl
 
     spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
     flat_df = spy_df.copy()  # flat steady climb -> NO_SIGNAL
@@ -634,8 +635,8 @@ def test_next_scheduled_event_skips_holiday_and_trims_half_day() -> None:
 
 
 def test_stale_bar_guard_blocks_buy_and_paper_trade(tmp_path: Path) -> None:
-    import paper_trader as pt
-    import scanner_logging as sl
+    import radar.execution as pt
+    import radar.telemetry as sl
 
     spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
     stale_now = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(minutes=30)
@@ -678,7 +679,7 @@ def test_stale_bar_guard_blocks_buy_and_paper_trade(tmp_path: Path) -> None:
 
 
 def test_scanner_paper_trade_buy_and_crash_take_profit(tmp_path: Path) -> None:
-    import paper_trader as pt
+    import radar.execution as pt
 
     # 1. Calm regime + dip on NVDA -> executes $2000 Paper BUY and sends execution Discord embed
     spy_df, nvda_df = _make_regime_and_dip_bars(crash_tail=False)
@@ -839,7 +840,7 @@ def test_cli_parse_args_parity_and_paper_flags() -> None:
 def test_two_buys_in_same_cycle_respect_max_open_positions_and_cooldown_on_discord_fail(
     tmp_path: Path,
 ) -> None:
-    import paper_trader as pt
+    import radar.execution as pt
 
     spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
     now_ok = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
@@ -900,7 +901,7 @@ def test_two_buys_in_same_cycle_respect_max_open_positions_and_cooldown_on_disco
 
 
 def test_run_preflight_checks_pass_and_fail(tmp_path: Path) -> None:
-    import paper_trader as pt
+    import radar.execution as pt
 
     loader = MagicMock()
     loader.get_realtime_quotes.return_value = pd.DataFrame(

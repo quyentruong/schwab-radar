@@ -4,7 +4,7 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
 
 ---
 
-## 1. Schema Dữ Liệu OHLCV (`data_loader.py`)
+## 1. Schema Dữ Liệu OHLCV (`src/radar/data/`)
 * **Định dạng file cache**: `data/{SYMBOL}_{timeframe}.{parquet|csv}` với `timeframe` thuộc `("1d", "1h", "15m")`.
 * **Index**: `DatetimeIndex` tên `timestamp`, múi giờ **UTC**, sắp xếp tăng dần nghiêm ngặt và không trùng lặp (`~index.duplicated(keep="last")`).
 * **Các cột bắt buộc (`OHLCV_COLUMNS`)**: `open`, `high`, `low`, `close`, `volume` (kiểu số hữu hạn `float64`):
@@ -45,7 +45,7 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
   * Tại bar `t`, chỉ đọc `kalman_zscore[t - 1]` và `regime[t - 1]`.
   * Thực thi tại `open[t]` với trượt giá mặc định `0.05%` mỗi chiều (`slippage_rate = 0.0005`).
   * `compute_metrics` chuẩn hóa Sharpe bằng `ANNUALIZATION_BARS`: `252.0` (`1d`) và `252.0 * 7.0` (`1h`).
-* **Live Scanner Parity (`signal_scanner.py`)**:
+* **Live Scanner Parity (`src/radar/scanner/`)**:
   * Gọi `filter_closed_bars()` trước khi đánh giá để loại nến đang hình thành.
-  * Tái sử dụng nguyên vẹn `HMMRegimeFilter` và `KalmanSignalGenerator` từ `backtest_engine.py`.
+  * Tái sử dụng nguyên vẹn `HMMRegimeFilter` và `KalmanSignalGenerator` từ `radar.quant`.
   * Luôn duy trì bảo đảm **100% alert-only** (chỉ gửi Discord Embed, kèm cooldown mặc định `4.0h`).

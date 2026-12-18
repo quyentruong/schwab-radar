@@ -8,7 +8,7 @@ description: >-
 
 # schwab-radar Quant Data & Backtest Audit Skill
 
-Quy trình chuẩn để kiểm định chất lượng dữ liệu OHLCV cục bộ (`data/`), xác minh bất biến nhân quả (causality invariants), chạy so sánh A/B trên `backtest_engine.py`, và kiểm tra tính đồng nhất với `signal_scanner.py`.
+Quy trình chuẩn để kiểm định chất lượng dữ liệu OHLCV cục bộ (`data/`), xác minh bất biến nhân quả (causality invariants), chạy so sánh A/B trên `main.py backtest` (`radar.backtest`), và kiểm tra tính đồng nhất với `main.py scan` (`radar.scanner`).
 
 ---
 
@@ -40,12 +40,12 @@ Chạy các test bất biến nhân quả và scanner parity:
 ### Bước 4: Chạy A/B Backtest & Dry-Run Scanner (Theo Yêu Cầu)
 1. **Chạy A/B Backtest** (ví dụ trên `NVDA` hoặc `QQQ`, khung `1d` hoặc `1h`):
    ```bash
-   MPLCONFIGDIR=/tmp/matplotlib .venv/bin/python backtest_engine.py --symbol NVDA --timeframe 1d
+   MPLCONFIGDIR=/tmp/matplotlib .venv/bin/python main.py backtest --symbol NVDA --timeframe 1d
    ```
    *(Biểu đồ kết quả được xuất ra `outputs/backtest_<SYMBOL>_<TIMEFRAME>.png`.)*
 2. **Kiểm Tra Live Scanner Ở Chế Độ An Toàn (`--dry-run`)** *(chỉ chạy khi cần kiểm tra luồng live với Schwab token hiện có)*:
    ```bash
-   .venv/bin/python signal_scanner.py --run-once --dry-run
+   .venv/bin/python main.py scan --run-once --dry-run
    ```
 3. **Báo cáo kết quả ngắn gọn**:
    * Tóm tắt trạng thái dữ liệu cache (`OK` / `WARN` / `ERROR`, số bar, khoảng thời gian).

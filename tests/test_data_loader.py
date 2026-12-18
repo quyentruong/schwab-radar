@@ -11,7 +11,8 @@ import pandas as pd
 import pytest
 import requests
 
-import data_loader as dl
+import radar.data as dl
+import radar.data.base as dl_base
 
 
 def _make_response(status_code: int = 200, json_data: object = None, text: str = "", headers: dict | None = None) -> MagicMock:
@@ -370,7 +371,7 @@ def test_429_clamps_extreme_or_negative_retry_after(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     recorded_sleeps: list[float] = []
-    monkeypatch.setattr(dl.time, "sleep", lambda sec: recorded_sleeps.append(sec))
+    monkeypatch.setattr(dl_base.time, "sleep", lambda sec: recorded_sleeps.append(sec))
 
     mock_client = MagicMock()
     mock_client.quotes.side_effect = [

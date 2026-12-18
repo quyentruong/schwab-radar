@@ -26,9 +26,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   2. Chạy trình kiểm tra tương thích Pylance (Pyright engine) nếu khả dụng trong môi trường: ưu tiên `.venv/bin/pyright`, `pyright --pythonpath .venv/bin/python`, `.venv/bin/basedpyright`, hoặc `basedpyright` trên các file bị sửa (hoặc toàn repo), và sửa cho tới khi đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, **bắt buộc** rà soát thủ công từng dòng diff + ngữ cảnh hàm của tất cả file `.py` vừa sửa (kể cả `tests/*.py`) theo 7 quy tắc Pylance ở trên và ghi rõ trạng thái trong báo cáo.
   3. Chạy `.venv/bin/python -m pytest -q` (hoặc test suite liên quan và toàn bộ suite trước khi kết thúc) sau lần sửa cuối cùng.
 * **Phân Tầng Rõ Ràng**:
-  * Giao tiếp Schwab/Alpaca API & lưu trữ cache OHLCV → `data_loader.py`.
-  * Mô hình định lượng nhân quả (`HMMRegimeFilter`, `KalmanSignalGenerator`), mô phỏng danh mục & biểu đồ → `backtest_engine.py`.
-  * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `signal_scanner.py`.
+  * Giao tiếp Schwab/Alpaca API & lưu trữ cache OHLCV → `src/radar/data/`.
+  * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`) → `src/radar/quant/`.
+  * Mô phỏng danh mục, báo cáo & biểu đồ → `src/radar/backtest/`.
+  * Thực thi Paper Trading (`paper-api.alpaca.markets`) → `src/radar/execution/`.
+  * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `src/radar/scanner/`.
+  * Discord Gateway Bot → `src/radar/bot/`.
+  * Logging & JSONL audit/analysis → `src/radar/telemetry/`.
 * **Single Responsibility**: Tách hàm lớn (> 60–80 dòng) hoặc logic lồng nhiều tầng thành các helper thuần, dễ kiểm thử đơn vị bằng dữ liệu tổng hợp (synthetic DataFrame) mà không cần mạng thật.
 
 ---
@@ -36,7 +40,7 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
 ## 2. Quant Causality, Numerical Stability & Performance
 * **Zero Look-Ahead Bias (Bất Biến Số 1)**:
   * Tuyệt đối **không** fit scaler, HMM (`predict_proba` toàn chuỗi), smoothing hai chiều (Viterbi/RTS smoother trên toàn chuỗi), hoặc tính rolling stats có `center=True` trên dữ liệu tương lai.
-  * Mọi biến đổi mới trong `backtest_engine.py` phải thỏa mãn kiểm định **truncation invariance**: kết quả tại bar `t` khi chạy trên `df[:t+1]` phải khớp với kết quả tại bar `t` khi chạy trên `df[:T]` (`T > t`).
+  * Mọi biến đổi mới trong `src/radar/quant/` hoặc `src/radar/backtest/` phải thỏa mãn kiểm định **truncation invariance**: kết quả tại bar `t` khi chạy trên `df[:t+1]` phải khớp với kết quả tại bar `t` khi chạy trên `df[:T]` (`T > t`).
   * Trong live scanner, luôn gọi `filter_closed_bars()` trước khi đưa chuỗi giá vào model.
 * **Ổn Định Số Học**:
   * Luôn chặn chia cho `0`, `std <= 1e-12`, giá `<= 0` trước khi lấy `log`, `NaN`/`Inf`, và regularize ma trận hiệp phương sai (`cov + I * 1e-9`) khi tính mật độ Gaussian.
@@ -48,13 +52,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
 ---
 
 ## 3. Duplicate Logic (DRY & Consistency)
-* **Train / Serve Parity**: `signal_scanner.py` **bắt buộc** dùng lại `HMMRegimeFilter`, `KalmanSignalGenerator` từ `backtest_engine.py` và `MarketDataStore`, `SchwabDataLoader` từ `data_loader.py`. Tuyệt đối không sao chép hoặc viết lại công thức HMM/Kalman riêng trong scanner.
+* **Train / Serve Parity**: `radar.scanner` và `radar.backtest` **bắt buộc** dùng lại `HMMRegimeFilter`, `KalmanSignalGenerator` từ `radar.quant` và `MarketDataStore`, `SchwabDataLoader`, `AlpacaDataLoader` từ `radar.data`. Tuyệt đối không sao chép hoặc viết lại công thức HMM/Kalman riêng trong scanner.
 * **Dùng Chung Constants & Helpers**: Tái sử dụng `OHLCV_COLUMNS`, `SUPPORTED_TIMEFRAMES`, `TIMEZONE_ET`, `_normalize_ohlcv_df`, `REGIME_LABELS` thay vì tự định nghĩa lại ở nơi khác.
 
 ---
 
 ## 4. Edge Cases, Defense in Depth & Error Handling
-* **Phân Loại Exception Chuẩn (`data_loader.py`)**:
+* **Phân Loại Exception Chuẩn (`src/radar/data/exceptions.py`)**:
   * `ConfigurationError`: thiếu/sai biến môi trường hoặc dependency (`pyarrow`).
   * `AuthenticationError`: HTTP `401`/`403` từ Schwab — **fail-fast, tuyệt đối không retry** để tránh bị khóa token/app.
   * `NetworkConnectionError`: lỗi kết nối/timeout sau khi đã thử retry backoff.
@@ -66,7 +70,7 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
 ---
 
 ## 5. Resource Cleanup, Security & Operational Safety
-* **100% Alert-Only Guarantee**: Không thêm bất kỳ lệnh nào tạo/sửa/hủy order giao dịch vào `signal_scanner.py` hay `data_loader.py`.
+* **100% Alert-Only Guarantee**: Không thêm bất kỳ lệnh nào tạo/sửa/hủy order giao dịch vào `src/radar/scanner/` hay `src/radar/data/`.
 * **Bảo Mật Bí Mật**: Không bao giờ log giá trị `APP_KEY`, `APP_SECRET`, `DISCORD_WEBHOOK_URL` đầy đủ, không commit `.env`, `tokens.json`, `data/`, hoặc `outputs/`.
 * **Giải Phóng Tài Nguyên**:
   * Luôn đóng figure Matplotlib (`plt.close(fig)`) sau khi lưu ảnh PNG để tránh rò rỉ RAM khi chạy nhiều backtest liên tiếp.

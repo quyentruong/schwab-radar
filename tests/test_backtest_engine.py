@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import backtest_engine as be
-from data_loader import MarketDataStore
+import radar.backtest as be
+from radar.data import MarketDataStore
 
 
 def _make_ohlcv(closes: np.ndarray, opens: np.ndarray | None = None, start: str = "2023-01-02") -> pd.DataFrame:

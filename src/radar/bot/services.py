@@ -1,0 +1,489 @@
+"""Quant inference, charting, backtesting, portfolio, and dry-scan services."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import math
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Sequence
+
+import pandas as pd
+
+from radar.backtest import (
+    ABComparisonResult,
+    BacktestConfig,
+    _count_blocked_buys,
+    _shade_hmm_regimes,
+    plot_backtest_results,
+    run_ab_comparison,
+)
+from radar.bot.config import MAX_CHART_BARS, BotConfig
+from radar.data import (
+    SUPPORTED_TIMEFRAMES,
+    MarketDataStore,
+    load_alpaca_config_from_env,
+    normalize_symbols,
+)
+from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
+from radar.quant import REGIME_COLORS, REGIME_LABELS, KalmanSignalGenerator
+from radar.scanner import (
+    SUPPORTED_SCANNER_TIMEFRAMES,
+    RegimeSnapshot,
+    evaluate_causal_regime,
+    filter_closed_bars,
+)
+from radar.telemetry import redact_secrets
+
+_MATPLOTLIB_LOCK = threading.Lock()
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+@dataclass(frozen=True)
+class RadarSymbolRow:
+    """Single symbol row in the causal ``/radar`` ranking."""
+
+    symbol: str
+    status: str  # "OK" | "MISSING" | "INSUFFICIENT" | "NON_FINITE"
+    close_price: float | None = None
+    kalman_trend: float | None = None
+    kalman_zscore: float | None = None
+    deviation_pct: float | None = None
+    bar_timestamp: pd.Timestamp | None = None
+
+
+@dataclass(frozen=True)
+class RadarSnapshot:
+    """Causal Tier 1 regime + ranked Tier 2 watchlist snapshot."""
+
+    timeframe: str
+    generated_at_utc: datetime
+    regime: RegimeSnapshot
+    rows: tuple[RadarSymbolRow, ...]
+    entry_zscore: float
+    exit_zscore: float
+
+
+@dataclass(frozen=True)
+class ChartRenderResult:
+    """In-memory PNG chart and latest indicator metrics for ``/chart``."""
+
+    symbol: str
+    timeframe: str
+    png_bytes: bytes
+    last_bar_utc: pd.Timestamp
+    close_price: float
+    kalman_trend: float
+    kalman_zscore: float
+    regime: RegimeSnapshot
+
+
+@dataclass(frozen=True)
+class BacktestCommandResult:
+    """Summary metrics and equity/signal PNG bytes for ``/backtest``."""
+
+    ab_result: ABComparisonResult
+    png_bytes: bytes
+    blocked_buys: int
+
+
+class QuantRadarService:
+    """Read-only causal quant inference and visualization over cached OHLCV data."""
+
+    def __init__(self, config: BotConfig) -> None:
+        self.config = config
+        self.store = MarketDataStore(
+            data_dir=config.data_dir, file_format=config.file_format
+        )
+
+    def _load_closed_series(
+        self, symbol: str, timeframe: str, now_utc: datetime
+    ) -> pd.DataFrame | None:
+        df = self.store.load(symbol, timeframe)
+        if df is None or df.empty:
+            return None
+        if timeframe in SUPPORTED_SCANNER_TIMEFRAMES:
+            return filter_closed_bars(df, timeframe, now_utc=now_utc)
+        return df
+
+    def _evaluate_regime_with_series(
+        self, spy_df: pd.DataFrame
+    ) -> tuple[RegimeSnapshot, pd.DataFrame]:
+        return evaluate_causal_regime(
+            spy_df,
+            regime_symbol=self.config.regime_symbol,
+            n_states=self.config.hmm_n_states,
+            vol_window=self.config.hmm_vol_window,
+            min_train_bars=self.config.hmm_min_train_bars,
+            retrain_interval=self.config.hmm_retrain_interval,
+            window_type=self.config.hmm_window_type,
+            rolling_window=self.config.hmm_rolling_window,
+            random_state=self.config.hmm_random_state,
+        )
+
+    def build_radar_snapshot(
+        self,
+        timeframe: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> RadarSnapshot:
+        """Compute SPY causal regime and rank cached watchlist symbols by Kalman Z-score."""
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
+        if spy_df is None or spy_df.empty:
+            raise FileNotFoundError(
+                f"Không tìm thấy dữ liệu cache cho `{self.config.regime_symbol}` ({tf}) trong `{self.config.data_dir}`."
+            )
+
+        regime, _ = self._evaluate_regime_with_series(spy_df)
+        kalman_gen = KalmanSignalGenerator(
+            process_var=self.config.kalman_process_var,
+            measurement_var=self.config.kalman_measurement_var,
+            zscore_window=self.config.kalman_zscore_window,
+        )
+        min_bars = max(10, self.config.kalman_zscore_window)
+
+        ok_rows: list[RadarSymbolRow] = []
+        issue_rows: list[RadarSymbolRow] = []
+        for sym in self.config.watchlist:
+            sym_df = self._load_closed_series(sym, tf, ref_utc)
+            if sym_df is None or sym_df.empty:
+                issue_rows.append(RadarSymbolRow(symbol=sym, status="MISSING"))
+                continue
+            if len(sym_df) < min_bars:
+                issue_rows.append(RadarSymbolRow(symbol=sym, status="INSUFFICIENT"))
+                continue
+
+            try:
+                k_out = kalman_gen.transform_causal(sym_df["close"])
+            except (ValueError, KeyError):
+                issue_rows.append(RadarSymbolRow(symbol=sym, status="NON_FINITE"))
+                continue
+
+            last = k_out.iloc[-1]
+            zscore = float(last["kalman_zscore"])
+            trend = float(last["kalman_trend"])
+            close_px = float(sym_df["close"].iloc[-1])
+            if not (
+                math.isfinite(zscore)
+                and math.isfinite(trend)
+                and trend > 0
+                and math.isfinite(close_px)
+            ):
+                issue_rows.append(RadarSymbolRow(symbol=sym, status="NON_FINITE"))
+                continue
+
+            ok_rows.append(
+                RadarSymbolRow(
+                    symbol=sym,
+                    status="OK",
+                    close_price=close_px,
+                    kalman_trend=trend,
+                    kalman_zscore=zscore,
+                    deviation_pct=(close_px / trend - 1.0) * 100.0,
+                    bar_timestamp=sym_df.index[-1],
+                )
+            )
+
+        ok_rows.sort(
+            key=lambda row: row.kalman_zscore
+            if row.kalman_zscore is not None
+            else float("inf")
+        )
+        return RadarSnapshot(
+            timeframe=tf,
+            generated_at_utc=ref_utc,
+            regime=regime,
+            rows=tuple(ok_rows + issue_rows),
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+        )
+
+    def render_symbol_chart(
+        self,
+        symbol: str,
+        timeframe: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> ChartRenderResult:
+        """Render a causal 2-panel Price/Kalman/HMM + Z-score PNG chart into memory."""
+        norm = normalize_symbols([symbol])
+        if not norm:
+            raise ValueError("Mã cổ phiếu không hợp lệ.")
+        clean_sym = norm[0]
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
+        sym_df = self._load_closed_series(clean_sym, tf, ref_utc)
+        if spy_df is None or spy_df.empty:
+            raise FileNotFoundError(
+                f"Thiếu cache cho `{self.config.regime_symbol}` ({tf})."
+            )
+        if sym_df is None or sym_df.empty:
+            raise FileNotFoundError(f"Thiếu cache cho `{clean_sym}` ({tf}).")
+
+        common_idx = spy_df.index.intersection(sym_df.index).sort_values()
+        if len(common_idx) < max(35, self.config.hmm_vol_window + 30):
+            raise ValueError(
+                f"Không đủ nến trùng khớp giữa SPY và {clean_sym} ({len(common_idx)} bars)."
+            )
+
+        spy_aligned = spy_df.loc[common_idx]
+        sym_aligned = sym_df.loc[common_idx]
+        valid_mask = (spy_aligned["close"] > 0) & (sym_aligned["close"] > 0)
+        spy_aligned = spy_aligned.loc[valid_mask]
+        sym_aligned = sym_aligned.loc[valid_mask]
+        common_idx = spy_aligned.index
+        if len(common_idx) < max(35, self.config.hmm_vol_window + 30):
+            raise ValueError(
+                f"Không đủ nến hợp lệ giữa SPY và {clean_sym} ({len(common_idx)} bars)."
+            )
+
+        regime_snap, hmm_out = self._evaluate_regime_with_series(spy_aligned)
+        kalman_out = KalmanSignalGenerator(
+            process_var=self.config.kalman_process_var,
+            measurement_var=self.config.kalman_measurement_var,
+            zscore_window=self.config.kalman_zscore_window,
+        ).transform_causal(sym_aligned["close"])
+
+        tail_n = min(MAX_CHART_BARS, len(common_idx))
+        raw_plot_idx = common_idx[-tail_n:]
+        plot_idx = (
+            raw_plot_idx
+            if isinstance(raw_plot_idx, pd.DatetimeIndex)
+            else pd.DatetimeIndex(raw_plot_idx)
+        )
+        close_tail = sym_aligned["close"].iloc[-tail_n:]
+        trend_tail = kalman_out["kalman_trend"].iloc[-tail_n:]
+        z_tail = kalman_out["kalman_zscore"].iloc[-tail_n:]
+        reg_tail = hmm_out["regime"].iloc[-tail_n:].to_numpy(dtype=int)
+
+        with _MATPLOTLIB_LOCK:
+            import matplotlib
+
+            matplotlib.use("Agg")
+            import matplotlib.dates as mdates
+            import matplotlib.patches as mpatches
+            import matplotlib.pyplot as plt
+
+            plt.style.use("seaborn-v0_8-whitegrid")
+            fig, (ax_price, ax_z) = plt.subplots(
+                2,
+                1,
+                figsize=(12, 7.5),
+                sharex=True,
+                gridspec_kw={"height_ratios": [2.2, 1.0]},
+            )
+            try:
+                _shade_hmm_regimes(ax_price, plot_idx, reg_tail)
+                ax_price.plot(
+                    plot_idx,
+                    close_tail,
+                    color="#1f2d3d",
+                    linewidth=1.6,
+                    label=f"{clean_sym} Close",
+                )
+                ax_price.plot(
+                    plot_idx,
+                    trend_tail,
+                    color="#2980b9",
+                    linewidth=1.5,
+                    linestyle="--",
+                    label="Kalman Trend",
+                )
+                patches = [
+                    mpatches.Patch(
+                        color=REGIME_COLORS[k], alpha=0.25, label=REGIME_LABELS[k]
+                    )
+                    for k in (0, 1, 2)
+                ]
+                handles, _ = ax_price.get_legend_handles_labels()
+                ax_price.legend(
+                    handles=[*handles, *patches],
+                    loc="upper left",
+                    fontsize=8,
+                    ncol=2,
+                    framealpha=0.92,
+                )
+                ax_price.set_ylabel("Price ($)")
+                ax_price.set_title(
+                    f"{clean_sym} ({tf}) — Causal Kalman & {self.config.regime_symbol} HMM Regime "
+                    f"(Last {tail_n} closed bars)",
+                    fontsize=11.5,
+                    fontweight="bold",
+                )
+
+                ax_z.plot(
+                    plot_idx,
+                    z_tail,
+                    color="#34495e",
+                    linewidth=1.2,
+                    label="Kalman Z-score",
+                )
+                ax_z.axhline(
+                    self.config.entry_zscore,
+                    color="#00897b",
+                    linestyle="--",
+                    label=f"Buy <= {self.config.entry_zscore:+.1f}",
+                )
+                ax_z.axhline(
+                    self.config.exit_zscore,
+                    color="#c0392b",
+                    linestyle="--",
+                    label=f"Exit >= {self.config.exit_zscore:+.1f}",
+                )
+                ax_z.axhline(0.0, color="#7f8c8d", linestyle=":", linewidth=0.9)
+                ax_z.set_ylabel("Z-score")
+                ax_z.set_xlabel("Time (UTC)")
+                ax_z.legend(loc="upper left", fontsize=8, ncol=3, framealpha=0.92)
+                ax_z.xaxis.set_major_formatter(
+                    mdates.DateFormatter("%m-%d %H:%M" if tf != "1d" else "%Y-%m-%d")
+                )
+
+                buf = io.BytesIO()
+                fig.tight_layout()
+                fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+                png_bytes = buf.getvalue()
+            finally:
+                plt.close(fig)
+
+        return ChartRenderResult(
+            symbol=clean_sym,
+            timeframe=tf,
+            png_bytes=png_bytes,
+            last_bar_utc=plot_idx[-1],
+            close_price=float(close_tail.iloc[-1]),
+            kalman_trend=float(trend_tail.iloc[-1]),
+            kalman_zscore=float(z_tail.iloc[-1]),
+            regime=regime_snap,
+        )
+
+    def run_cached_backtest(
+        self,
+        symbol: str,
+        timeframe: str = "1d",
+        exit_on_crash: bool = False,
+    ) -> BacktestCommandResult:
+        """Run causal A/B backtest on cached data and render equity PNG into memory."""
+        norm = normalize_symbols([symbol])
+        if not norm:
+            raise ValueError("Mã cổ phiếu không hợp lệ.")
+        clean_sym = norm[0]
+        tf = timeframe.strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        cfg = BacktestConfig(
+            target_symbol=clean_sym,
+            regime_symbol=self.config.regime_symbol,
+            timeframe=tf,
+            data_dir=self.config.data_dir,
+            file_format=self.config.file_format,
+            hmm_n_states=self.config.hmm_n_states,
+            hmm_vol_window=self.config.hmm_vol_window,
+            hmm_min_train_bars=self.config.hmm_min_train_bars,
+            hmm_retrain_interval=self.config.hmm_retrain_interval,
+            hmm_window_type=self.config.hmm_window_type,
+            hmm_rolling_window=self.config.hmm_rolling_window,
+            hmm_random_state=self.config.hmm_random_state,
+            kalman_process_var=self.config.kalman_process_var,
+            kalman_measurement_var=self.config.kalman_measurement_var,
+            kalman_zscore_window=self.config.kalman_zscore_window,
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+            exit_on_crash_regime=exit_on_crash,
+        )
+        ab_result = run_ab_comparison(cfg)
+        blocked_buys = _count_blocked_buys(ab_result)
+
+        with tempfile.TemporaryDirectory(prefix="radar-bt-") as tmp_dir:
+            chart_path = Path(tmp_dir) / f"backtest_{clean_sym}_{tf}.png"
+            with _MATPLOTLIB_LOCK:
+                plot_backtest_results(ab_result, output_path=chart_path, show=False)
+            png_bytes = chart_path.read_bytes()
+
+        return BacktestCommandResult(
+            ab_result=ab_result,
+            png_bytes=png_bytes,
+            blocked_buys=blocked_buys,
+        )
+
+
+class PortfolioService:
+    """Fetches read-only Alpaca Paper account equity and open positions."""
+
+    def fetch_paper_portfolio(self) -> PaperAccountSnapshot:
+        alpaca_cfg = load_alpaca_config_from_env()
+        trader = AlpacaPaperTrader(
+            alpaca_config=alpaca_cfg,
+            trading_config=PaperTradingConfig(enabled=False),
+        )
+        try:
+            return trader.get_account_snapshot(include_open_orders=True)
+        finally:
+            trader.close()
+
+
+class DryRunScanService:
+    """Runs an isolated one-off ``main.py scan --run-once --dry-run`` subprocess."""
+
+    def __init__(
+        self,
+        scanner_script: Path | None = None,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self.scanner_script = scanner_script or (_PROJECT_ROOT / "main.py")
+        self.secrets = tuple(secrets)
+
+    async def run_dry_scan(
+        self,
+        timeframe: str = "1h",
+        timeout_sec: float = 90.0,
+    ) -> tuple[int, str]:
+        if timeframe not in SUPPORTED_SCANNER_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported scanner timeframe '{timeframe}'. Expected {SUPPORTED_SCANNER_TIMEFRAMES}."
+            )
+        cmd = [
+            sys.executable,
+            str(self.scanner_script),
+            "scan",
+            "--run-once",
+            "--dry-run",
+            "--non-interactive",
+            "--no-file-log",
+            "--timeframe",
+            timeframe,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout_sec
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return 124, f"Dry-run scan quá thời gian chờ ({timeout_sec:.0f}s)."
+
+        raw_out = stdout_bytes.decode("utf-8", errors="replace").strip()
+        return int(proc.returncode or 0), redact_secrets(raw_out, self.secrets)

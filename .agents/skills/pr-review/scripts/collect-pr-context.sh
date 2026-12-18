@@ -111,12 +111,13 @@ while IFS= read -r file; do
     CHANGED_PY_FILES+="$file"$'\n'
   fi
   case "$file" in
-    data_loader.py) DATA_LOADER_CHANGED=1 ;;
-    backtest_engine.py) BACKTEST_CHANGED=1 ;;
-    signal_scanner.py) SCANNER_CHANGED=1 ;;
-    discord_bot.py) DISCORD_BOT_CHANGED=1 ;;
-    paper_trader.py) PAPER_TRADER_CHANGED=1 ;;
-    scanner_logging.py|analyze_logs.py) LOGGING_CHANGED=1 ;;
+    src/radar/data/*) DATA_LOADER_CHANGED=1 ;;
+    src/radar/quant/*|src/radar/backtest/*) BACKTEST_CHANGED=1 ;;
+    src/radar/scanner/*) SCANNER_CHANGED=1 ;;
+    src/radar/bot/*) DISCORD_BOT_CHANGED=1 ;;
+    src/radar/execution/*) PAPER_TRADER_CHANGED=1 ;;
+    src/radar/telemetry/*) LOGGING_CHANGED=1 ;;
+    main.py|src/radar/*.py) OTHER_PY_CHANGED=1 ;;
     tests/*) TESTS_CHANGED=1 ;;
     requirements.txt|.env.example|.gitignore|.agents/*|AGENTS.md|pyproject.toml|pytest.ini|README.md|deploy/*) INFRA_CHANGED=1 ;;
     *.py) OTHER_PY_CHANGED=1 ;;

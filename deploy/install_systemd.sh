@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Idempotent production installer for schwab-radar:
 # 1. Creates/updates .venv and installs requirements.txt
-# 2. Validates .env and runs signal_scanner.py --preflight
+# 2. Validates .env and runs main.py scan --preflight
 # 3. Installs and starts systemd service (user-level by default, or --system)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -148,7 +148,7 @@ fi
 
 if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
   echo "==> [4/5] Running preflight checks..."
-  PREFLIGHT_CMD=("${VENV_DIR}/bin/python" "${PROJECT_DIR}/signal_scanner.py" "--preflight" "--timeframe" "${TIMEFRAME}")
+  PREFLIGHT_CMD=("${VENV_DIR}/bin/python" "${PROJECT_DIR}/main.py" "scan" "--preflight" "--timeframe" "${TIMEFRAME}")
   if [[ -n "${PROVIDER}" ]]; then
     PREFLIGHT_CMD+=("--provider" "${PROVIDER}")
   fi
@@ -157,7 +157,7 @@ if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
   fi
   (cd "${PROJECT_DIR}" && "${PREFLIGHT_CMD[@]}")
   if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
-    (cd "${PROJECT_DIR}" && "${VENV_DIR}/bin/python" "${PROJECT_DIR}/discord_bot.py" "--preflight" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")
+    (cd "${PROJECT_DIR}" && "${VENV_DIR}/bin/python" "${PROJECT_DIR}/main.py" "bot" "--preflight" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")
   fi
 else
   echo "==> [4/5] Skipping preflight check (--skip-preflight)."
@@ -233,7 +233,7 @@ User=${target_user}}"
   fi
 }
 
-SCANNER_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/signal_scanner.py" "${SCANNER_ARGS[@]}")"
+SCANNER_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/main.py" "scan" "${SCANNER_ARGS[@]}")"
 install_systemd_unit \
   "${SERVICE_NAME}" \
   "Schwab Radar Market Scanner & Alpaca Paper Trader" \
@@ -243,7 +243,7 @@ install_systemd_unit \
 
 INSTALLED_UNITS=("${SERVICE_NAME}")
 if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
-  BOT_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/discord_bot.py" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")"
+  BOT_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/main.py" "bot" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")"
   install_systemd_unit \
     "${BOT_SERVICE_NAME}" \
     "Schwab Radar Discord Gateway Bot" \
