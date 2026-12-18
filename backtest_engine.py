@@ -228,12 +228,13 @@ def _gaussian_emission_log_probs(
             cov = covars[k]
             # Regularize diagonal slightly to guarantee positive-definiteness.
             cov_reg = cov + np.eye(n_dims) * 1e-9
-            sign, log_det = np.linalg.slogdet(cov_reg)
+            sign, log_det_raw = np.linalg.slogdet(cov_reg)
             if sign <= 0:
                 diag_var = np.maximum(np.diag(cov_reg), 1e-9)
                 log_det = float(np.sum(np.log(diag_var)))
                 quad = float(np.sum((diff**2) / diag_var))
             else:
+                log_det = float(log_det_raw)
                 solved = np.linalg.solve(cov_reg, diff)
                 quad = float(diff @ solved)
         log_probs[k] = const_term - 0.5 * (log_det + quad)
@@ -678,9 +679,11 @@ def run_backtest(
                 ret_pct = (fill_price / entry_price - 1.0) * 100.0
                 exit_reason = "kalman_exit" if z_exit else "hmm_crash_exit"
 
+                if entry_time is None:
+                    raise RuntimeError("Internal backtest error: missing entry_time for open position.")
                 trades.append(
                     TradeRecord(
-                        entry_time=entry_time,  # type: ignore[arg-type]
+                        entry_time=entry_time,
                         exit_time=ts_t,
                         entry_price=entry_price,
                         exit_price=fill_price,
@@ -1097,9 +1100,9 @@ def plot_backtest_results(
         mpatches.Patch(color=REGIME_COLORS[k], alpha=0.25, label=REGIME_LABELS[k])
         for k in (0, 1, 2)
     ]
-    handles, labels = ax_price.get_legend_handles_labels()
+    handles, _ = ax_price.get_legend_handles_labels()
     ax_price.legend(
-        handles=handles + regime_patches,
+        handles=[*handles, *regime_patches],
         loc="upper left",
         fontsize=8.5,
         ncol=2,

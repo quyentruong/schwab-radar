@@ -97,13 +97,14 @@ def _filter_by_et_date(
 def _resolve_audit_files(log_path: str | Path) -> list[Path]:
     """Resolve explicit JSONL file, directory, or monthly rotated ``*_YYYY-MM.jsonl`` files."""
     path = Path(log_path)
+    files: list[Path]
     if path.is_dir():
         files = sorted(path.glob("scanner_evaluations*.jsonl"))
         if not files:
             raise FileNotFoundError(f"No scanner_evaluations*.jsonl files found in directory: {path}")
         return files
 
-    files: list[Path] = []
+    files = []
     if path.exists():
         files.append(path)
     if path.parent.exists():

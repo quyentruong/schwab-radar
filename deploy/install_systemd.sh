@@ -17,6 +17,7 @@ ENABLE_PAPER_TRADE="false"
 ORDER_NOTIONAL="2000"
 CRASH_POLICY="profitable"
 SKIP_PREFLIGHT="false"
+SKIP_DISCORD_BOT="false"
 
 usage() {
   cat <<EOF
@@ -31,6 +32,7 @@ Options:
   --order-notional USD    Fixed dollar notional per BUY order [default: 2000]
   --crash-policy POLICY   Crash State 2 policy: profitable | all | none [default: profitable]
   --skip-preflight        Skip preflight API check before enabling service
+  --skip-discord-bot      Skip auto-installing schwab-radar-bot even if DISCORD_BOT_TOKEN is set
   -h, --help              Show this help
 EOF
 }
@@ -45,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --order-notional) ORDER_NOTIONAL="${2:?Missing value for --order-notional}"; shift 2 ;;
     --crash-policy) CRASH_POLICY="${2:?Missing value for --crash-policy}"; shift 2 ;;
     --skip-preflight) SKIP_PREFLIGHT="true"; shift ;;
+    --skip-discord-bot) SKIP_DISCORD_BOT="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -92,10 +95,21 @@ echo "    Using Python: ${PYTHON_BIN} ($("${PYTHON_BIN}" --version))"
 echo "==> [2/5] Setting up virtualenv & installing requirements..."
 VENV_DIR="${PROJECT_DIR}/.venv"
 if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+  if command -v uv >/dev/null 2>&1; then
+    uv venv "${VENV_DIR}" --python "${PYTHON_BIN}"
+  else
+    "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+  fi
 fi
-"${VENV_DIR}/bin/python" -m pip install --upgrade pip --quiet
-"${VENV_DIR}/bin/pip" install -r "${PROJECT_DIR}/requirements.txt" --quiet
+if "${VENV_DIR}/bin/python" -m pip --version >/dev/null 2>&1; then
+  "${VENV_DIR}/bin/python" -m pip install --upgrade pip --quiet
+  "${VENV_DIR}/bin/python" -m pip install -r "${PROJECT_DIR}/requirements.txt" --quiet
+elif command -v uv >/dev/null 2>&1; then
+  uv pip install --python "${VENV_DIR}/bin/python" -r "${PROJECT_DIR}/requirements.txt" --quiet
+else
+  echo "ERROR: Neither pip (in ${VENV_DIR}) nor uv is available to install requirements." >&2
+  exit 1
+fi
 
 echo "==> [3/5] Checking .env configuration..."
 ENV_FILE="${PROJECT_DIR}/.env"
@@ -114,6 +128,24 @@ if [[ "${ENABLE_PAPER_TRADE}" == "true" ]]; then
   SCANNER_ARGS+=("--enable-paper-trade" "--order-notional" "${ORDER_NOTIONAL}" "--crash-exit-policy" "${CRASH_POLICY}")
 fi
 
+BOT_SERVICE_NAME="${SERVICE_NAME}-bot"
+INSTALL_DISCORD_BOT="false"
+if [[ "${SKIP_DISCORD_BOT}" != "true" ]]; then
+  BOT_TOKEN_PRESENT="$("${VENV_DIR}/bin/python" -c '
+import sys
+from dotenv import dotenv_values
+val = (dotenv_values(sys.argv[1]).get("DISCORD_BOT_TOKEN") or "").strip()
+placeholders = {"", "your_bot_token_here", "your_discord_bot_token_here"}
+print("true" if val not in placeholders else "false")
+' "${ENV_FILE}")"
+  if [[ "${BOT_TOKEN_PRESENT}" == "true" ]]; then
+    INSTALL_DISCORD_BOT="true"
+    echo "    Detected DISCORD_BOT_TOKEN in .env -> will also install ${BOT_SERVICE_NAME}.service"
+  else
+    echo "    DISCORD_BOT_TOKEN not set -> skipping ${BOT_SERVICE_NAME}.service"
+  fi
+fi
+
 if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
   echo "==> [4/5] Running preflight checks..."
   PREFLIGHT_CMD=("${VENV_DIR}/bin/python" "${PROJECT_DIR}/signal_scanner.py" "--preflight" "--timeframe" "${TIMEFRAME}")
@@ -124,6 +156,9 @@ if [[ "${SKIP_PREFLIGHT}" != "true" ]]; then
     PREFLIGHT_CMD+=("--enable-paper-trade")
   fi
   (cd "${PROJECT_DIR}" && "${PREFLIGHT_CMD[@]}")
+  if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
+    (cd "${PROJECT_DIR}" && "${VENV_DIR}/bin/python" "${PROJECT_DIR}/discord_bot.py" "--preflight" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")
+  fi
 else
   echo "==> [4/5] Skipping preflight check (--skip-preflight)."
 fi
@@ -136,18 +171,24 @@ systemd_quote() {
   printf '"%s"' "${s}"
 }
 
-EXEC_PARTS=(
-  "$(systemd_quote "${VENV_DIR}/bin/python")"
-  "$(systemd_quote "${PROJECT_DIR}/signal_scanner.py")"
-)
-for arg in "${SCANNER_ARGS[@]}"; do
-  EXEC_PARTS+=("$(systemd_quote "${arg}")")
-done
-EXEC_CMD="${EXEC_PARTS[*]}"
+build_exec_cmd() {
+  local parts=()
+  for item in "$@"; do
+    parts+=("$(systemd_quote "${item}")")
+  done
+  printf '%s' "${parts[*]}"
+}
 
-UNIT_CONTENT="[Unit]
-Description=Schwab Radar Market Scanner & Alpaca Paper Trader
-After=network-online.target
+install_systemd_unit() {
+  local unit_name="$1"
+  local description="$2"
+  local after_units="$3"
+  local restart_sec="$4"
+  local exec_cmd="$5"
+
+  local unit_content="[Unit]
+Description=${description}
+After=${after_units}
 Wants=network-online.target
 
 [Service]
@@ -155,9 +196,9 @@ Type=simple
 WorkingDirectory=${PROJECT_DIR}
 EnvironmentFile=${ENV_FILE}
 Environment=PYTHONUNBUFFERED=1
-ExecStart=${EXEC_CMD}
+ExecStart=${exec_cmd}
 Restart=on-failure
-RestartSec=30
+RestartSec=${restart_sec}
 TimeoutStopSec=30
 KillSignal=SIGTERM
 
@@ -165,35 +206,66 @@ KillSignal=SIGTERM
 WantedBy=default.target
 "
 
-if [[ "${MODE}" == "system" ]]; then
-  if [[ "${EUID}" -ne 0 ]]; then
-    echo "ERROR: --system requires root privileges (run with sudo)." >&2
-    exit 1
+  if [[ "${MODE}" == "system" ]]; then
+    if [[ "${EUID}" -ne 0 ]]; then
+      echo "ERROR: --system requires root privileges (run with sudo)." >&2
+      exit 1
+    fi
+    local target_user="${SUDO_USER:-$(whoami)}"
+    local unit_path="/etc/systemd/system/${unit_name}.service"
+    local sys_content="${unit_content/WantedBy=default.target/WantedBy=multi-user.target}"
+    sys_content="${sys_content/\[Service\]/[Service]
+User=${target_user}}"
+    printf "%s" "${sys_content}" > "${unit_path}"
+    systemctl daemon-reload
+    systemctl enable "${unit_name}.service"
+    systemctl restart "${unit_name}.service"
+    echo "Installed & restarted: ${unit_path}"
+  else
+    local unit_dir="${HOME}/.config/systemd/user"
+    mkdir -p "${unit_dir}"
+    local unit_path="${unit_dir}/${unit_name}.service"
+    printf "%s" "${unit_content}" > "${unit_path}"
+    systemctl --user daemon-reload
+    systemctl --user enable "${unit_name}.service"
+    systemctl --user restart "${unit_name}.service"
+    echo "Installed & restarted: ${unit_path}"
   fi
-  TARGET_USER="${SUDO_USER:-$(whoami)}"
-  UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
-  SYSTEM_UNIT_CONTENT="${UNIT_CONTENT/WantedBy=default.target/WantedBy=multi-user.target}"
-  SYSTEM_UNIT_CONTENT="${SYSTEM_UNIT_CONTENT/\[Service\]/[Service]
-User=${TARGET_USER}}"
-  printf "%s" "${SYSTEM_UNIT_CONTENT}" > "${UNIT_PATH}"
-  systemctl daemon-reload
-  systemctl enable "${SERVICE_NAME}.service"
-  systemctl restart "${SERVICE_NAME}.service"
-  echo "Installed & restarted: ${UNIT_PATH}"
-  echo "Check status: sudo systemctl status ${SERVICE_NAME}"
+}
+
+SCANNER_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/signal_scanner.py" "${SCANNER_ARGS[@]}")"
+install_systemd_unit \
+  "${SERVICE_NAME}" \
+  "Schwab Radar Market Scanner & Alpaca Paper Trader" \
+  "network-online.target" \
+  "30" \
+  "${SCANNER_EXEC_CMD}"
+
+INSTALLED_UNITS=("${SERVICE_NAME}")
+if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
+  BOT_EXEC_CMD="$(build_exec_cmd "${VENV_DIR}/bin/python" "${PROJECT_DIR}/discord_bot.py" "--service-name" "${SERVICE_NAME}" "--systemd-mode" "${MODE}" "--timeframe" "${TIMEFRAME}")"
+  install_systemd_unit \
+    "${BOT_SERVICE_NAME}" \
+    "Schwab Radar Discord Gateway Bot" \
+    "network-online.target ${SERVICE_NAME}.service" \
+    "15" \
+    "${BOT_EXEC_CMD}"
+  INSTALLED_UNITS+=("${BOT_SERVICE_NAME}")
+fi
+
+if [[ "${MODE}" == "system" ]]; then
+  echo "Check status: sudo systemctl status ${INSTALLED_UNITS[*]}"
   echo "Tail logs:    sudo journalctl -u ${SERVICE_NAME} -f"
+  if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
+    echo "Bot logs:     sudo journalctl -u ${BOT_SERVICE_NAME} -f"
+  fi
 else
-  UNIT_DIR="${HOME}/.config/systemd/user"
-  mkdir -p "${UNIT_DIR}"
-  UNIT_PATH="${UNIT_DIR}/${SERVICE_NAME}.service"
-  printf "%s" "${UNIT_CONTENT}" > "${UNIT_PATH}"
-  systemctl --user daemon-reload
-  systemctl --user enable "${SERVICE_NAME}.service"
-  systemctl --user restart "${SERVICE_NAME}.service"
   if command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$(whoami)" >/dev/null 2>&1 || true
   fi
-  echo "Installed & restarted: ${UNIT_PATH}"
-  echo "Check status: systemctl --user status ${SERVICE_NAME}"
+  echo "Check status: systemctl --user status ${INSTALLED_UNITS[*]}"
   echo "Tail logs:    journalctl --user -u ${SERVICE_NAME} -f"
+  if [[ "${INSTALL_DISCORD_BOT}" == "true" ]]; then
+    echo "Bot logs:     journalctl --user -u ${BOT_SERVICE_NAME} -f"
+  fi
 fi

@@ -147,8 +147,8 @@ def test_load_summarize_near_miss_and_compare(tmp_path: Path) -> None:
 
     near_df = al.find_near_misses(eval_df, margin=0.3)
     assert len(near_df) == 1
-    assert near_df.loc[0, "symbol"] == "QQQI"
-    assert abs(near_df.loc[0, "gap_to_entry"] - 0.15) < 1e-9
+    assert near_df.iloc[0]["symbol"] == "QQQI"
+    assert abs(near_df.iloc[0]["gap_to_entry"] - 0.15) < 1e-9
 
     fresh_df = al.summarize_data_freshness(eval_df)
     assert set(fresh_df["symbol"]) == {"QQQI", "QNDX"}
@@ -236,7 +236,7 @@ def test_evaluate_forward_outcomes_uses_strictly_future_bars(tmp_path: Path) -> 
         horizons=(1,),
     )
     assert len(detail_str) == 1
-    assert abs(detail_str.loc[0, "fwd_ret_1b_pct"] - 2.0) < 1e-9
+    assert abs(detail_str.iloc[0]["fwd_ret_1b_pct"] - 2.0) < 1e-9
 
 
 def test_load_audit_events_handles_null_booleans_malformed_lines_and_dedup_compare(

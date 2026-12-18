@@ -508,18 +508,16 @@ class MarketDataStore:
         new_df: pd.DataFrame | None,
     ) -> pd.DataFrame:
         """Merge existing and newly downloaded OHLCV data, keeping latest candles."""
-        has_existing = existing_df is not None and not existing_df.empty
-        has_new = new_df is not None and not new_df.empty
-
-        if not has_existing and not has_new:
+        if (existing_df is None or existing_df.empty) and (new_df is None or new_df.empty):
             return _empty_ohlcv_df()
-        if not has_existing:
-            return _normalize_ohlcv_df(new_df)  # type: ignore[arg-type]
-        if not has_new:
-            return _normalize_ohlcv_df(existing_df)  # type: ignore[arg-type]
+        if existing_df is None or existing_df.empty:
+            assert new_df is not None
+            return _normalize_ohlcv_df(new_df)
+        if new_df is None or new_df.empty:
+            return _normalize_ohlcv_df(existing_df)
 
         combined = pd.concat(
-            [_normalize_ohlcv_df(existing_df), _normalize_ohlcv_df(new_df)]  # type: ignore[arg-type]
+            [_normalize_ohlcv_df(existing_df), _normalize_ohlcv_df(new_df)]
         )
         return _normalize_ohlcv_df(combined)
 

@@ -40,7 +40,6 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
@@ -52,7 +51,6 @@ from backtest_engine import (
     resolve_hmm_min_train_bars,
 )
 from data_loader import (
-    AlpacaDataLoader,
     AuthenticationError,
     ConfigurationError,
     DEFAULT_DATA_DIR,
@@ -61,7 +59,6 @@ from data_loader import (
     MarketSession,
     NetworkConnectionError,
     SUPPORTED_PROVIDERS,
-    SchwabDataLoader,
     TIMEZONE_ET,
     create_data_loader,
     get_refresh_token_remaining,
@@ -459,7 +456,23 @@ class AlertCooldownManager:
             raise ValueError("cooldown_hours must be non-negative.")
         self.cooldown = timedelta(hours=cooldown_hours)
         self.state_path = Path(state_path)
+        self._state_stamp: tuple[int, int] | None = self._read_state_stamp()
         self._last_sent: dict[str, datetime] = self._load_state()
+
+    def _read_state_stamp(self) -> tuple[int, int] | None:
+        try:
+            st = self.state_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _sync_from_disk(self) -> None:
+        """Reload cooldown state when another process (e.g. discord_bot) updates the JSON file."""
+        current_stamp = self._read_state_stamp()
+        if current_stamp == self._state_stamp:
+            return
+        self._state_stamp = current_stamp
+        self._last_sent = self._load_state() if current_stamp is not None else {}
 
     @staticmethod
     def _make_key(symbol: str, signal_type: str) -> str:
@@ -503,6 +516,7 @@ class AlertCooldownManager:
         try:
             tmp_path.write_text(json.dumps(pruned, indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp_path, self.state_path)
+            self._state_stamp = self._read_state_stamp()
         finally:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
@@ -516,6 +530,7 @@ class AlertCooldownManager:
         """Return True if no alert of ``signal_type`` for ``symbol`` fired within cooldown."""
         if self.cooldown.total_seconds() == 0:
             return True
+        self._sync_from_disk()
         ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         key = self._make_key(symbol, signal_type)
         last_ts = self._last_sent.get(key)
@@ -530,6 +545,7 @@ class AlertCooldownManager:
         now_utc: datetime | None = None,
     ) -> timedelta:
         """Return remaining cooldown duration (``timedelta(0)`` if ready)."""
+        self._sync_from_disk()
         ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         key = self._make_key(symbol, signal_type)
         last_ts = self._last_sent.get(key)
@@ -545,10 +561,56 @@ class AlertCooldownManager:
         now_utc: datetime | None = None,
     ) -> None:
         """Record an emitted alert timestamp and persist atomically to disk."""
+        self._sync_from_disk()
         ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         key = self._make_key(symbol, signal_type)
         self._last_sent[key] = ref
         self._save_state(ref)
+
+    def list_active(
+        self,
+        now_utc: datetime | None = None,
+    ) -> list[tuple[str, str, timedelta]]:
+        """Return active ``(symbol, signal_type, remaining)`` cooldown entries."""
+        if self.cooldown.total_seconds() == 0:
+            return []
+        self._sync_from_disk()
+        ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        active: list[tuple[str, str, timedelta]] = []
+        for key, last_ts in sorted(self._last_sent.items()):
+            remaining = self.cooldown - (ref - last_ts)
+            if remaining.total_seconds() > 0:
+                symbol, _, signal_type = key.partition(":")
+                active.append((symbol, signal_type or "BUY", remaining))
+        return active
+
+    def clear_cooldown(
+        self,
+        symbol: str | None = None,
+        signal_type: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Clear matching cooldown entries (all if ``symbol`` is None) and persist atomically."""
+        self._sync_from_disk()
+        ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        target_sym = symbol.strip().upper() if symbol is not None and symbol.strip() else None
+        target_sig = (
+            signal_type.strip().upper()
+            if signal_type is not None and signal_type.strip()
+            else None
+        )
+        removed = 0
+        for key in list(self._last_sent.keys()):
+            sym_part, _, sig_part = key.partition(":")
+            if target_sym is not None and sym_part != target_sym:
+                continue
+            if target_sig is not None and sig_part != target_sig:
+                continue
+            del self._last_sent[key]
+            removed += 1
+        if removed > 0:
+            self._save_state(ref)
+        return removed
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +986,60 @@ class DiscordNotifier:
 # ---------------------------------------------------------------------------
 
 
+def evaluate_causal_regime(
+    spy_df: pd.DataFrame,
+    *,
+    regime_symbol: str = "SPY",
+    n_states: int = 3,
+    vol_window: int = 20,
+    min_train_bars: int = 252,
+    retrain_interval: int = 21,
+    window_type: str = "expanding",
+    rolling_window: int = 504,
+    random_state: int = 42,
+) -> tuple[RegimeSnapshot, pd.DataFrame]:
+    """Run Tier 1 causal HMM on closed regime bars and return ``(snapshot, hmm_out)``."""
+    if spy_df is None or spy_df.empty:
+        raise ValueError(f"Empty OHLCV history for regime symbol '{regime_symbol}'.")
+
+    resolved_min_train = resolve_hmm_min_train_bars(
+        requested_min_train=min_train_bars,
+        total_bars=len(spy_df),
+        vol_window=vol_window,
+        min_eval_bars=1,
+    )
+    hmm_filter = HMMRegimeFilter(
+        n_states=n_states,
+        vol_window=vol_window,
+        min_train_bars=resolved_min_train,
+        retrain_interval=retrain_interval,
+        window_type=window_type,
+        rolling_window=rolling_window,
+        random_state=random_state,
+    )
+    hmm_out = hmm_filter.transform_causal(spy_df["close"])
+
+    valid_out = hmm_out[hmm_out["regime"] >= 0]
+    if valid_out.empty:
+        raise ValueError("HMM produced no valid regime states after warm-up.")
+
+    last_row = valid_out.iloc[-1]
+    last_ts = valid_out.index[-1]
+    regime = int(last_row["regime"])
+    label = REGIME_LABELS.get(regime, f"State {regime}")
+
+    snapshot = RegimeSnapshot(
+        symbol=regime_symbol,
+        bar_timestamp=last_ts,
+        regime=regime,
+        label=label,
+        prob_calm=float(last_row["prob_calm"]),
+        prob_noisy=float(last_row["prob_noisy"]),
+        prob_crash=float(last_row["prob_crash"]),
+    )
+    return snapshot, hmm_out
+
+
 class SignalScanner:
     """Coordinates live market data updates, 2-tier signal evaluation, Discord alerts, and optional paper trading."""
 
@@ -960,44 +1076,18 @@ class SignalScanner:
 
     def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
         """Run Tier 1 causal HMM on closed ``SPY`` bars and return latest regime snapshot."""
-        if spy_df is None or spy_df.empty:
-            raise ValueError(f"Empty OHLCV history for regime symbol '{self.config.regime_symbol}'.")
-
-        resolved_min_train = resolve_hmm_min_train_bars(
-            requested_min_train=self.config.hmm_min_train_bars,
-            total_bars=len(spy_df),
-            vol_window=self.config.hmm_vol_window,
-            min_eval_bars=1,
-        )
-        hmm_filter = HMMRegimeFilter(
+        snapshot, _ = evaluate_causal_regime(
+            spy_df,
+            regime_symbol=self.config.regime_symbol,
             n_states=self.config.hmm_n_states,
             vol_window=self.config.hmm_vol_window,
-            min_train_bars=resolved_min_train,
+            min_train_bars=self.config.hmm_min_train_bars,
             retrain_interval=self.config.hmm_retrain_interval,
             window_type=self.config.hmm_window_type,
             rolling_window=self.config.hmm_rolling_window,
             random_state=self.config.hmm_random_state,
         )
-        hmm_out = hmm_filter.transform_causal(spy_df["close"])
-
-        valid_out = hmm_out[hmm_out["regime"] >= 0]
-        if valid_out.empty:
-            raise ValueError("HMM produced no valid regime states after warm-up.")
-
-        last_row = valid_out.iloc[-1]
-        last_ts = valid_out.index[-1]
-        regime = int(last_row["regime"])
-        label = REGIME_LABELS.get(regime, f"State {regime}")
-
-        return RegimeSnapshot(
-            symbol=self.config.regime_symbol,
-            bar_timestamp=last_ts,
-            regime=regime,
-            label=label,
-            prob_calm=float(last_row["prob_calm"]),
-            prob_noisy=float(last_row["prob_noisy"]),
-            prob_crash=float(last_row["prob_crash"]),
-        )
+        return snapshot
 
     def _evaluate_symbol_detail(
         self,
@@ -1722,7 +1812,7 @@ class SignalScanner:
         if watchlist_size > AUTO_INFO_WATCHLIST_THRESHOLD:
             ranked = sorted(
                 (r for r in evaluations if r.kalman_zscore is not None),
-                key=lambda r: float(r.kalman_zscore),  # type: ignore[arg-type]
+                key=lambda r: r.kalman_zscore if r.kalman_zscore is not None else float("inf"),
             )[:3]
             if ranked:
                 lowest_summary = ", ".join(f"{r.symbol}={r.kalman_zscore:.2f}" for r in ranked)
@@ -2113,7 +2203,14 @@ def _acquire_instance_lock(lock_path: Path) -> Iterator[None]:
 
 def _collect_env_secrets(extra: Sequence[str] = ()) -> tuple[str, ...]:
     secrets = list(extra)
-    for var_name in ("APP_KEY", "APP_SECRET", "ALPACA_API_KEY", "ALPACA_API_SECRET", "DISCORD_WEBHOOK_URL"):
+    for var_name in (
+        "APP_KEY",
+        "APP_SECRET",
+        "ALPACA_API_KEY",
+        "ALPACA_API_SECRET",
+        "DISCORD_WEBHOOK_URL",
+        "DISCORD_BOT_TOKEN",
+    ):
         val = (os.getenv(var_name) or "").strip()
         if val:
             secrets.append(val)
@@ -2460,6 +2557,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     data_dir = Path(args.data_dir)
     store = MarketDataStore(data_dir=data_dir, file_format=args.format)
     webhook_url = ""
+    provider = "schwab"
     loader: Any = None
     paper_trader: AlpacaPaperTrader | None = None
 

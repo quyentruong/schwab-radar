@@ -14,7 +14,7 @@ import requests
 import data_loader as dl
 
 
-def _make_response(status_code: int = 200, json_data: dict | None = None, text: str = "", headers: dict | None = None) -> MagicMock:
+def _make_response(status_code: int = 200, json_data: object = None, text: str = "", headers: dict | None = None) -> MagicMock:
     resp = MagicMock()
     resp.status_code = status_code
     resp.text = text

@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-import pytest
 
 import scanner_logging as sl
 
@@ -114,7 +113,7 @@ def test_jsonl_audit_writer_handles_nan_and_io_errors(tmp_path: Path) -> None:
     assert df.loc[0, "decision"] == sl.DECISION_BUY_SENT
     assert pd.isna(df.loc[0, "live_price"])
     assert pd.isna(df.loc[0, "daily_change_pct"])
-    assert "<redacted-webhook-url>" in df.loc[0, "error_message"]
+    assert "<redacted-webhook-url>" in str(df.iloc[0]["error_message"])
 
     # Pointing writer at a directory path should fail gracefully without raising.
     bad_dir = tmp_path / "is_a_dir"

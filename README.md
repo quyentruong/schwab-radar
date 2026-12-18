@@ -16,6 +16,7 @@ schwab-radar/
 ├── backtest_engine.py    # Mô hình HMM + Kalman nhân quả, mô phỏng A/B backtest & vẽ biểu đồ
 ├── paper_trader.py       # Alpaca Paper Auto-Trading (chỉ kết nối paper-api.alpaca.markets)
 ├── signal_scanner.py     # Live scanner theo giờ ET (heartbeat 09:25 ET + đóng nến) -> Discord & Paper Trade
+├── discord_bot.py        # Discord Gateway Bot (2-way Slash Commands: /status, /logs, /radar, /chart, ...)
 ├── scanner_logging.py    # Logging xoay vòng hàng ngày + structured JSONL audit telemetry theo tháng
 ├── analyze_logs.py       # CLI phân tích log đánh giá chiến lược, near-miss & forward return
 ├── deploy/               # Script cài đặt .venv + systemd tự động (install_systemd.sh)
@@ -70,6 +71,13 @@ SCHWAB_NON_INTERACTIVE=true
 
 # Discord Webhook for live signal & heartbeat alerts
 DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/your_webhook_id/your_webhook_token
+
+# Discord Gateway Bot (tùy chọn - cài song song bởi install_systemd.sh nếu có DISCORD_BOT_TOKEN)
+DISCORD_BOT_TOKEN=
+DISCORD_ALLOWED_USER_IDS=
+DISCORD_GUILD_ID=
+DISCORD_ALLOWED_CHANNEL_IDS=
+DISCORD_BOT_EPHEMERAL=auto
 
 # Default watchlist symbols (comma-separated, fallback: SPY,QQQ,NVDA,AAPL,MSFT)
 DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
@@ -181,18 +189,45 @@ Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự độn
 ```
 
 #### 3.3. Cài đặt tự động với `systemd` (Production 24/7)
-Script `deploy/install_systemd.sh` tự động tạo `.venv`, cài `requirements.txt`, chạy `--preflight` và bật `systemd` service:
+Script `deploy/install_systemd.sh` tự động tạo `.venv`, cài `requirements.txt`, chạy `--preflight` và bật `systemd` service (`schwab-radar.service`). Nếu `.env` có cấu hình `DISCORD_BOT_TOKEN`, script sẽ **tự động** cài thêm `schwab-radar-bot.service` chạy song song (có thể bỏ qua bằng `--skip-discord-bot`):
 
 ```bash
 # Cài user-level service (không cần sudo) kèm Paper Auto-Trading
 bash deploy/install_systemd.sh --user --timeframe 1h --provider alpaca --enable-paper-trade --order-notional 2000
 
 # Xem trạng thái & log realtime
-systemctl --user status schwab-radar
+systemctl --user status schwab-radar schwab-radar-bot
 journalctl --user -u schwab-radar -f
 ```
 
 *(Để cài system-wide service cho toàn máy chủ, thay `--user` bằng `sudo bash deploy/install_systemd.sh --system ...`.)*
+
+#### 3.4. Discord Gateway Bot (`discord_bot.py` — 2-way Slash Commands)
+Chạy độc lập với vòng lặp `sleep` của scanner để trả lời lệnh từ Discord 24/7:
+1. Tạo Application & Bot trên [Discord Developer Portal](https://discord.com/developers/applications) → copy token vào `DISCORD_BOT_TOKEN`.
+2. Mời bot vào server qua **OAuth2 → URL Generator** (scopes: `bot`, `applications.commands`; quyền: `Send Messages`, `Embed Links`, `Attach Files`).
+3. Bật Developer Mode trong Discord → copy User ID vào `DISCORD_ALLOWED_USER_IDS` (bắt buộc) và tùy chọn Server ID vào `DISCORD_GUILD_ID` để sync Slash Command tức thì.
+
+```bash
+# Kiểm tra cấu hình bot không mở kết nối
+.venv/bin/python discord_bot.py --preflight
+
+# Chạy bot thủ công
+.venv/bin/python discord_bot.py --service-name schwab-radar --systemd-mode user --timeframe 1h
+```
+
+Danh sách Slash Commands hỗ trợ:
+| Command | Mô tả |
+| --- | --- |
+| `/status` | Trạng thái `schwab-radar.service`, uptime, audit cuối và cooldown đang bật |
+| `/logs` | Xem `1–100` dòng log gần nhất (`journal` hoặc `file`, lọc `all`/`error`/`signal`), tự đính kèm `.txt` nếu dài |
+| `/radar` | Bảng xếp hạng Kalman Z-score của watchlist và SPY HMM Regime từ cache |
+| `/chart` | Vẽ biểu đồ giá, đường Kalman Trend, Z-score và vùng nền HMM Regime (PNG) |
+| `/backtest` | Chạy A/B backtest trên cache và gửi bảng metrics + ảnh PNG |
+| `/portfolio` | Xem số dư, vị thế mở và lệnh chờ tài khoản Alpaca Paper (chỉ đọc) |
+| `/cooldowns` | Xem hoặc xóa khóa chống spam 4h trong `data/alert_cooldowns.json` |
+| `/scan-now` | Chạy thử 1 vòng `signal_scanner.py --run-once --dry-run` ngay lập tức |
+| `/restart` | Restart `schwab-radar.service` (có nút xác nhận Confirm / Cancel) |
 
 Ví dụ chạy khung `15m` cho watchlist tùy chỉnh và bật cảnh báo thoát lệnh:
 

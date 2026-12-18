@@ -18,7 +18,7 @@ import signal_scanner as ss
 
 def _make_response(
     status_code: int = 200,
-    json_data: dict | None = None,
+    json_data: object = None,
     text: str = "",
 ) -> MagicMock:
     resp = MagicMock()
@@ -174,7 +174,9 @@ def test_data_loader_supports_15m_rth_bars(tmp_path: Path) -> None:
 
     saved = store.save("SPY", "15m", df)
     assert saved.name == "SPY_15m.parquet"
-    assert len(store.load("SPY", "15m")) == 2
+    loaded = store.load("SPY", "15m")
+    assert loaded is not None
+    assert len(loaded) == 2
 
 
 # ---------------------------------------------------------------------------
