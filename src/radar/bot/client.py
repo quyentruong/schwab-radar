@@ -35,6 +35,7 @@ from radar.bot.embeds import (
     build_autodelete_sweep_embed,
     build_backtest_embed,
     build_language_embed,
+    build_multi_backtest_embed,
     build_portfolio_embed,
     build_radar_embed,
     build_status_embed,
@@ -50,7 +51,7 @@ from radar.bot.services import (
     WatchlistService,
 )
 from radar.bot.translator import RadarCommandTranslator
-from radar.data import TIMEZONE_ET
+from radar.data import TIMEZONE_ET, parse_symbol_tokens
 from radar.i18n import (
     LanguageState,
     LanguageStore,
@@ -526,7 +527,7 @@ class SchwabRadarBot(discord.Client):
         )
         async def backtest_cmd(
             interaction: discord.Interaction,
-            symbol: str,
+            symbol: str | None = None,
             timeframe: str = "1d",
             exit_on_crash: bool = False,
             regime_symbol: str | None = None,
@@ -558,9 +559,43 @@ class SchwabRadarBot(discord.Client):
                 entry_z=entry_z,
                 exit_z=exit_z,
             )
+            single_symbol: str | None = None
+            if symbol is not None and symbol.strip():
+                valid_syms, invalid_syms = parse_symbol_tokens(symbol)
+                if invalid_syms:
+                    raise ValueError(
+                        t("bot.err.invalid_symbol", lang=lang)
+                        + f" ({', '.join(invalid_syms)})"
+                    )
+                if not valid_syms:
+                    raise ValueError(t("bot.err.invalid_symbol", lang=lang))
+                if len(valid_syms) == 1:
+                    single_symbol = valid_syms[0]
+
+            if single_symbol is not None:
+                async with self.heavy_semaphore:
+                    bt_res = await asyncio.to_thread(
+                        self.quant_service.run_cached_backtest,
+                        single_symbol,
+                        timeframe,
+                        exit_on_crash,
+                        slippage_bps=slippage_bps,
+                        overrides=overrides,
+                        lang=lang,
+                    )
+                cfg = bt_res.ab_result.config
+                filename = f"backtest_{cfg.target_symbol}_{cfg.timeframe}.png"
+                embed = build_backtest_embed(bt_res, lang=lang)
+                embed.set_image(url=f"attachment://{filename}")
+                file_obj = discord.File(io.BytesIO(bt_res.png_bytes), filename=filename)
+                await interaction.followup.send(
+                    embed=embed, file=file_obj, ephemeral=ephemeral
+                )
+                return
+
             async with self.heavy_semaphore:
-                bt_res = await asyncio.to_thread(
-                    self.quant_service.run_cached_backtest,
+                multi_res = await asyncio.to_thread(
+                    self.quant_service.run_cached_multi_backtest,
                     symbol,
                     timeframe,
                     exit_on_crash,
@@ -568,14 +603,8 @@ class SchwabRadarBot(discord.Client):
                     overrides=overrides,
                     lang=lang,
                 )
-            cfg = bt_res.ab_result.config
-            filename = f"backtest_{cfg.target_symbol}_{cfg.timeframe}.png"
-            embed = build_backtest_embed(bt_res, lang=lang)
-            embed.set_image(url=f"attachment://{filename}")
-            file_obj = discord.File(io.BytesIO(bt_res.png_bytes), filename=filename)
-            await interaction.followup.send(
-                embed=embed, file=file_obj, ephemeral=ephemeral
-            )
+            embed = build_multi_backtest_embed(multi_res, lang=lang)
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
 
         @self.tree.command(
             name="portfolio",

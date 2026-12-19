@@ -1628,3 +1628,114 @@ def test_quant_auto_regime_radar_chart_backtest_and_watchlist_override(
     assert clear_res.mapping.source == "builtin"
     assert quant_svc.render_symbol_chart("NVDA", timeframe="1d").regime.symbol == "XLK"
 
+
+def test_quant_multi_backtest_and_embed(tmp_path: Path) -> None:
+    frames = _build_synthetic_frames()
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    store.save("SPY", "1d", frames["SPY"])
+    store.save("XLK", "1d", frames["SPY"])
+    store.save("XLF", "1d", frames["SPY"])
+    store.save("NVDA", "1d", frames["NVDA"])
+    store.save("FIS", "1d", frames["AAPL"])
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        regime_mode="auto",
+        regime_symbol="SPY",
+        watchlist=("NVDA", "FIS"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        auto_fetch_missing_cache=False,
+    )
+    quant_svc = db.QuantRadarService(cfg)
+
+    # Comma-separated symbols with one missing cache entry (fixed SPY to stay offline).
+    multi = quant_svc.run_cached_multi_backtest(
+        "NVDA, FIS, MISS",
+        timeframe="1d",
+        exit_on_crash=True,
+        overrides=db.QuantOverrides(regime_symbol="SPY"),
+    )
+    assert [r.config.target_symbol for r in multi.results] == ["NVDA", "FIS"]
+    assert all(r.config.regime_symbol == "SPY" for r in multi.results)
+    assert [sym for sym, _ in multi.failed_symbols] == ["MISS"]
+
+    embed = db.build_multi_backtest_embed(multi)
+    assert "2 symbols" in (embed.title or "")
+    table_val = embed.fields[0].value or ""
+    assert "NVDA" in table_val
+    assert "FIS" in table_val
+    assert "AVG" in table_val
+    assert any("MISS" in (f.value or "") for f in embed.fields)
+
+    # Omitting symbols runs active watchlist with auto sector regime mapping.
+    wl_multi = quant_svc.run_cached_multi_backtest(None, timeframe="1d")
+    assert wl_multi.regime_label == "auto"
+    regime_by_sym = {r.config.target_symbol: r.config.regime_symbol for r in wl_multi.results}
+    assert regime_by_sym == {"NVDA": "XLK", "FIS": "XLF"}
+
+    # All-failed batch shows red alert embed and empty message.
+    empty_res = db.MultiBacktestCommandResult(
+        results=(),
+        failed_symbols=(("MISS", "missing cache"),),
+        timeframe="1d",
+        requested_symbols=("MISS",),
+        regime_label="SPY",
+        window_type="expanding",
+        rolling_window=504,
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        slippage_bps=5.0,
+        exit_on_crash=False,
+    )
+    from radar.scanner import DISCORD_COLOR_ALERT_RED
+
+    empty_embed = db.build_multi_backtest_embed(empty_res)
+    assert empty_embed.color is not None and empty_embed.color.value == DISCORD_COLOR_ALERT_RED
+    assert "No symbols succeeded" in (empty_embed.fields[0].value or "")
+
+    # Large 22-symbol batch truncates cleanly on row boundaries and preserves AVG row.
+    import radar.backtest as be
+
+    many_results: list[be.ABComparisonResult] = []
+    base_res = multi.results[0]
+    for i in range(22):
+        sym_cfg = be.BacktestConfig(
+            target_symbol=f"S{i:02d}", regime_symbol="SPY", timeframe="1d"
+        )
+        many_results.append(
+            be.ABComparisonResult(
+                config=sym_cfg,
+                aligned_df=base_res.aligned_df,
+                eval_start_idx=base_res.eval_start_idx,
+                scenario_a=base_res.scenario_a,
+                scenario_b=base_res.scenario_b,
+                buy_and_hold=base_res.buy_and_hold,
+            )
+        )
+    large_res = db.MultiBacktestCommandResult(
+        results=tuple(many_results),
+        failed_symbols=(),
+        timeframe="1d",
+        requested_symbols=tuple(r.config.target_symbol for r in many_results),
+        regime_label="SPY",
+        window_type="expanding",
+        rolling_window=504,
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        slippage_bps=5.0,
+        exit_on_crash=False,
+    )
+    large_embed = db.build_multi_backtest_embed(large_res)
+    large_table = large_embed.fields[0].value or ""
+    assert len(large_table) <= 1024
+    assert "more)" in large_table
+    assert "AVG" in large_table
+
+
+

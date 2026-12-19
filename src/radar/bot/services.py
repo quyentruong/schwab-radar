@@ -137,6 +137,24 @@ class BacktestCommandResult:
 
 
 @dataclass(frozen=True)
+class MultiBacktestCommandResult:
+    """Aggregated summary results for multi-symbol ``/backtest`` runs."""
+
+    results: tuple[ABComparisonResult, ...]
+    failed_symbols: tuple[tuple[str, str], ...]
+    timeframe: str
+    requested_symbols: tuple[str, ...]
+    regime_label: str
+    window_type: str
+    rolling_window: int
+    entry_zscore: float
+    exit_zscore: float
+    slippage_bps: float
+    exit_on_crash: bool
+    blocked_by_symbol: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class WatchlistStatusSnapshot:
     """Effective watchlist, overlay delta vs ``.env``, and cache readiness snapshot."""
 
@@ -1193,6 +1211,136 @@ class QuantRadarService:
             ab_result=ab_result,
             png_bytes=png_bytes,
             blocked_buys=blocked_buys,
+        )
+
+    def run_cached_multi_backtest(
+        self,
+        symbols: str | None = None,
+        timeframe: str = "1d",
+        exit_on_crash: bool = False,
+        *,
+        slippage_bps: float | None = None,
+        overrides: QuantOverrides | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> MultiBacktestCommandResult:
+        """Run causal A/B backtest across multiple symbols (or active watchlist) without PNG charts."""
+        clean_lang = normalize_language(lang)
+        tf = timeframe.strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        effective_slippage_bps = 5.0 if slippage_bps is None else float(slippage_bps)
+        if not math.isfinite(effective_slippage_bps) or effective_slippage_bps < 0:
+            raise ValueError(
+                f"slippage_bps ({effective_slippage_bps}) must be finite and >= 0."
+            )
+
+        if symbols is not None and symbols.strip():
+            valid_syms, invalid_syms = parse_symbol_tokens(symbols)
+            if invalid_syms:
+                raise ValueError(
+                    t("bot.err.invalid_symbol", lang=clean_lang)
+                    + f" ({', '.join(invalid_syms)})"
+                )
+            if not valid_syms:
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
+            target_symbols = valid_syms
+        else:
+            target_symbols = self._get_active_watchlist()
+
+        params = ResolvedQuantParams.from_config(self.config, overrides)
+        has_explicit_regime = (
+            overrides is not None and overrides.regime_symbol is not None
+        )
+        effective_mode = (
+            "fixed" if has_explicit_regime else self.config.regime_mode
+        )
+        if effective_mode == "auto":
+            mappings = self.regime_map_store.resolve_many(
+                target_symbols,
+                default_regime=params.regime_symbol,
+                regime_mode="auto",
+                auto_discover=True,
+            )
+            symbol_regime_map = {
+                sym: (
+                    mappings[sym].regime_symbol
+                    if sym in mappings
+                    else params.regime_symbol
+                )
+                for sym in target_symbols
+            }
+            regime_label = "auto"
+        else:
+            symbol_regime_map = {sym: params.regime_symbol for sym in target_symbols}
+            regime_label = params.regime_symbol
+
+        unique_regime_symbols = normalize_symbols(tuple(symbol_regime_map.values()))
+        fetch_errors = self._ensure_cached_symbols(
+            [*unique_regime_symbols, *target_symbols], tf
+        )
+
+        results: list[ABComparisonResult] = []
+        failed_symbols: list[tuple[str, str]] = []
+        blocked_by_symbol: dict[str, int] = {}
+
+        for sym in target_symbols:
+            eff_regime_sym = symbol_regime_map[sym]
+            missing_req: str | None = None
+            for req_sym in (eff_regime_sym, sym):
+                if not _is_symbol_cached(self.store, req_sym, tf):
+                    missing_req = req_sym
+                    break
+            if missing_req is not None:
+                reason = fetch_errors.get(missing_req) or f"missing {missing_req} [{tf}]"
+                failed_symbols.append((sym, reason))
+                continue
+
+            cfg = BacktestConfig(
+                target_symbol=sym,
+                regime_symbol=eff_regime_sym,
+                timeframe=tf,
+                data_dir=self.config.data_dir,
+                file_format=self.config.file_format,
+                hmm_n_states=self.config.hmm_n_states,
+                hmm_vol_window=self.config.hmm_vol_window,
+                hmm_min_train_bars=params.min_train_bars,
+                hmm_retrain_interval=params.retrain_interval,
+                hmm_window_type=params.window_type,
+                hmm_rolling_window=params.rolling_window,
+                hmm_random_state=self.config.hmm_random_state,
+                kalman_process_var=params.kalman_process_var,
+                kalman_measurement_var=params.kalman_measurement_var,
+                kalman_zscore_window=params.kalman_zscore_window,
+                entry_zscore=params.entry_zscore,
+                exit_zscore=params.exit_zscore,
+                slippage_rate=effective_slippage_bps / 10_000.0,
+                exit_on_crash_regime=exit_on_crash,
+            )
+            try:
+                ab_result = run_ab_comparison(cfg)
+            except (FileNotFoundError, ValueError) as exc:
+                failed_symbols.append((sym, str(exc)))
+                continue
+
+            results.append(ab_result)
+            blocked_by_symbol[sym] = _count_blocked_buys(ab_result)
+
+        return MultiBacktestCommandResult(
+            results=tuple(results),
+            failed_symbols=tuple(failed_symbols),
+            timeframe=tf,
+            requested_symbols=target_symbols,
+            regime_label=regime_label,
+            window_type=params.window_type,
+            rolling_window=params.rolling_window,
+            entry_zscore=params.entry_zscore,
+            exit_zscore=params.exit_zscore,
+            slippage_bps=effective_slippage_bps,
+            exit_on_crash=exit_on_crash,
+            blocked_by_symbol=blocked_by_symbol,
         )
 
 

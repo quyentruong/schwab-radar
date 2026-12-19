@@ -77,7 +77,7 @@
   "bot.cmd.chart.param.symbol": "Ticker symbol to chart (e.g., NVDA, AAPL, QQQ)",
   "bot.cmd.chart.param.timeframe": "Candle timeframe (defaults to service setting)",
   "bot.cmd.backtest.desc": "Run quick A/B Backtest (Kalman vs HMM+Kalman)",
-  "bot.cmd.backtest.param.symbol": "Ticker symbol to backtest (e.g., NVDA, AAPL)",
+  "bot.cmd.backtest.param.symbol": "Ticker(s) separated by comma/space (e.g., NVDA or BAC, FIS, NVDA); blank = watchlist",
   "bot.cmd.backtest.param.timeframe": "Backtest timeframe (default 1d)",
   "bot.cmd.backtest.param.exit_on_crash": "Exit position immediately when regime enters HMM State 2 (Crash)",
   "bot.cmd.backtest.param.slippage_bps": "One-way slippage in bps (default: 5.0 = 0.05%)",
@@ -228,6 +228,14 @@
   "bot.embed.backtest.scenario_bh": "Buy & Hold",
   "bot.embed.backtest.metrics": "Return: `{ret}%`\nSharpe: `{sharpe}` | MaxDD: `{maxdd}%`\nWin Rate: `{wr}%` ({trades} trades)",
   "bot.embed.backtest.footer": "Blocked buys by HMM State 2: {blocked}",
+
+  "bot.embed.mbt.title": "📊 Watchlist A/B Backtest ({count} symbols | {timeframe})",
+  "bot.embed.mbt.description": "Regime: `{regime_symbol}` (`{window}`) | Entry Z: `{entry_z}` | Exit Z: `{exit_z}` | Slippage: `{slippage}%`/side | Exit on crash: `{exit_on_crash}`",
+  "bot.embed.mbt.table_header": "SYM   ETF     A RET    B RET      B&H   B WR%   B DD% BLK",
+  "bot.embed.mbt.field_table": "Summary Comparison (A: Kalman | B: HMM+Kalman | BLK: Blocked)",
+  "bot.embed.mbt.empty": "No symbols succeeded in this backtest batch.",
+  "bot.embed.mbt.field_failed": "Failed Symbols ({count})",
+  "bot.embed.mbt.footer": "Pass a single symbol to render the detailed PNG equity chart",
 
   "bot.embed.portfolio.title": "💼 Alpaca Paper Portfolio (Read-Only)",
   "bot.embed.portfolio.field_summary": "Account Summary",

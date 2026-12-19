@@ -77,7 +77,7 @@
   "bot.cmd.chart.param.symbol": "Mã cổ phiếu cần vẽ (ví dụ: NVDA, AAPL, QQQ)",
   "bot.cmd.chart.param.timeframe": "Khung thời gian nến (mặc định theo service)",
   "bot.cmd.backtest.desc": "Chạy nhanh A/B Backtest (Kalman vs HMM+Kalman)",
-  "bot.cmd.backtest.param.symbol": "Mã cổ phiếu cần kiểm thử (ví dụ: NVDA, AAPL)",
+  "bot.cmd.backtest.param.symbol": "1 hoặc nhiều mã phân tách dấu phẩy/khoảng trắng (ví dụ: NVDA hoặc BAC, FIS); bỏ trống = watchlist",
   "bot.cmd.backtest.param.timeframe": "Khung thời gian backtest (mặc định 1d)",
   "bot.cmd.backtest.param.exit_on_crash": "Thoát vị thế ngay khi mã regime vào HMM State 2 (Crash)",
   "bot.cmd.backtest.param.slippage_bps": "Trượt giá 1 chiều theo bps (mặc định: 5.0 = 0.05%)",
@@ -228,6 +228,14 @@
   "bot.embed.backtest.scenario_bh": "Mua & Nắm giữ",
   "bot.embed.backtest.metrics": "Lợi nhuận: `{ret}%`\nSharpe: `{sharpe}` | MaxDD: `{maxdd}%`\nTỷ lệ thắng: `{wr}%` ({trades} lệnh)",
   "bot.embed.backtest.footer": "Số lệnh mua bị chặn bởi HMM State 2: {blocked}",
+
+  "bot.embed.mbt.title": "📊 A/B Backtest nhiều mã ({count} mã | {timeframe})",
+  "bot.embed.mbt.description": "Regime: `{regime_symbol}` (`{window}`) | Entry Z: `{entry_z}` | Exit Z: `{exit_z}` | Trượt giá: `{slippage}%`/chiều | Thoát khi sập: `{exit_on_crash}`",
+  "bot.embed.mbt.table_header": "MÃ    ETF     A RET    B RET      B&H   B WR%   B DD% BLK",
+  "bot.embed.mbt.field_table": "So sánh tổng hợp (A: Kalman | B: HMM+Kalman | BLK: Bị chặn)",
+  "bot.embed.mbt.empty": "Không có mã nào chạy backtest thành công.",
+  "bot.embed.mbt.field_failed": "Mã lỗi ({count})",
+  "bot.embed.mbt.footer": "Truyền đúng 1 mã để xuất kèm biểu đồ PNG chi tiết",
 
   "bot.embed.portfolio.title": "💼 Danh mục Alpaca Paper (Chỉ đọc)",
   "bot.embed.portfolio.field_summary": "Tổng quan tài khoản",

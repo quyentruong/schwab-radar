@@ -22,6 +22,7 @@ from radar.bot.inspectors import (
 )
 from radar.bot.services import (
     BacktestCommandResult,
+    MultiBacktestCommandResult,
     RadarSnapshot,
     WatchlistMutationResult,
     WatchlistRegimeResult,
@@ -366,6 +367,143 @@ def build_backtest_embed(
     embed.set_footer(
         text=t("bot.embed.backtest.footer", lang=clean_lang, blocked=bt_result.blocked_buys)
     )
+    return embed
+
+
+def build_multi_backtest_embed(
+    multi_result: MultiBacktestCommandResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord summary Embed for multi-symbol ``/backtest`` runs."""
+    clean_lang = normalize_language(lang)
+    results = multi_result.results
+    window_str = (
+        f"rolling/{multi_result.rolling_window}"
+        if multi_result.window_type == "rolling"
+        else "expanding"
+    )
+    color = DISCORD_COLOR_HEARTBEAT_OK if results else DISCORD_COLOR_ALERT_RED
+    embed = discord.Embed(
+        title=t(
+            "bot.embed.mbt.title",
+            lang=clean_lang,
+            count=len(results),
+            timeframe=multi_result.timeframe,
+        ),
+        description=t(
+            "bot.embed.mbt.description",
+            lang=clean_lang,
+            slippage=f"{multi_result.slippage_bps / 100.0:.2f}",
+            regime_symbol=multi_result.regime_label,
+            window=window_str,
+            entry_z=f"{multi_result.entry_zscore:+.2f}",
+            exit_z=f"{multi_result.exit_zscore:+.2f}",
+            exit_on_crash="ON" if multi_result.exit_on_crash else "OFF",
+        ),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    if results:
+        header_lines = [
+            t("bot.embed.mbt.table_header", lang=clean_lang),
+            "-" * 60,
+        ]
+        row_lines: list[str] = []
+        a_rets: list[float] = []
+        b_rets: list[float] = []
+        bh_rets: list[float] = []
+        b_wrs: list[float] = []
+        b_dds: list[float] = []
+        total_blocked = 0
+        for res in results:
+            cfg = res.config
+            ma = res.scenario_a.metrics
+            mb = res.scenario_b.metrics
+            mbh = res.buy_and_hold.metrics
+            blk = multi_result.blocked_by_symbol.get(cfg.target_symbol, 0)
+            a_ret = float(ma["total_return_pct"])
+            b_ret = float(mb["total_return_pct"])
+            bh_ret = float(mbh["total_return_pct"])
+            b_wr = float(mb["win_rate_pct"])
+            b_dd = float(mb["max_drawdown_pct"])
+            a_rets.append(a_ret)
+            b_rets.append(b_ret)
+            bh_rets.append(bh_ret)
+            b_wrs.append(b_wr)
+            b_dds.append(b_dd)
+            total_blocked += blk
+            row_lines.append(
+                f"{cfg.target_symbol:<5} {cfg.regime_symbol:<4} "
+                f"{a_ret:>+7.1f}% {b_ret:>+7.1f}% {bh_ret:>+7.1f}% "
+                f"{b_wr:>5.1f}% {b_dd:>6.1f}% {blk:>3d}"
+            )
+        footer_lines: list[str] = []
+        if len(results) > 1:
+            n = float(len(results))
+            footer_lines = [
+                "-" * 60,
+                (
+                    f"{'AVG':<5} {'-':<4} "
+                    f"{sum(a_rets) / n:>+7.1f}% {sum(b_rets) / n:>+7.1f}% {sum(bh_rets) / n:>+7.1f}% "
+                    f"{sum(b_wrs) / n:>5.1f}% {sum(b_dds) / n:>6.1f}% {total_blocked:>3d}"
+                ),
+            ]
+
+        max_body_chars = 980
+        full_table = "\n".join([*header_lines, *row_lines, *footer_lines])
+        if len(full_table) <= max_body_chars:
+            table_text = full_table
+        else:
+            reserved = len("\n".join([*header_lines, *footer_lines])) + len("\n... (+99 more)\n")
+            kept_rows: list[str] = []
+            used = reserved
+            for line in row_lines:
+                needed = len(line) + 1
+                if used + needed > max_body_chars:
+                    break
+                kept_rows.append(line)
+                used += needed
+            omitted = len(row_lines) - len(kept_rows)
+            more_line = [f"... (+{omitted} more)"] if omitted > 0 else []
+            table_text = "\n".join([*header_lines, *kept_rows, *more_line, *footer_lines])
+
+        embed.add_field(
+            name=t("bot.embed.mbt.field_table", lang=clean_lang),
+            value=f"```text\n{table_text}\n```",
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name=t("bot.embed.mbt.field_table", lang=clean_lang),
+            value=t("bot.embed.mbt.empty", lang=clean_lang),
+            inline=False,
+        )
+
+    if multi_result.failed_symbols:
+        err_lines = [
+            f"• `{sym}`: {reason[:120]}" for sym, reason in multi_result.failed_symbols[:10]
+        ]
+        if len(multi_result.failed_symbols) > 10:
+            err_lines.append(
+                t(
+                    "bot.embed.status.cooldown_more",
+                    lang=clean_lang,
+                    count=len(multi_result.failed_symbols) - 10,
+                )
+            )
+        embed.add_field(
+            name=t(
+                "bot.embed.mbt.field_failed",
+                lang=clean_lang,
+                count=len(multi_result.failed_symbols),
+            ),
+            value="\n".join(err_lines)[:1020],
+            inline=False,
+        )
+
+    embed.set_footer(text=t("bot.embed.mbt.footer", lang=clean_lang))
     return embed
 
 
