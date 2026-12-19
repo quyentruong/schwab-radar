@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_PROVIDERS,
+    SUPPORTED_REGIME_MODES,
     AuthenticationError,
     ConfigurationError,
     MarketDataStore,
@@ -22,6 +23,7 @@ from radar.data import (
     create_data_loader,
     load_alpaca_config_from_env,
     load_default_watchlist,
+    load_regime_mode_from_env,
     normalize_symbols,
     resolve_data_provider,
 )
@@ -92,8 +94,14 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     )
     parser.add_argument(
         "--regime-symbol",
-        default="SPY",
-        help="Market regime ticker for Tier 1 HMM (default: SPY)",
+        default=None,
+        help="Market regime ticker (or fallback in auto mode) for Tier 1 HMM (default: SPY)",
+    )
+    parser.add_argument(
+        "--regime-mode",
+        default=None,
+        choices=SUPPORTED_REGIME_MODES,
+        help="Tier 1 regime mapping mode: 'auto' (sector ETF per symbol) or 'fixed' (single regime symbol); default: REGIME_MODE from .env ('auto')",
     )
     parser.add_argument(
         "--window-type",
@@ -436,10 +444,22 @@ def run_from_args(args: argparse.Namespace) -> int:
         language_mode = load_language_mode_from_env()
         language_state_path = data_dir / "language.json"
 
+    explicit_regime_symbol = args.regime_symbol
+    resolved_regime_symbol = (explicit_regime_symbol or "SPY").strip().upper()
+    if args.regime_mode is not None:
+        regime_mode = args.regime_mode
+    elif explicit_regime_symbol is not None:
+        regime_mode = "fixed"
+    else:
+        regime_mode = load_regime_mode_from_env()
+    regime_map_path = data_dir / "regime_map.json" if regime_mode == "auto" else None
+
     config = ScannerConfig(
         watchlist=initial_watchlist,
         watchlist_state_path=watchlist_state_path,
-        regime_symbol=args.regime_symbol.strip().upper(),
+        regime_symbol=resolved_regime_symbol,
+        regime_mode=regime_mode,
+        regime_map_path=regime_map_path,
         timeframe=args.timeframe,
         data_dir=data_dir,
         file_format=args.format,

@@ -9,7 +9,7 @@ import math
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
@@ -37,9 +37,12 @@ from radar.data import (
     AuthenticationError,
     DataLoaderError,
     MarketDataStore,
+    RegimeMapping,
+    RegimeMapStore,
     WatchlistStore,
     create_data_loader,
     load_alpaca_config_from_env,
+    normalize_symbols,
     parse_symbol_tokens,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
@@ -91,6 +94,9 @@ class RadarSymbolRow:
     kalman_zscore: float | None = None
     deviation_pct: float | None = None
     bar_timestamp: pd.Timestamp | None = None
+    regime_symbol: str | None = None
+    regime: int | None = None
+    regime_allows_long: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class RadarSnapshot:
     rows: tuple[RadarSymbolRow, ...]
     entry_zscore: float
     exit_zscore: float
+    regimes: tuple[RegimeSnapshot, ...] = ()
+    regime_mode: str = "fixed"
 
 
 @dataclass(frozen=True)
@@ -141,6 +149,19 @@ class WatchlistStatusSnapshot:
     cached_symbols: tuple[str, ...]
     missing_cache_symbols: tuple[str, ...]
     max_size: int
+    regime_map: dict[str, RegimeMapping] = field(default_factory=dict)
+    regime_mode: str = "auto"
+
+
+@dataclass(frozen=True)
+class WatchlistRegimeResult:
+    """Outcome of a ``/watchlist regime`` view, set, or clear operation."""
+
+    action: str  # "view" | "set" | "clear"
+    mapping: RegimeMapping
+    cleared_override: bool = False
+    prefetched_timeframe: str | None = None
+    failed_validation: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -175,6 +196,8 @@ class WatchlistService:
             state_path=watchlist_path,
             base_watchlist=config.watchlist,
         )
+        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
         self._fetch_lock = threading.Lock()
@@ -264,6 +287,12 @@ class WatchlistService:
             else:
                 missing.append(sym)
 
+        regime_map = self.regime_map_store.resolve_many(
+            effective,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=False,
+        )
         return WatchlistStatusSnapshot(
             symbols=effective,
             base_symbols=state.base_symbols,
@@ -274,6 +303,8 @@ class WatchlistService:
             cached_symbols=tuple(cached),
             missing_cache_symbols=tuple(missing),
             max_size=self.watchlist_store.max_size,
+            regime_map=regime_map,
+            regime_mode=self.config.regime_mode,
         )
 
     def add_symbols(
@@ -343,6 +374,22 @@ class WatchlistService:
         added_now, skipped_on_write, updated_watchlist = self.watchlist_store.add_symbols(
             to_persist, updated_by=updated_by
         )
+        if validate and added_now and self.config.regime_mode == "auto":
+            resolved_map = self.regime_map_store.resolve_many(
+                added_now,
+                default_regime=self.config.regime_symbol,
+                regime_mode="auto",
+                auto_discover=True,
+            )
+            missing_etfs = [
+                etf
+                for etf in normalize_symbols(
+                    [m.regime_symbol for m in resolved_map.values()]
+                )
+                if not _is_symbol_cached(self.store, etf, tf)
+            ]
+            if missing_etfs:
+                self._validate_and_prefetch(missing_etfs, tf, lang=lang)
         skipped_all = tuple(dict.fromkeys([*already_present, *skipped_on_write]))
         return WatchlistMutationResult(
             action="add",
@@ -396,6 +443,108 @@ class WatchlistService:
             watchlist=restored,
         )
 
+    def inspect_symbol_regime(
+        self,
+        symbol: str,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> WatchlistRegimeResult:
+        """Return the active regime benchmark mapping for ``symbol``."""
+        clean_lang = normalize_language(lang)
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+        mapping = self.regime_map_store.resolve(
+            clean_sym,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=False,
+        )
+        return WatchlistRegimeResult(action="view", mapping=mapping)
+
+    def set_symbol_regime(
+        self,
+        symbol: str,
+        regime_symbol: str,
+        *,
+        validate: bool = True,
+        timeframe: str | None = None,
+        updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> WatchlistRegimeResult:
+        """Persist a custom ``symbol -> regime_symbol`` override (optionally prefetching cache)."""
+        clean_lang = normalize_language(lang)
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+            clean_regime = _validate_single_symbol(regime_symbol, "regime_symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+
+        failed_validation: tuple[tuple[str, str], ...] = ()
+        did_prefetch = False
+        if validate and not _is_symbol_cached(self.store, clean_regime, tf):
+            did_prefetch = True
+            valid_etfs, failed_validation = self._validate_and_prefetch(
+                (clean_regime,), tf, lang=clean_lang
+            )
+            if not valid_etfs:
+                current = self.regime_map_store.resolve(
+                    clean_sym,
+                    default_regime=self.config.regime_symbol,
+                    regime_mode=self.config.regime_mode,
+                    auto_discover=False,
+                )
+                return WatchlistRegimeResult(
+                    action="set",
+                    mapping=current,
+                    prefetched_timeframe=tf,
+                    failed_validation=failed_validation,
+                )
+
+        mapping = self.regime_map_store.set_override(
+            clean_sym, clean_regime, updated_by=updated_by
+        )
+        return WatchlistRegimeResult(
+            action="set",
+            mapping=mapping,
+            prefetched_timeframe=tf if did_prefetch else None,
+            failed_validation=failed_validation,
+        )
+
+    def clear_symbol_regime(
+        self,
+        symbol: str,
+        *,
+        updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> WatchlistRegimeResult:
+        """Remove a custom override for ``symbol`` and revert to automatic sector mapping."""
+        clean_lang = normalize_language(lang)
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+
+        cleared = self.regime_map_store.clear_override(clean_sym, updated_by=updated_by)
+        mapping = self.regime_map_store.resolve(
+            clean_sym,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=False,
+        )
+        return WatchlistRegimeResult(
+            action="clear",
+            mapping=mapping,
+            cleared_override=cleared,
+        )
+
 
 class QuantRadarService:
     """Causal quant inference and visualization over OHLCV cache (auto-hydrates on miss)."""
@@ -415,6 +564,8 @@ class QuantRadarService:
             state_path=watchlist_path,
             base_watchlist=config.watchlist,
         )
+        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self._fetch_lock = threading.Lock()
 
@@ -523,15 +674,33 @@ class QuantRadarService:
             return filter_closed_bars(df, timeframe, now_utc=now_utc)
         return df
 
+    def _resolve_symbol_regime(
+        self, symbol: str, overrides: QuantOverrides | None = None
+    ) -> str:
+        """Resolve effective Tier 1 HMM regime symbol for a single target symbol."""
+        if overrides is not None and overrides.regime_symbol is not None:
+            return _validate_single_symbol(overrides.regime_symbol, "regime_symbol")
+        if self.config.regime_mode != "auto":
+            return _validate_single_symbol(self.config.regime_symbol, "regime_symbol")
+        return self.regime_map_store.resolve(
+            symbol,
+            default_regime=self.config.regime_symbol,
+            regime_mode="auto",
+            auto_discover=True,
+        ).regime_symbol
+
     def _evaluate_regime_with_series(
         self,
         spy_df: pd.DataFrame,
         params: ResolvedQuantParams | None = None,
+        *,
+        regime_symbol: str | None = None,
     ) -> tuple[RegimeSnapshot, pd.DataFrame]:
         p = params or ResolvedQuantParams.from_config(self.config)
+        eff_regime_symbol = regime_symbol or p.regime_symbol
         return evaluate_causal_regime(
             spy_df,
-            regime_symbol=p.regime_symbol,
+            regime_symbol=eff_regime_symbol,
             n_states=self.config.hmm_n_states,
             vol_window=self.config.hmm_vol_window,
             min_train_bars=p.min_train_bars,
@@ -572,17 +741,78 @@ class QuantRadarService:
         else:
             active_watchlist = self._get_active_watchlist()
 
+        has_explicit_regime = (
+            overrides is not None and overrides.regime_symbol is not None
+        )
+        effective_mode = (
+            "fixed" if has_explicit_regime else self.config.regime_mode
+        )
+        if effective_mode == "auto":
+            mappings = self.regime_map_store.resolve_many(
+                active_watchlist,
+                default_regime=params.regime_symbol,
+                regime_mode="auto",
+                auto_discover=True,
+            )
+            symbol_regime_map = {
+                sym: (
+                    mappings[sym].regime_symbol
+                    if sym in mappings
+                    else params.regime_symbol
+                )
+                for sym in active_watchlist
+            }
+        else:
+            symbol_regime_map = {
+                sym: params.regime_symbol for sym in active_watchlist
+            }
+
+        unique_regime_symbols = normalize_symbols(
+            (params.regime_symbol, *symbol_regime_map.values())
+        )
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         fetch_errors = self._ensure_cached_symbols(
-            [params.regime_symbol, *active_watchlist], tf
+            [*unique_regime_symbols, *active_watchlist], tf
         )
-        spy_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
-        if spy_df is None or spy_df.empty:
+        default_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
+        if default_df is None or default_df.empty:
             raise self._missing_cache_error(
                 params.regime_symbol, tf, fetch_errors, lang=clean_lang
             )
 
-        regime, _ = self._evaluate_regime_with_series(spy_df, params)
+        regime_snapshots: dict[str, RegimeSnapshot] = {}
+        default_regime, _ = self._evaluate_regime_with_series(
+            default_df, params, regime_symbol=params.regime_symbol
+        )
+        regime_snapshots[params.regime_symbol] = default_regime
+
+        for rsym in unique_regime_symbols:
+            if rsym == params.regime_symbol:
+                continue
+            r_df = self._load_closed_series(rsym, tf, ref_utc)
+            if r_df is None or r_df.empty:
+                logger.warning(
+                    "Missing %s [%s] cache for /radar; falling back to %s.",
+                    rsym,
+                    tf,
+                    params.regime_symbol,
+                )
+                continue
+            try:
+                r_snap, _ = self._evaluate_regime_with_series(
+                    r_df, params, regime_symbol=rsym
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed evaluating HMM regime on %s [%s] for /radar (%s); falling back to %s.",
+                    rsym,
+                    tf,
+                    exc,
+                    params.regime_symbol,
+                )
+                continue
+            regime_snapshots[rsym] = r_snap
+
         kalman_gen = KalmanSignalGenerator(
             process_var=params.kalman_process_var,
             measurement_var=params.kalman_measurement_var,
@@ -593,18 +823,44 @@ class QuantRadarService:
         ok_rows: list[RadarSymbolRow] = []
         issue_rows: list[RadarSymbolRow] = []
         for sym in active_watchlist:
+            mapped_rsym = symbol_regime_map.get(sym, params.regime_symbol)
+            sym_regime = regime_snapshots.get(mapped_rsym, default_regime)
             sym_df = self._load_closed_series(sym, tf, ref_utc)
             if sym_df is None or sym_df.empty:
-                issue_rows.append(RadarSymbolRow(symbol=sym, status="MISSING"))
+                issue_rows.append(
+                    RadarSymbolRow(
+                        symbol=sym,
+                        status="MISSING",
+                        regime_symbol=sym_regime.symbol,
+                        regime=sym_regime.regime,
+                        regime_allows_long=sym_regime.allows_long,
+                    )
+                )
                 continue
             if len(sym_df) < min_bars:
-                issue_rows.append(RadarSymbolRow(symbol=sym, status="INSUFFICIENT"))
+                issue_rows.append(
+                    RadarSymbolRow(
+                        symbol=sym,
+                        status="INSUFFICIENT",
+                        regime_symbol=sym_regime.symbol,
+                        regime=sym_regime.regime,
+                        regime_allows_long=sym_regime.allows_long,
+                    )
+                )
                 continue
 
             try:
                 k_out = kalman_gen.transform_causal(sym_df["close"])
             except (ValueError, KeyError):
-                issue_rows.append(RadarSymbolRow(symbol=sym, status="NON_FINITE"))
+                issue_rows.append(
+                    RadarSymbolRow(
+                        symbol=sym,
+                        status="NON_FINITE",
+                        regime_symbol=sym_regime.symbol,
+                        regime=sym_regime.regime,
+                        regime_allows_long=sym_regime.allows_long,
+                    )
+                )
                 continue
 
             last = k_out.iloc[-1]
@@ -617,7 +873,15 @@ class QuantRadarService:
                 and trend > 0
                 and math.isfinite(close_px)
             ):
-                issue_rows.append(RadarSymbolRow(symbol=sym, status="NON_FINITE"))
+                issue_rows.append(
+                    RadarSymbolRow(
+                        symbol=sym,
+                        status="NON_FINITE",
+                        regime_symbol=sym_regime.symbol,
+                        regime=sym_regime.regime,
+                        regime_allows_long=sym_regime.allows_long,
+                    )
+                )
                 continue
 
             ok_rows.append(
@@ -629,6 +893,9 @@ class QuantRadarService:
                     kalman_zscore=zscore,
                     deviation_pct=(close_px / trend - 1.0) * 100.0,
                     bar_timestamp=sym_df.index[-1],
+                    regime_symbol=sym_regime.symbol,
+                    regime=sym_regime.regime,
+                    regime_allows_long=sym_regime.allows_long,
                 )
             )
 
@@ -637,13 +904,20 @@ class QuantRadarService:
             if row.kalman_zscore is not None
             else float("inf")
         )
+        ordered_regimes = tuple(
+            regime_snapshots[rsym]
+            for rsym in unique_regime_symbols
+            if rsym in regime_snapshots
+        )
         return RadarSnapshot(
             timeframe=tf,
             generated_at_utc=ref_utc,
-            regime=regime,
+            regime=default_regime,
             rows=tuple(ok_rows + issue_rows),
             entry_zscore=params.entry_zscore,
             exit_zscore=params.exit_zscore,
+            regimes=ordered_regimes,
+            regime_mode=effective_mode,
         )
 
     def render_symbol_chart(
@@ -668,13 +942,14 @@ class QuantRadarService:
             )
 
         params = ResolvedQuantParams.from_config(self.config, overrides)
+        eff_regime_sym = self._resolve_symbol_regime(clean_sym, overrides)
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        fetch_errors = self._ensure_cached_symbols([params.regime_symbol, clean_sym], tf)
-        spy_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
+        fetch_errors = self._ensure_cached_symbols([eff_regime_sym, clean_sym], tf)
+        spy_df = self._load_closed_series(eff_regime_sym, tf, ref_utc)
         sym_df = self._load_closed_series(clean_sym, tf, ref_utc)
         if spy_df is None or spy_df.empty:
             raise self._missing_cache_error(
-                params.regime_symbol, tf, fetch_errors, lang=clean_lang
+                eff_regime_sym, tf, fetch_errors, lang=clean_lang
             )
         if sym_df is None or sym_df.empty:
             raise self._missing_cache_error(
@@ -687,7 +962,7 @@ class QuantRadarService:
                 t(
                     "bot.err.insufficient_overlap",
                     lang=clean_lang,
-                    regime_symbol=params.regime_symbol,
+                    regime_symbol=eff_regime_sym,
                     symbol=clean_sym,
                     count=len(common_idx),
                 )
@@ -704,13 +979,15 @@ class QuantRadarService:
                 t(
                     "bot.err.insufficient_valid",
                     lang=clean_lang,
-                    regime_symbol=params.regime_symbol,
+                    regime_symbol=eff_regime_sym,
                     symbol=clean_sym,
                     count=len(common_idx),
                 )
             )
 
-        regime_snap, hmm_out = self._evaluate_regime_with_series(spy_aligned, params)
+        regime_snap, hmm_out = self._evaluate_regime_with_series(
+            spy_aligned, params, regime_symbol=eff_regime_sym
+        )
         kalman_out = KalmanSignalGenerator(
             process_var=params.kalman_process_var,
             measurement_var=params.kalman_measurement_var,
@@ -785,7 +1062,7 @@ class QuantRadarService:
                         lang=clean_lang,
                         symbol=clean_sym,
                         timeframe=tf,
-                        regime_symbol=params.regime_symbol,
+                        regime_symbol=eff_regime_sym,
                         bars=tail_n,
                     ),
                     fontsize=11.5,
@@ -874,14 +1151,15 @@ class QuantRadarService:
             )
 
         params = ResolvedQuantParams.from_config(self.config, overrides)
-        fetch_errors = self._ensure_cached_symbols([params.regime_symbol, clean_sym], tf)
-        for req_sym in (params.regime_symbol, clean_sym):
+        eff_regime_sym = self._resolve_symbol_regime(clean_sym, overrides)
+        fetch_errors = self._ensure_cached_symbols([eff_regime_sym, clean_sym], tf)
+        for req_sym in (eff_regime_sym, clean_sym):
             if not _is_symbol_cached(self.store, req_sym, tf):
                 raise self._missing_cache_error(req_sym, tf, fetch_errors, lang=clean_lang)
 
         cfg = BacktestConfig(
             target_symbol=clean_sym,
-            regime_symbol=params.regime_symbol,
+            regime_symbol=eff_regime_sym,
             timeframe=tf,
             data_dir=self.config.data_dir,
             file_format=self.config.file_format,
@@ -997,12 +1275,21 @@ class DryRunScanService:
                 detail = f" ({', '.join(invalid_syms)})" if invalid_syms else ""
                 raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang) + detail)
             cmd.extend(["--symbols", *valid_syms])
+        has_regime_override = (
+            overrides is not None and overrides.regime_symbol is not None
+        )
         if self.config is not None:
             resolved = ResolvedQuantParams.from_config(self.config, overrides)
             cmd.extend(resolved.to_cli_args())
+            effective_regime_mode = (
+                "fixed" if has_regime_override else self.config.regime_mode
+            )
+            cmd.extend(["--regime-mode", effective_regime_mode])
         elif overrides is not None and not overrides.is_empty():
             resolved = ResolvedQuantParams.from_defaults(overrides)
             cmd.extend(resolved.to_cli_args())
+            if has_regime_override:
+                cmd.extend(["--regime-mode", "fixed"])
         if alert_on_exit:
             cmd.append("--alert-on-exit")
         if max_bar_lag is not None:

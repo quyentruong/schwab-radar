@@ -13,7 +13,9 @@ from radar.backtest.plotting import plot_backtest_results
 from radar.backtest.reporting import format_ab_report, format_watchlist_summary
 from radar.data import (
     DEFAULT_DATA_DIR,
+    RegimeMapStore,
     load_default_watchlist,
+    load_regime_mode_from_env,
     normalize_symbols,
     parse_watchlist,
 )
@@ -63,11 +65,45 @@ def _resolve_plot_output_path(
     return path.with_name(f"{path.stem}_{symbol}{suffix}")
 
 
-def _build_backtest_config(args: argparse.Namespace, symbol: str) -> BacktestConfig:
+def _resolve_backtest_regime_symbol(
+    raw_regime: str | None,
+    symbol: str,
+    *,
+    regime_store: RegimeMapStore | None = None,
+    default_regime: str = "SPY",
+) -> str:
+    """Resolve effective regime symbol for ``symbol`` (supports ``auto`` sector mapping)."""
+    clean_raw = (raw_regime or "").strip()
+    if not clean_raw:
+        mode = load_regime_mode_from_env()
+        if mode != "auto":
+            return default_regime
+    elif clean_raw.lower() != "auto":
+        return clean_raw.upper()
+
+    if regime_store is None:
+        return default_regime
+    return regime_store.resolve(
+        symbol,
+        default_regime=default_regime,
+        regime_mode="auto",
+        auto_discover=True,
+    ).regime_symbol
+
+
+def _build_backtest_config(
+    args: argparse.Namespace,
+    symbol: str,
+    *,
+    regime_store: RegimeMapStore | None = None,
+) -> BacktestConfig:
     """Construct a ``BacktestConfig`` for a single target symbol from parsed CLI args."""
+    resolved_regime = _resolve_backtest_regime_symbol(
+        args.regime_symbol, symbol, regime_store=regime_store
+    )
     return BacktestConfig(
         target_symbol=symbol,
-        regime_symbol=args.regime_symbol.strip().upper(),
+        regime_symbol=resolved_regime,
         timeframe=args.timeframe,
         data_dir=args.data_dir,
         file_format=args.format,
@@ -98,7 +134,9 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help=f"Target symbols to backtest (default from DEFAULT_WATCHLIST env: {default_watchlist})",
     )
     parser.add_argument(
-        "--regime-symbol", default="SPY", help="Market regime symbol (default: SPY)"
+        "--regime-symbol",
+        default=None,
+        help="Market regime symbol, or 'auto' for per-symbol sector ETF mapping (default: follows REGIME_MODE, 'auto')",
     )
     parser.add_argument(
         "--timeframe", default="1d", choices=("1d", "1h"), help="Bar timeframe"
@@ -180,12 +218,13 @@ def run_from_args(args: argparse.Namespace) -> int:
     )
     target_symbols = resolve_target_symbols(symbol=args.symbol, symbols=args.symbols)
     multi_symbol = len(target_symbols) > 1
+    regime_store = RegimeMapStore(state_path=Path(args.data_dir) / "regime_map.json")
 
     results: list[ABComparisonResult] = []
     failed_symbols: list[tuple[str, Exception]] = []
 
     for sym in target_symbols:
-        config = _build_backtest_config(args, sym)
+        config = _build_backtest_config(args, sym, regime_store=regime_store)
         try:
             result = run_ab_comparison(config)
         except (FileNotFoundError, ValueError) as exc:

@@ -39,6 +39,7 @@ from radar.bot.embeds import (
     build_radar_embed,
     build_status_embed,
     build_watchlist_mutation_embed,
+    build_watchlist_regime_embed,
     build_watchlist_status_embed,
 )
 from radar.bot.inspectors import LogInspector, SystemdServiceInspector
@@ -953,6 +954,65 @@ class SchwabRadarBot(discord.Client):
             result = await asyncio.to_thread(self.watchlist_service.reset)
             await interaction.followup.send(
                 embed=build_watchlist_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @watchlist_group.command(
+            name="regime",
+            description=_ls("bot.cmd.watchlist.regime.desc"),
+        )
+        @app_commands.describe(
+            symbol=_ls("bot.cmd.watchlist.regime.param.symbol"),
+            regime_symbol=_ls("bot.cmd.watchlist.regime.param.regime_symbol"),
+            validate=_ls("bot.cmd.watchlist.regime.param.validate"),
+        )
+        async def watchlist_regime_cmd(
+            interaction: discord.Interaction,
+            symbol: str,
+            regime_symbol: str | None = None,
+            validate: bool = True,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            is_mut = regime_symbol is not None and bool(regime_symbol.strip())
+            ephemeral = self.config.resolve_ephemeral(is_ops=is_mut)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated_by = f"discord:{interaction.user.id}"
+            if not is_mut or regime_symbol is None:
+                result = await asyncio.to_thread(
+                    self.watchlist_service.inspect_symbol_regime,
+                    symbol,
+                    lang=lang,
+                )
+            elif regime_symbol.strip().lower() in {"auto", "clear", "reset"}:
+                result = await asyncio.to_thread(
+                    self.watchlist_service.clear_symbol_regime,
+                    symbol,
+                    updated_by=updated_by,
+                    lang=lang,
+                )
+            elif validate:
+                async with self.heavy_semaphore:
+                    result = await asyncio.to_thread(
+                        self.watchlist_service.set_symbol_regime,
+                        symbol,
+                        regime_symbol,
+                        validate=True,
+                        updated_by=updated_by,
+                        lang=lang,
+                    )
+            else:
+                result = await asyncio.to_thread(
+                    self.watchlist_service.set_symbol_regime,
+                    symbol,
+                    regime_symbol,
+                    validate=False,
+                    updated_by=updated_by,
+                    lang=lang,
+                )
+            await interaction.followup.send(
+                embed=build_watchlist_regime_embed(result, lang=lang),
                 ephemeral=ephemeral,
             )
 

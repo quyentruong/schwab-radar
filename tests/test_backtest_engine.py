@@ -472,3 +472,39 @@ def test_hmm_sanitizes_degenerate_zero_sum_transmat_row(
     assert _has_valid_prob_matrices(dummy) is True
     assert np.allclose(dummy.transmat_.sum(axis=1), 1.0)
     assert np.isclose(dummy.startprob_.sum(), 1.0)
+
+
+def test_backtest_cli_auto_regime_mapping_and_summary_column(tmp_path: Path) -> None:
+    import radar.backtest.cli as bt_cli
+    from radar.data import RegimeMapStore
+
+    store = RegimeMapStore(state_path=tmp_path / "regime_map.json")
+    assert bt_cli._resolve_backtest_regime_symbol("auto", "FIS", regime_store=store) == "XLF"
+    assert bt_cli._resolve_backtest_regime_symbol("auto", "BA", regime_store=store) == "XLI"
+    assert bt_cli._resolve_backtest_regime_symbol("SPY", "FIS", regime_store=store) == "SPY"
+    assert bt_cli._resolve_backtest_regime_symbol(None, "NVDA", regime_store=store) == "XLK"
+
+    # Verify format_watchlist_summary displays the Regime column.
+    idx = pd.date_range("2025-01-01", periods=2, tz="UTC")
+    empty_df = pd.DataFrame({"regime": [0, 0]}, index=idx)
+    dummy_metrics = {
+        "total_return_pct": 1.0,
+        "sharpe_ratio": 0.5,
+        "max_drawdown_pct": -1.0,
+        "win_rate_pct": 50.0,
+        "num_trades": 1.0,
+        "exposure_pct": 25.0,
+        "final_equity": 101_000.0,
+    }
+    res = be.ABComparisonResult(
+        config=be.BacktestConfig(target_symbol="FIS", regime_symbol="XLF", timeframe="1d"),
+        aligned_df=empty_df,
+        eval_start_idx=0,
+        scenario_a=be.BacktestResult("A", pd.Series([100.0, 101.0], index=idx), [], pd.DataFrame({"action": []}), dummy_metrics),
+        scenario_b=be.BacktestResult("B", pd.Series([100.0, 101.0], index=idx), [], pd.DataFrame({"action": []}), dummy_metrics),
+        buy_and_hold=be.BacktestResult("BH", pd.Series([100.0, 101.0], index=idx), [], pd.DataFrame({"action": []}), dummy_metrics),
+    )
+    summary_text = be.format_watchlist_summary([res])
+    assert "Regime" in summary_text
+    assert "XLF" in summary_text
+

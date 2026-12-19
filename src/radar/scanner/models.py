@@ -14,8 +14,10 @@ from dotenv import load_dotenv
 
 from radar.data import (
     DEFAULT_DATA_DIR,
+    DEFAULT_REGIME_MODE,
     ConfigurationError,
     load_default_watchlist,
+    normalize_regime_mode,
 )
 from radar.execution import PaperAccountSnapshot, TradeExecutionResult
 from radar.i18n import DEFAULT_LANGUAGE_MODE
@@ -76,6 +78,8 @@ class ScannerConfig:
     watchlist: tuple[str, ...] = field(default_factory=load_default_watchlist)
     watchlist_state_path: Path | None = None
     regime_symbol: str = "SPY"
+    regime_mode: str = DEFAULT_REGIME_MODE
+    regime_map_path: Path | None = None
     timeframe: str = "1h"
     data_dir: str | Path = DEFAULT_DATA_DIR
     file_format: str = "parquet"
@@ -113,6 +117,10 @@ class ScannerConfig:
     audit_retention_months: int = 12
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_state_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        normalized_mode = normalize_regime_mode(self.regime_mode)
+        object.__setattr__(self, "regime_mode", normalized_mode)
 
 
 @dataclass(frozen=True)
@@ -189,6 +197,7 @@ class ScanSummary:
     errors: tuple[str, ...]
     evaluations: tuple[SymbolEvaluationRecord, ...] = ()
     trade_executions: tuple[TradeExecutionResult, ...] = ()
+    regimes: dict[str, RegimeSnapshot] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

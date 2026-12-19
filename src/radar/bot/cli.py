@@ -21,6 +21,7 @@ from radar.bot.config import (
 from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_FORMATS,
+    SUPPORTED_REGIME_MODES,
     SUPPORTED_TIMEFRAMES,
     ConfigurationError,
 )
@@ -67,8 +68,14 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     )
     parser.add_argument(
         "--regime-symbol",
-        default="SPY",
-        help="Default market regime ticker for Tier 1 HMM (default: SPY)",
+        default=None,
+        help="Default market regime ticker (or fallback in auto mode) for Tier 1 HMM (default: SPY)",
+    )
+    parser.add_argument(
+        "--regime-mode",
+        default=None,
+        choices=SUPPORTED_REGIME_MODES,
+        help="Tier 1 regime mapping mode: 'auto' (sector ETF per symbol) or 'fixed' (default: REGIME_MODE from .env, 'auto')",
     )
     parser.add_argument(
         "--format",
@@ -219,11 +226,19 @@ def run_from_args(args: argparse.Namespace) -> int:
     configure_bot_logging(log_level=args.log_level, extra_secrets=initial_secrets)
 
     try:
+        explicit_regime_symbol = args.regime_symbol
+        resolved_regime_symbol = explicit_regime_symbol or "SPY"
+        resolved_regime_mode = (
+            args.regime_mode
+            if args.regime_mode is not None
+            else ("fixed" if explicit_regime_symbol is not None else None)
+        )
         config = load_bot_config_from_env(
             service_name=args.service_name,
             systemd_mode=args.systemd_mode,
             timeframe=args.timeframe,
-            regime_symbol=args.regime_symbol,
+            regime_symbol=resolved_regime_symbol,
+            regime_mode=resolved_regime_mode,
             file_format=args.format,
             data_dir=args.data_dir,
             log_dir=args.log_dir,

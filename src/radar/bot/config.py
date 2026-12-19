@@ -18,10 +18,14 @@ from radar.bot.autodelete import (
 )
 from radar.data import (
     DEFAULT_DATA_DIR,
+    DEFAULT_REGIME_MODE,
     SUPPORTED_FORMATS,
+    SUPPORTED_REGIME_MODES,
     SUPPORTED_TIMEFRAMES,
     ConfigurationError,
     load_default_watchlist,
+    load_regime_mode_from_env,
+    normalize_regime_mode,
     parse_symbol_tokens,
 )
 from radar.i18n import (
@@ -132,6 +136,8 @@ class BotConfig:
     systemd_mode: str = "user"  # "user" | "system"
     timeframe: str = "1h"
     regime_symbol: str = "SPY"
+    regime_mode: str = DEFAULT_REGIME_MODE
+    regime_map_path: Path | None = None
     watchlist: tuple[str, ...] = field(default_factory=load_default_watchlist)
     data_dir: Path = DEFAULT_DATA_DIR
     file_format: str = "parquet"
@@ -182,6 +188,11 @@ class BotConfig:
             raise ValueError(
                 f"Unsupported language_mode '{self.language_mode}'. "
                 f"Expected one of {SUPPORTED_LANGUAGE_MODES}."
+            )
+        if self.regime_mode not in SUPPORTED_REGIME_MODES:
+            raise ValueError(
+                f"Unsupported regime_mode '{self.regime_mode}'. "
+                f"Expected one of {SUPPORTED_REGIME_MODES}."
             )
         if self.autodelete_sweep_interval_seconds < MIN_SWEEP_INTERVAL_SECONDS:
             raise ValueError(
@@ -390,6 +401,7 @@ def load_bot_config_from_env(
     systemd_mode: str = "user",
     timeframe: str = "1h",
     regime_symbol: str = "SPY",
+    regime_mode: str | None = None,
     file_format: str = "parquet",
     data_dir: str | Path = DEFAULT_DATA_DIR,
     log_dir: str | Path = DEFAULT_LOG_DIR,
@@ -448,6 +460,11 @@ def load_bot_config_from_env(
     resolved_lang_path = None if language_mode is not None else resolved_data_dir / "language.json"
 
     resolved_regime = _validate_single_symbol(regime_symbol, "regime_symbol")
+    resolved_regime_mode = (
+        normalize_regime_mode(regime_mode)
+        if regime_mode is not None
+        else load_regime_mode_from_env(env_path=env_path)
+    )
     if not math.isfinite(cooldown_hours) or cooldown_hours < 0:
         raise ValueError(f"cooldown_hours ({cooldown_hours}) must be finite and >= 0.")
 
@@ -461,6 +478,8 @@ def load_bot_config_from_env(
         systemd_mode=systemd_mode,
         timeframe=timeframe,
         regime_symbol=resolved_regime,
+        regime_mode=resolved_regime_mode,
+        regime_map_path=resolved_data_dir / "regime_map.json",
         watchlist=load_default_watchlist(env_path=env_path),
         data_dir=resolved_data_dir,
         file_format=file_format,

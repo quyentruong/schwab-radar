@@ -265,6 +265,7 @@ def test_quant_radar_chart_and_backtest(tmp_path: Path) -> None:
         bot_token="tok",
         allowed_user_ids=frozenset({1}),
         timeframe="1d",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA", "AAPL", "MISS"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -327,6 +328,7 @@ def test_quant_radar_1h_closed_bars_and_corrupt_symbol_resilience(tmp_path: Path
         bot_token="tok",
         allowed_user_ids=frozenset({1}),
         timeframe="1h",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA", "BAD"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -407,6 +409,7 @@ def test_quant_backtest_and_chart_auto_fetch_missing_cache(tmp_path: Path) -> No
         bot_token="tok",
         allowed_user_ids=frozenset({1}),
         timeframe="1d",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA", "AAPL"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -469,6 +472,7 @@ def test_quant_radar_auto_fetch_and_partial_failure(tmp_path: Path) -> None:
         bot_token="tok",
         allowed_user_ids=frozenset({1}),
         timeframe="1d",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA", "MISS"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -507,6 +511,7 @@ def test_quant_backtest_auto_fetch_error_surfaces_reason(tmp_path: Path) -> None
         bot_token="tok",
         allowed_user_ids=frozenset({1}),
         timeframe="1d",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -676,7 +681,7 @@ def test_bot_registers_all_slash_commands(tmp_path: Path) -> None:
     assert set(commands.keys()) == expected
     for name, desc in commands.items():
         assert desc.strip(), f"Command /{name} must have a non-empty description"
-    assert set(wl_subcmds.keys()) == {"list", "add", "remove", "reset"}
+    assert set(wl_subcmds.keys()) == {"list", "add", "remove", "reset", "regime"}
     for name, desc in wl_subcmds.items():
         assert desc.strip(), f"Subcommand /watchlist {name} must have a non-empty description"
     assert set(ad_subcmds.keys()) == {"set", "off", "status", "run"}
@@ -691,6 +696,7 @@ def test_watchlist_service_validation_auth_failfast_and_radar_reload(tmp_path: P
         bot_token="tok",
         allowed_user_ids=frozenset({12345}),
         timeframe="1d",
+        regime_mode="fixed",
         watchlist=("SPY", "NVDA"),
         data_dir=tmp_path,
         log_dir=tmp_path,
@@ -1553,3 +1559,72 @@ def test_bot_slash_commands_expose_cli_parity_parameters_within_discord_limits(
     assert "enable_paper_trade" not in params["scan-now"]
     for name, pset in params.items():
         assert len(pset) <= 25, f"Command /{name} exceeds Discord 25-option limit"
+
+
+def test_quant_auto_regime_radar_chart_backtest_and_watchlist_override(
+    tmp_path: Path,
+) -> None:
+    frames = _build_synthetic_frames()
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    store.save("SPY", "1d", frames["SPY"])
+    store.save("XLK", "1d", frames["SPY"])
+    store.save("XLF", "1d", frames["SPY"])
+    store.save("NVDA", "1d", frames["NVDA"])
+    store.save("FIS", "1d", frames["AAPL"])
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        regime_mode="auto",
+        regime_symbol="SPY",
+        watchlist=("NVDA", "FIS"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        auto_fetch_missing_cache=False,
+    )
+    quant_svc = db.QuantRadarService(cfg)
+    wl_svc = db.WatchlistService(cfg)
+
+    snap = quant_svc.build_radar_snapshot(timeframe="1d")
+    assert snap.regime_mode == "auto"
+    assert {r.symbol for r in snap.regimes} == {"SPY", "XLK", "XLF"}
+    by_sym = {r.symbol: r for r in snap.rows}
+    assert by_sym["NVDA"].regime_symbol == "XLK"
+    assert by_sym["FIS"].regime_symbol == "XLF"
+
+    embed = db.build_radar_embed(snap)
+    assert any("ETF" in (f.value or "") for f in embed.fields)
+
+    chart_fis = quant_svc.render_symbol_chart("FIS", timeframe="1d")
+    assert chart_fis.regime.symbol == "XLF"
+
+    bt_nvda = quant_svc.run_cached_backtest("NVDA", timeframe="1d")
+    assert bt_nvda.ab_result.config.regime_symbol == "XLK"
+
+    bt_override = quant_svc.run_cached_backtest(
+        "NVDA",
+        timeframe="1d",
+        overrides=db.QuantOverrides(regime_symbol="SPY"),
+    )
+    assert bt_override.ab_result.config.regime_symbol == "SPY"
+
+    # /watchlist regime override & clear
+    set_res = wl_svc.set_symbol_regime("NVDA", "SPY", validate=False, updated_by="discord:1")
+    assert set_res.action == "set"
+    assert set_res.mapping.regime_symbol == "SPY"
+    assert set_res.mapping.source == "override"
+    reg_embed = db.build_watchlist_regime_embed(set_res)
+    assert "NVDA" in (reg_embed.title or "")
+
+    assert quant_svc.render_symbol_chart("NVDA", timeframe="1d").regime.symbol == "SPY"
+
+    clear_res = wl_svc.clear_symbol_regime("NVDA", updated_by="discord:1")
+    assert clear_res.cleared_override is True
+    assert clear_res.mapping.regime_symbol == "XLK"
+    assert clear_res.mapping.source == "builtin"
+    assert quant_svc.render_symbol_chart("NVDA", timeframe="1d").regime.symbol == "XLK"
+

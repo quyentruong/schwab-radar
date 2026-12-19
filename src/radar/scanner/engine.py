@@ -7,6 +7,7 @@ import math
 import signal
 import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import pandas as pd
@@ -18,6 +19,7 @@ from radar.data import (
     DataLoaderError,
     MarketSession,
     NetworkConnectionError,
+    RegimeMapStore,
     WatchlistStore,
     get_refresh_token_remaining,
     normalize_symbols,
@@ -172,6 +174,17 @@ class SignalScanner:
             if self.watchlist_store is not None
             else normalize_symbols(config.watchlist)
         )
+        self.regime_map_store: RegimeMapStore | None = (
+            RegimeMapStore(
+                state_path=(
+                    config.regime_map_path
+                    if config.regime_map_path is not None
+                    else Path(config.data_dir) / "regime_map.json"
+                )
+            )
+            if config.regime_mode == "auto"
+            else None
+        )
         self.language_store: LanguageStore | None = (
             LanguageStore(
                 state_path=config.language_state_path,
@@ -232,11 +245,13 @@ class SignalScanner:
             self._last_language = effective
         return effective
 
-    def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
-        """Run Tier 1 causal HMM on closed ``SPY`` bars and return latest regime snapshot."""
+    def evaluate_regime_for_symbol(
+        self, regime_symbol: str, regime_df: pd.DataFrame
+    ) -> RegimeSnapshot:
+        """Run Tier 1 causal HMM on closed bars for ``regime_symbol``."""
         snapshot, _ = evaluate_causal_regime(
-            spy_df,
-            regime_symbol=self.config.regime_symbol,
+            regime_df,
+            regime_symbol=regime_symbol,
             n_states=self.config.hmm_n_states,
             vol_window=self.config.hmm_vol_window,
             min_train_bars=self.config.hmm_min_train_bars,
@@ -246,6 +261,31 @@ class SignalScanner:
             random_state=self.config.hmm_random_state,
         )
         return snapshot
+
+    def evaluate_spy_regime(self, spy_df: pd.DataFrame) -> RegimeSnapshot:
+        """Run Tier 1 causal HMM on closed ``SPY`` (or configured default) bars."""
+        return self.evaluate_regime_for_symbol(self.config.regime_symbol, spy_df)
+
+    def _resolve_symbol_regime_map(
+        self, watchlist: Sequence[str], default_regime_symbol: str
+    ) -> dict[str, str]:
+        """Resolve each watchlist symbol to its effective Tier 1 HMM regime benchmark."""
+        if self.config.regime_mode != "auto" or self.regime_map_store is None:
+            return {sym: default_regime_symbol for sym in watchlist}
+        mappings = self.regime_map_store.resolve_many(
+            watchlist,
+            default_regime=default_regime_symbol,
+            regime_mode="auto",
+            auto_discover=True,
+        )
+        return {
+            sym: (
+                mappings[sym].regime_symbol
+                if sym in mappings
+                else default_regime_symbol
+            )
+            for sym in watchlist
+        }
 
     def _evaluate_symbol_detail(
         self,
@@ -366,10 +406,11 @@ class SignalScanner:
 
         if zscore <= self.config.entry_zscore and not regime.allows_long:
             logger.info(
-                "Blocked BUY on %s (Z=%.2f <= %.2f): SPY HMM in High-Vol Regime 2 (%.1f%%).",
+                "Blocked BUY on %s (Z=%.2f <= %.2f): %s HMM in High-Vol Regime 2 (%.1f%%).",
                 symbol,
                 zscore,
                 self.config.entry_zscore,
+                regime.symbol,
                 regime.prob_crash * 100.0,
             )
             return _SymbolEvalDetail(
@@ -889,14 +930,93 @@ class SignalScanner:
         self._record_evaluation(rec, evaluations, watchlist_size)
         return True, paper_snapshot
 
+    def _evaluate_regime_snapshots(
+        self,
+        *,
+        unique_regime_symbols: Sequence[str],
+        default_regime_sym: str,
+        history: dict[str, dict[str, pd.DataFrame]],
+        ref_utc: datetime,
+        errors: list[str],
+    ) -> tuple[dict[str, RegimeSnapshot], dict[str, bool], str | None]:
+        """Evaluate causal HMM once per unique regime symbol and return staleness flags."""
+        max_lag = self.config.max_bar_lag_seconds
+        snapshots: dict[str, RegimeSnapshot] = {}
+        stale_map: dict[str, bool] = {}
+
+        for rsym in unique_regime_symbols:
+            raw_df = (history.get(rsym) or {}).get(self.config.timeframe)
+            closed_df = (
+                filter_closed_bars(raw_df, self.config.timeframe, now_utc=ref_utc)
+                if raw_df is not None
+                else None
+            )
+            if closed_df is None or closed_df.empty:
+                msg = f"No closed {self.config.timeframe} bars available for {rsym}."
+                if rsym == default_regime_sym:
+                    logger.error(msg)
+                    return {}, {}, msg
+                logger.warning("%s Falling back to %s.", msg, default_regime_sym)
+                errors.append(msg)
+                continue
+
+            try:
+                snap = (
+                    self.evaluate_spy_regime(closed_df)
+                    if rsym == default_regime_sym
+                    else self.evaluate_regime_for_symbol(rsym, closed_df)
+                )
+            except Exception as exc:
+                msg = f"Failed evaluating HMM regime on {rsym}: {exc}"
+                if rsym == default_regime_sym:
+                    logger.exception(msg)
+                    return {}, {}, msg
+                logger.warning("%s Falling back to %s.", msg, default_regime_sym)
+                errors.append(msg)
+                continue
+
+            bar_ts = snap.bar_timestamp
+            regime_close_utc = get_bar_close_time_utc(bar_ts, self.config.timeframe)
+            regime_lag_seconds = max(0.0, (ref_utc - regime_close_utc).total_seconds())
+            bar_et_label = bar_ts.tz_convert(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M %Z")
+            is_stale = bool(
+                max_lag is not None and max_lag > 0 and regime_lag_seconds > max_lag
+            )
+            if is_stale:
+                logger.warning(
+                    "Regime symbol %s closed bar is stale (lag=%.0fs > %.0fs); signals & trades blocked.",
+                    rsym,
+                    regime_lag_seconds,
+                    max_lag,
+                )
+            logger.info(
+                "Tier 1 [%s @ %s]: %s (Calm=%.1f%%, Noisy=%.1f%%, HighVol=%.1f%%)",
+                snap.symbol,
+                bar_et_label,
+                snap.label,
+                snap.prob_calm * 100.0,
+                snap.prob_noisy * 100.0,
+                snap.prob_crash * 100.0,
+            )
+            snapshots[rsym] = snap
+            stale_map[rsym] = is_stale
+
+        return snapshots, stale_map, None
+
     def run_scan_cycle(self, now_utc: datetime | None = None) -> ScanSummary:
         """Fetch latest closed candles, update HMM + Kalman signals, execute paper trades & alerts."""
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cycle_id = ref_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        regime_sym = self.config.regime_symbol.strip().upper()
+        default_regime_sym = self.config.regime_symbol.strip().upper()
         self._resolve_language(log_changes=True)
         watchlist = self._resolve_watchlist(log_changes=True)
-        all_symbols = normalize_symbols((regime_sym, *watchlist))
+        symbol_regime_map = self._resolve_symbol_regime_map(
+            watchlist, default_regime_sym
+        )
+        unique_regime_symbols = normalize_symbols(
+            (default_regime_sym, *symbol_regime_map.values())
+        )
+        all_symbols = normalize_symbols((*unique_regime_symbols, *watchlist))
 
         errors: list[str] = []
         triggered: list[SignalEvent] = []
@@ -910,7 +1030,7 @@ class SignalScanner:
                 timeframes=(self.config.timeframe,),
                 extended_hours=self.config.extended_hours,
             )
-            quotes_map = self._fetch_live_quotes_map(all_symbols)
+            quotes_map = self._fetch_live_quotes_map(watchlist)
         except AuthenticationError as exc:
             logger.error("Market data authentication error during scan: %s", exc)
             self._notify_auth_failure(exc, ref_utc)
@@ -923,64 +1043,34 @@ class SignalScanner:
                 errors=(str(exc),),
             )
 
-        spy_raw = (history.get(regime_sym) or {}).get(self.config.timeframe)
-        spy_closed = (
-            filter_closed_bars(spy_raw, self.config.timeframe, now_utc=ref_utc)
-            if spy_raw is not None
-            else None
+        regime_snapshots, regime_stale_map, fatal_regime_err = (
+            self._evaluate_regime_snapshots(
+                unique_regime_symbols=unique_regime_symbols,
+                default_regime_sym=default_regime_sym,
+                history=history,
+                ref_utc=ref_utc,
+                errors=errors,
+            )
         )
-        if spy_closed is None or spy_closed.empty:
-            msg = f"No closed {self.config.timeframe} bars available for {regime_sym}."
-            logger.error(msg)
+        if fatal_regime_err is not None or default_regime_sym not in regime_snapshots:
             return ScanSummary(
                 scanned_at_utc=ref_utc,
                 regime=None,
                 evaluated_symbols=0,
                 triggered_signals=(),
                 suppressed_cooldown=(),
-                errors=(msg,),
+                errors=(fatal_regime_err or f"Missing regime for {default_regime_sym}.",),
             )
 
-        try:
-            regime_snapshot = self.evaluate_spy_regime(spy_closed)
-        except Exception as exc:
-            msg = f"Failed evaluating HMM regime on {regime_sym}: {exc}"
-            logger.exception(msg)
-            return ScanSummary(
-                scanned_at_utc=ref_utc,
-                regime=None,
-                evaluated_symbols=0,
-                triggered_signals=(),
-                suppressed_cooldown=(),
-                errors=(msg,),
+        default_regime_snapshot = regime_snapshots[default_regime_sym]
+        effective_symbol_regime: dict[str, str] = {
+            sym: (
+                symbol_regime_map[sym]
+                if symbol_regime_map.get(sym) in regime_snapshots
+                else default_regime_sym
             )
-
-        bar_ts = regime_snapshot.bar_timestamp
-        regime_close_utc = get_bar_close_time_utc(bar_ts, self.config.timeframe)
-        regime_lag_seconds = max(0.0, (ref_utc - regime_close_utc).total_seconds())
-        bar_et_label = bar_ts.tz_convert(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M %Z")
-
-        max_lag = self.config.max_bar_lag_seconds
-        regime_stale = bool(
-            max_lag is not None and max_lag > 0 and regime_lag_seconds > max_lag
-        )
-        if regime_stale:
-            logger.warning(
-                "Regime symbol %s closed bar is stale (lag=%.0fs > %.0fs); signals & trades blocked.",
-                regime_sym,
-                regime_lag_seconds,
-                max_lag,
-            )
-
-        logger.info(
-            "Tier 1 [%s @ %s]: %s (Calm=%.1f%%, Noisy=%.1f%%, HighVol=%.1f%%)",
-            regime_snapshot.symbol,
-            bar_et_label,
-            regime_snapshot.label,
-            regime_snapshot.prob_calm * 100.0,
-            regime_snapshot.prob_noisy * 100.0,
-            regime_snapshot.prob_crash * 100.0,
-        )
+            for sym in watchlist
+        }
 
         paper_snapshot: PaperAccountSnapshot | None = None
         crash_exit_by_symbol: dict[str, TradeExecutionResult] = {}
@@ -994,36 +1084,45 @@ class SignalScanner:
                 logger.warning(err)
                 errors.append(err)
 
-            if (
-                paper_snapshot is not None
-                and not regime_snapshot.allows_long
-                and not regime_stale
-            ):
-                crash_results = self.paper_trader.handle_crash_regime(
-                    watchlist=watchlist,
-                    bar_timestamp=bar_ts,
-                    snapshot=paper_snapshot,
-                )
-                for res in crash_results:
-                    trade_executions.append(res)
-                    crash_exit_by_symbol[res.symbol] = res
-                    paper_snapshot = self._apply_trade_to_snapshot(paper_snapshot, res)
-                    self.notifier.send_trade_execution(res, regime_snapshot)
-                    if res.action == "FAILED" and res.reason:
-                        errors.append(
-                            f"Paper crash exit failed for {res.symbol}: {res.reason}"
+            if paper_snapshot is not None:
+                grouped_by_regime: dict[str, list[str]] = {}
+                for sym in watchlist:
+                    eff_rsym = effective_symbol_regime[sym]
+                    grouped_by_regime.setdefault(eff_rsym, []).append(sym)
+                for eff_rsym, group_syms in grouped_by_regime.items():
+                    grp_snapshot = regime_snapshots[eff_rsym]
+                    grp_stale = regime_stale_map.get(eff_rsym, False)
+                    if not grp_snapshot.allows_long and not grp_stale:
+                        crash_results = self.paper_trader.handle_crash_regime(
+                            watchlist=group_syms,
+                            bar_timestamp=grp_snapshot.bar_timestamp,
+                            snapshot=paper_snapshot,
                         )
+                        for res in crash_results:
+                            trade_executions.append(res)
+                            crash_exit_by_symbol[res.symbol] = res
+                            paper_snapshot = self._apply_trade_to_snapshot(
+                                paper_snapshot, res
+                            )
+                            self.notifier.send_trade_execution(res, grp_snapshot)
+                            if res.action == "FAILED" and res.reason:
+                                errors.append(
+                                    f"Paper crash exit failed for {res.symbol}: {res.reason}"
+                                )
 
         evaluated_count = 0
         watchlist_size = len(watchlist)
         for sym in watchlist:
+            eff_rsym = effective_symbol_regime[sym]
+            sym_regime_snapshot = regime_snapshots[eff_rsym]
+            sym_regime_stale = regime_stale_map.get(eff_rsym, False)
             raw_df = (history.get(sym) or {}).get(self.config.timeframe)
             ok, paper_snapshot = self._scan_single_symbol(
                 sym=sym,
                 raw_df=raw_df,
                 quotes_map=quotes_map,
-                regime_snapshot=regime_snapshot,
-                regime_stale=regime_stale,
+                regime_snapshot=sym_regime_snapshot,
+                regime_stale=sym_regime_stale,
                 cycle_id=cycle_id,
                 ref_utc=ref_utc,
                 watchlist_size=watchlist_size,
@@ -1055,13 +1154,14 @@ class SignalScanner:
 
         return ScanSummary(
             scanned_at_utc=ref_utc,
-            regime=regime_snapshot,
+            regime=default_regime_snapshot,
             evaluated_symbols=evaluated_count,
             triggered_signals=tuple(triggered),
             suppressed_cooldown=tuple(suppressed),
             errors=tuple(errors),
             evaluations=tuple(evaluations),
             trade_executions=tuple(trade_executions),
+            regimes=dict(regime_snapshots),
         )
 
     def _check_equity_market_session(self, date_et: date) -> MarketSession | None:

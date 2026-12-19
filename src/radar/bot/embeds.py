@@ -24,6 +24,7 @@ from radar.bot.services import (
     BacktestCommandResult,
     RadarSnapshot,
     WatchlistMutationResult,
+    WatchlistRegimeResult,
     WatchlistStatusSnapshot,
 )
 from radar.data import TIMEZONE_ET
@@ -213,35 +214,76 @@ def build_radar_embed(
         inline=False,
     )
 
-    table_lines = [
-        t("bot.embed.radar.table_header", lang=clean_lang),
-        "-" * 52,
-    ]
+    is_multi_regime = snapshot.regime_mode == "auto" and len(snapshot.regimes) > 1
+    if is_multi_regime:
+        sector_regimes = [r for r in snapshot.regimes if r.symbol != reg.symbol]
+        if sector_regimes:
+            embed.add_field(
+                name=t(
+                    "bot.embed.radar.field_sectors",
+                    lang=clean_lang,
+                    count=len(sector_regimes),
+                ),
+                value="\n".join(
+                    f"• `{r.symbol}`: **{get_regime_label(r.regime, lang=clean_lang)}** "
+                    f"(`P_crash={r.prob_crash * 100:.1f}%`)"
+                    for r in sector_regimes
+                )[:1020],
+                inline=False,
+            )
+
+    if is_multi_regime:
+        table_lines = [
+            t("bot.embed.radar.table_header_etf", lang=clean_lang),
+            "-" * 58,
+        ]
+    else:
+        table_lines = [
+            t("bot.embed.radar.table_header", lang=clean_lang),
+            "-" * 52,
+        ]
     for row in snapshot.rows:
+        etf_col = (row.regime_symbol or reg.symbol)[:5]
+        row_allows_long = (
+            row.regime_allows_long
+            if row.regime_allows_long is not None
+            else reg.allows_long
+        )
         if (
             row.status != "OK"
             or row.kalman_zscore is None
             or row.close_price is None
             or row.kalman_trend is None
         ):
-            table_lines.append(
-                f"{row.symbol:<6} {'-':>9} {'-':>9} {'-':>7} {'-':>8}  {row.status}"
-            )
+            if is_multi_regime:
+                table_lines.append(
+                    f"{row.symbol:<6} {etf_col:<5} {'-':>9} {'-':>9} {'-':>7} {'-':>8}  {row.status}"
+                )
+            else:
+                table_lines.append(
+                    f"{row.symbol:<6} {'-':>9} {'-':>9} {'-':>7} {'-':>8}  {row.status}"
+                )
             continue
         note = ""
         if row.kalman_zscore <= snapshot.entry_zscore:
             note = (
                 t("bot.embed.radar.note_buy", lang=clean_lang)
-                if reg.allows_long
+                if row_allows_long
                 else t("bot.embed.radar.note_blocked", lang=clean_lang)
             )
         elif row.kalman_zscore >= snapshot.exit_zscore:
             note = t("bot.embed.radar.note_exit", lang=clean_lang)
         dev_str = f"{row.deviation_pct:+.2f}%" if row.deviation_pct is not None else "-"
-        table_lines.append(
-            f"{row.symbol:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
-            f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
-        )
+        if is_multi_regime:
+            table_lines.append(
+                f"{row.symbol:<6} {etf_col:<5} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
+                f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
+            )
+        else:
+            table_lines.append(
+                f"{row.symbol:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
+                f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
+            )
 
     table_text = "\n".join(table_lines)
     if len(table_text) > 980:
@@ -439,6 +481,21 @@ def build_watchlist_status_embed(
         inline=False,
     )
 
+    if snapshot.regime_mode == "auto" and snapshot.regime_map:
+        pairs: list[str] = []
+        for sym in snapshot.symbols:
+            mapping = snapshot.regime_map.get(sym)
+            if mapping is None:
+                continue
+            mark = "*" if mapping.source == "override" else ""
+            pairs.append(f"`{sym}->{mapping.regime_symbol}{mark}`")
+        if pairs:
+            embed.add_field(
+                name=t("bot.embed.wl_status.field_regime_map", lang=clean_lang),
+                value=(" ".join(pairs))[:1020],
+                inline=False,
+            )
+
     if snapshot.missing_cache_symbols:
         cache_val = t(
             "bot.embed.wl_status.cache_missing",
@@ -567,6 +624,61 @@ def build_watchlist_mutation_embed(
         value=wl_line[:1020],
         inline=False,
     )
+    return embed
+
+
+def build_watchlist_regime_embed(
+    result: WatchlistRegimeResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/watchlist regime``."""
+    clean_lang = normalize_language(lang)
+    m = result.mapping
+    has_failure = bool(result.failed_validation)
+    color = DISCORD_COLOR_ALERT_RED if has_failure else DISCORD_COLOR_CALM
+    if result.action == "view":
+        color = DISCORD_COLOR_HEARTBEAT_OK
+        title = t("bot.embed.wl_regime.title_view", lang=clean_lang, symbol=m.symbol)
+    elif result.action == "set":
+        title = t("bot.embed.wl_regime.title_set", lang=clean_lang, symbol=m.symbol)
+    else:
+        title = t("bot.embed.wl_regime.title_clear", lang=clean_lang, symbol=m.symbol)
+
+    embed = discord.Embed(
+        title=title,
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    sector_str = m.sector or t("bot.embed.wl_regime.sector_unknown", lang=clean_lang)
+    embed.add_field(
+        name=t("bot.embed.wl_regime.field_mapping", lang=clean_lang),
+        value=t(
+            "bot.embed.wl_regime.mapping_value",
+            lang=clean_lang,
+            symbol=m.symbol,
+            regime_symbol=m.regime_symbol,
+            sector=sector_str,
+            source=m.source,
+        ),
+        inline=False,
+    )
+    if result.action == "clear" and not result.cleared_override:
+        embed.add_field(
+            name=t("bot.embed.wl_mut.field_status", lang=clean_lang),
+            value=t("bot.embed.wl_regime.no_override", lang=clean_lang, symbol=m.symbol),
+            inline=False,
+        )
+    if result.failed_validation:
+        err_lines = [
+            f"• `{sym}`: {reason[:160]}" for sym, reason in result.failed_validation[:5]
+        ]
+        embed.add_field(
+            name=t("bot.embed.wl_mut.field_api_failed", lang=clean_lang),
+            value="\n".join(err_lines)[:1020],
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.wl_regime.footer", lang=clean_lang))
     return embed
 
 

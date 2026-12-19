@@ -76,12 +76,12 @@ def format_watchlist_summary(results: Sequence[ABComparisonResult]) -> str:
 
     tf = results[0].config.timeframe
     header = (
-        f"\n{'=' * 94}\n"
+        f"\n{'=' * 102}\n"
         f"WATCHLIST SUMMARY ({len(results)} symbols | Timeframe: {tf})\n"
-        f"{'-' * 94}\n"
-        f"{'Symbol':<8} {'A Ret':>10} {'B Ret':>10} {'B&H Ret':>10} "
+        f"{'-' * 102}\n"
+        f"{'Symbol':<8} {'Regime':<7} {'A Ret':>10} {'B Ret':>10} {'B&H Ret':>10} "
         f"{'A Sharpe':>9} {'B Sharpe':>9} {'B MaxDD':>10} {'Blocked':>9}\n"
-        f"{'-' * 94}"
+        f"{'-' * 102}"
     )
     lines = [header]
     for res in results:
@@ -91,6 +91,7 @@ def format_watchlist_summary(results: Sequence[ABComparisonResult]) -> str:
         blocked_count = _count_blocked_buys(res)
         lines.append(
             f"{res.config.target_symbol:<8} "
+            f"{res.config.regime_symbol:<7} "
             f"{ma['total_return_pct']:>9.2f}% "
             f"{mb['total_return_pct']:>9.2f}% "
             f"{mh['total_return_pct']:>9.2f}% "
@@ -99,5 +100,5 @@ def format_watchlist_summary(results: Sequence[ABComparisonResult]) -> str:
             f"{mb['max_drawdown_pct']:>9.2f}% "
             f"{blocked_count:>9d}"
         )
-    lines.append("=" * 94)
+    lines.append("=" * 102)
     return "\n".join(lines)

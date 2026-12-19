@@ -56,6 +56,7 @@ from radar.bot.embeds import (
     build_radar_embed,
     build_status_embed,
     build_watchlist_mutation_embed,
+    build_watchlist_regime_embed,
     build_watchlist_status_embed,
 )
 from radar.bot.inspectors import (
@@ -75,6 +76,7 @@ from radar.bot.services import (
     RadarSnapshot,
     RadarSymbolRow,
     WatchlistMutationResult,
+    WatchlistRegimeResult,
     WatchlistService,
     WatchlistStatusSnapshot,
 )
@@ -124,6 +126,7 @@ __all__ = [
     "ServiceStatusSnapshot",
     "SystemdServiceInspector",
     "WatchlistMutationResult",
+    "WatchlistRegimeResult",
     "WatchlistService",
     "WatchlistStatusSnapshot",
     "_normalize_ephemeral_mode",
@@ -139,6 +142,7 @@ __all__ = [
     "build_radar_embed",
     "build_status_embed",
     "build_watchlist_mutation_embed",
+    "build_watchlist_regime_embed",
     "build_watchlist_status_embed",
     "configure_bot_logging",
     "format_bytes_human",

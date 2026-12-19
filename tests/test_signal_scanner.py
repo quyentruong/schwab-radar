@@ -973,6 +973,7 @@ def test_scanner_hot_reloads_watchlist_overlay_between_cycles(tmp_path: Path) ->
     cfg = ss.ScannerConfig(
         watchlist=("SPY", "NVDA"),
         watchlist_state_path=wl_path,
+        regime_mode="fixed",
         timeframe="1h",
         data_dir=tmp_path,
         cooldown_state_path=tmp_path / "alert_cooldowns.json",
@@ -1024,6 +1025,7 @@ def test_scanner_hot_reloads_language_state_between_cycles(tmp_path: Path) -> No
     cfg = ss.ScannerConfig(
         watchlist=("SPY", "NVDA"),
         timeframe="1h",
+        regime_mode="fixed",
         data_dir=tmp_path,
         cooldown_state_path=tmp_path / "alert_cooldowns.json",
         language_mode="auto",
@@ -1044,3 +1046,112 @@ def test_scanner_hot_reloads_language_state_between_cycles(tmp_path: Path) -> No
     lang_store.set_mode("en", updated_by="discord:99")
     scanner.run_scan_cycle(now_utc=ref_utc)
     assert notifier.language == "en"
+
+
+def test_scanner_multi_regime_dedup_fallback_and_paper_crash_isolation(
+    tmp_path: Path,
+) -> None:
+    import radar.execution as pt
+
+    spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
+    now_ok = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
+    bar_ts = spy_df.index[-1]
+
+    frames = {
+        "SPY": spy_df,
+        "XLK": spy_df,
+        "XLF": spy_df,
+        # Intentionally omit XLI so BA falls back to SPY.
+        "AAPL": dip_df,
+        "MSFT": dip_df,
+        "FIS": dip_df,
+        "BA": dip_df,
+    }
+
+    loader = MagicMock()
+    loader.provider_name = "alpaca"
+    loader.update_watchlist_history.side_effect = lambda symbols, timeframes, extended_hours=False: {
+        s: {timeframes[0]: frames[s]} for s in symbols if s in frames
+    }
+    loader.get_realtime_quotes.side_effect = lambda symbols: pd.DataFrame(
+        {"last_price": [95.0 for _ in symbols], "net_percent_change": [-2.0 for _ in symbols]},
+        index=pd.Index(symbols, name="symbol"),
+    )
+
+    notifier = MagicMock()
+    notifier.send_signal_alert.return_value = True
+
+    alpaca_session = MagicMock()
+    alpaca_session.request.side_effect = [
+        _make_response(
+            200,
+            {"equity": "100000", "cash": "50000", "buying_power": "50000", "last_equity": "100000"},
+        ),
+        # Open positions in AAPL (XLK=Calm) and FIS (XLF=Crash).
+        _make_response(
+            200,
+            [
+                {"symbol": "AAPL", "qty": "5", "market_value": "1000", "avg_entry_price": "200", "current_price": "210", "unrealized_pl": "50", "unrealized_plpc": "0.05"},
+                {"symbol": "FIS", "qty": "10", "market_value": "800", "avg_entry_price": "75", "current_price": "80", "unrealized_pl": "50", "unrealized_plpc": "0.067"},
+            ],
+        ),
+        _make_response(200, []),
+        # Only FIS should be liquidated by XLF crash regime!
+        _make_response(200, {"id": "fis-exit-1", "status": "accepted"}),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=dl.AlpacaConfig(api_key="PK", api_secret="SK"),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True, fixed_notional=1000.0, max_open_positions=5, crash_exit_policy="profitable"
+        ),
+        session=alpaca_session,
+    )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("AAPL", "MSFT", "FIS", "BA"),
+        timeframe="1h",
+        regime_mode="auto",
+        regime_symbol="SPY",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "alert_cooldowns.json",
+        max_bar_lag_seconds=900.0,
+        dry_run=True,
+    )
+    scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
+
+    hmm_calls: list[str] = []
+
+    def _fake_eval(rsym: str, _df: pd.DataFrame) -> ss.RegimeSnapshot:
+        hmm_calls.append(rsym)
+        is_crash = rsym == "XLF"
+        return ss.RegimeSnapshot(
+            symbol=rsym,
+            bar_timestamp=bar_ts,
+            regime=2 if is_crash else 0,
+            label="State 2: High-Vol Crash" if is_crash else "State 0: Calm Growth",
+            prob_calm=0.05 if is_crash else 0.90,
+            prob_noisy=0.05 if is_crash else 0.08,
+            prob_crash=0.90 if is_crash else 0.02,
+        )
+
+    scanner.evaluate_regime_for_symbol = MagicMock(side_effect=_fake_eval)  # type: ignore[method-assign]
+    summary = scanner.run_scan_cycle(now_utc=now_ok)
+
+    # Deduplicated: XLK evaluated once even though AAPL & MSFT both use it.
+    assert hmm_calls.count("XLK") == 1
+    assert hmm_calls.count("XLF") == 1
+    assert hmm_calls.count("SPY") == 1
+    assert "XLI" not in hmm_calls
+
+    # Check per-symbol regime mapping and fallback (BA -> SPY).
+    eval_by_sym = {rec.symbol: rec for rec in summary.evaluations}
+    assert eval_by_sym["AAPL"].regime_symbol == "XLK"
+    assert eval_by_sym["MSFT"].regime_symbol == "XLK"
+    assert eval_by_sym["FIS"].regime_symbol == "XLF"
+    assert eval_by_sym["BA"].regime_symbol == "SPY"
+
+    # Crash exit isolated to XLF group (FIS), not AAPL!
+    crash_syms = [res.symbol for res in summary.trade_executions if res.side == "SELL"]
+    assert crash_syms == ["FIS"]
+    assert eval_by_sym["FIS"].decision == "BLOCKED_HMM_CRASH"
+
