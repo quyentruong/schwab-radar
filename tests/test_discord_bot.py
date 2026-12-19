@@ -1227,3 +1227,329 @@ def test_autodelete_target_channel_allowlist_guard(tmp_path: Path) -> None:
             await bot.close()
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# CLI Parameter Parity for Bot Slash Commands
+# ---------------------------------------------------------------------------
+
+
+def test_quant_overrides_validation() -> None:
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({123}),
+    )
+    resolved = db.ResolvedQuantParams.from_config(
+        cfg,
+        db.QuantOverrides(
+            regime_symbol="qqq",
+            window_type="ROLLING",
+            rolling_window=400,
+            min_train_bars=200,
+            retrain_interval=10,
+            kalman_process_var=5e-5,
+            kalman_measurement_var=2e-3,
+            kalman_zscore_window=15,
+            entry_zscore=-2.0,
+            exit_zscore=1.5,
+        ),
+    )
+    assert resolved.regime_symbol == "QQQ"
+    assert resolved.window_type == "rolling"
+    assert resolved.rolling_window == 400
+    assert resolved.min_train_bars == 200
+    assert resolved.retrain_interval == 10
+    assert resolved.kalman_process_var == pytest.approx(5e-5)
+    assert resolved.kalman_measurement_var == pytest.approx(2e-3)
+    assert resolved.kalman_zscore_window == 15
+    assert resolved.entry_zscore == pytest.approx(-2.0)
+    assert resolved.exit_zscore == pytest.approx(1.5)
+
+    assert db.QuantOverrides().is_empty() is True
+    assert db.QuantOverrides(entry_zscore=-2.0).is_empty() is False
+
+    invalid_cases = [
+        db.QuantOverrides(regime_symbol=""),
+        db.QuantOverrides(regime_symbol="--bad"),
+        db.QuantOverrides(window_type="invalid"),
+        db.QuantOverrides(rolling_window=10),
+        db.QuantOverrides(min_train_bars=10),
+        db.QuantOverrides(retrain_interval=0),
+        db.QuantOverrides(kalman_process_var=0.0),
+        db.QuantOverrides(kalman_measurement_var=-1.0),
+        db.QuantOverrides(kalman_zscore_window=2),
+        db.QuantOverrides(entry_zscore=1.5, exit_zscore=1.0),
+        db.QuantOverrides(entry_zscore=float("nan")),
+    ]
+    for bad in invalid_cases:
+        with pytest.raises(ValueError):
+            db.ResolvedQuantParams.from_config(cfg, bad)
+
+
+def test_quant_services_accept_cli_parity_overrides(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    rng = np.random.default_rng(19)
+    qqq_rets = rng.normal(0.0008, 0.008, size=320)
+    qqq_close = 380.0 * np.exp(np.cumsum(qqq_rets))
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    store.save("QQQ", "1d", _make_daily_ohlcv(qqq_close))
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        watchlist=("NVDA", "AAPL"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+        auto_fetch_missing_cache=False,
+    )
+    svc = db.QuantRadarService(config=cfg)
+    overrides = db.QuantOverrides(
+        regime_symbol="qqq",
+        window_type="rolling",
+        rolling_window=200,
+        min_train_bars=120,
+        retrain_interval=15,
+        kalman_process_var=2e-4,
+        kalman_measurement_var=1.5e-3,
+        kalman_zscore_window=15,
+        entry_zscore=-2.0,
+        exit_zscore=1.5,
+    )
+
+    radar_snap = svc.build_radar_snapshot(
+        "1d", symbols="AAPL, NVDA", overrides=overrides, lang="en"
+    )
+    assert radar_snap.regime.symbol == "QQQ"
+    assert radar_snap.entry_zscore == pytest.approx(-2.0)
+    assert radar_snap.exit_zscore == pytest.approx(1.5)
+    assert {r.symbol for r in radar_snap.rows} == {"AAPL", "NVDA"}
+
+    chart_res = svc.render_symbol_chart("NVDA", "1d", overrides=overrides, lang="en")
+    assert chart_res.regime.symbol == "QQQ"
+    assert chart_res.png_bytes.startswith(b"\x89PNG")
+
+    bt_res = svc.run_cached_backtest(
+        "NVDA",
+        "1d",
+        exit_on_crash=True,
+        slippage_bps=12.5,
+        overrides=overrides,
+        lang="en",
+    )
+    bt_cfg = bt_res.ab_result.config
+    assert bt_cfg.regime_symbol == "QQQ"
+    assert bt_cfg.hmm_window_type == "rolling"
+    assert bt_cfg.hmm_rolling_window == 200
+    assert bt_cfg.hmm_min_train_bars == 120
+    assert bt_cfg.hmm_retrain_interval == 15
+    assert bt_cfg.kalman_process_var == pytest.approx(2e-4)
+    assert bt_cfg.kalman_measurement_var == pytest.approx(1.5e-3)
+    assert bt_cfg.kalman_zscore_window == 15
+    assert bt_cfg.entry_zscore == pytest.approx(-2.0)
+    assert bt_cfg.exit_zscore == pytest.approx(1.5)
+    assert bt_cfg.slippage_rate == pytest.approx(12.5 / 10_000.0)
+    assert bt_cfg.exit_on_crash_regime is True
+
+    embed_en = db.build_backtest_embed(bt_res, lang="en")
+    desc_en = embed_en.description or ""
+    assert "QQQ" in desc_en
+    assert "-2.00" in desc_en
+    assert "+1.50" in desc_en
+    assert "rolling/200" in desc_en
+    assert "ON" in desc_en
+
+    embed_vi = db.build_backtest_embed(bt_res, lang="vi")
+    assert "QQQ" in (embed_vi.description or "")
+    assert "Thoát khi sập: `ON`" in (embed_vi.description or "")
+
+    with pytest.raises(ValueError, match="slippage_bps"):
+        svc.run_cached_backtest("NVDA", "1d", slippage_bps=-1.0)
+    with pytest.raises(ValueError):
+        svc.build_radar_snapshot("1d", symbols="--bad-flag")
+    with pytest.raises(ValueError):
+        svc.render_symbol_chart("../SPY", "1d")
+    with pytest.raises(ValueError):
+        svc.run_cached_backtest("../SPY", "1d")
+
+
+def test_dry_run_scan_passes_cli_parity_flags_and_rejects_bad_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_cmds: list[tuple[str, ...]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"Scan complete", b""
+
+        def kill(self) -> None:
+            pass
+
+    async def _fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    service = db.DryRunScanService(scanner_script=Path("main.py"))
+
+    code, out = asyncio.run(
+        service.run_dry_scan(
+            timeframe="15m",
+            symbols="spy, qqq",
+            provider="alpaca",
+            overrides=db.QuantOverrides(
+                regime_symbol="qqq",
+                window_type="rolling",
+                rolling_window=400,
+                min_train_bars=200,
+                retrain_interval=10,
+                kalman_process_var=5e-5,
+                kalman_measurement_var=2e-3,
+                kalman_zscore_window=15,
+                entry_zscore=-2.0,
+                exit_zscore=1.5,
+            ),
+            alert_on_exit=True,
+            max_bar_lag=120.0,
+        )
+    )
+    assert code == 0
+    assert out == "Scan complete"
+    cmd = list(captured_cmds[0])
+    for expected_flag in (
+        "--timeframe",
+        "15m",
+        "--provider",
+        "alpaca",
+        "--symbols",
+        "SPY",
+        "QQQ",
+        "--regime-symbol",
+        "QQQ",
+        "--window-type",
+        "rolling",
+        "--rolling-window",
+        "400",
+        "--min-train-bars",
+        "200",
+        "--retrain-interval",
+        "10",
+        "--kalman-q",
+        "5e-05",
+        "--kalman-r",
+        "0.002",
+        "--kalman-window",
+        "15",
+        "--entry-z",
+        "-2.0",
+        "--exit-z",
+        "1.5",
+        "--alert-on-exit",
+        "--max-bar-lag",
+        "120.0",
+    ):
+        assert expected_flag in cmd
+    # Safety invariant: never expose live/paper order flags on Discord /scan-now
+    assert "--enable-paper-trade" not in cmd
+    assert "--order-notional" not in cmd
+
+    with pytest.raises(ValueError):
+        asyncio.run(service.run_dry_scan(symbols="--enable-paper-trade"))
+    with pytest.raises(ValueError):
+        asyncio.run(
+            service.run_dry_scan(
+                overrides=db.QuantOverrides(regime_symbol="--bad")
+            )
+        )
+    with pytest.raises(ValueError):
+        asyncio.run(service.run_dry_scan(provider="unknown"))
+    with pytest.raises(ValueError):
+        asyncio.run(service.run_dry_scan(max_bar_lag=-10.0))
+
+    # Inherits BotConfig defaults (--data-dir, --format, --regime-symbol, --entry-z)
+    # and catches single-sided exit_z conflict against configured entry_z.
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        data_dir=Path("/tmp/custom-data"),
+        file_format="csv",
+        regime_symbol="QQQ",
+        entry_zscore=-2.2,
+        exit_zscore=1.4,
+    )
+    cfg_service = db.DryRunScanService(scanner_script=Path("main.py"), config=cfg)
+    captured_cmds.clear()
+    code2, _ = asyncio.run(cfg_service.run_dry_scan(timeframe="1h"))
+    assert code2 == 0
+    cmd2 = list(captured_cmds[0])
+    assert "--data-dir" in cmd2 and "/tmp/custom-data" in cmd2
+    assert "--format" in cmd2 and "csv" in cmd2
+    assert "--regime-symbol" in cmd2 and "QQQ" in cmd2
+    assert "--entry-z" in cmd2 and "-2.2" in cmd2
+    assert "--exit-z" in cmd2 and "1.4" in cmd2
+
+    with pytest.raises(ValueError, match="entry_z"):
+        asyncio.run(
+            cfg_service.run_dry_scan(
+                timeframe="1h",
+                overrides=db.QuantOverrides(exit_zscore=-2.5),
+            )
+        )
+
+
+def test_bot_slash_commands_expose_cli_parity_parameters_within_discord_limits(
+    tmp_path: Path,
+) -> None:
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({12345}),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        watchlist_path=tmp_path / "watchlist.json",
+    )
+
+    async def _inspect() -> dict[str, set[str]]:
+        bot = db.SchwabRadarBot(config=cfg)
+        try:
+            params_by_cmd: dict[str, set[str]] = {}
+            for cmd in bot.tree.get_commands():
+                if isinstance(cmd, app_commands.Command):
+                    params_by_cmd[cmd.name] = {p.name for p in cmd.parameters}
+            return params_by_cmd
+        finally:
+            await bot.close()
+
+    params = asyncio.run(_inspect())
+    quant_shared = {
+        "regime_symbol",
+        "entry_z",
+        "exit_z",
+        "window_type",
+        "rolling_window",
+        "min_train_bars",
+        "retrain_interval",
+        "kalman_q",
+        "kalman_r",
+        "kalman_window",
+    }
+    assert {"symbol", "timeframe", "exit_on_crash", "slippage_bps", *quant_shared}.issubset(
+        params["backtest"]
+    )
+    assert {"timeframe", "symbols", *quant_shared}.issubset(params["radar"])
+    assert {"symbol", "timeframe", *quant_shared}.issubset(params["chart"])
+    assert {
+        "timeframe",
+        "symbols",
+        "provider",
+        "alert_on_exit",
+        "max_bar_lag",
+        *quant_shared,
+    }.issubset(params["scan-now"])
+    assert "enable_paper_trade" not in params["scan-now"]
+    for name, pset in params.items():
+        assert len(pset) <= 25, f"Command /{name} exceeds Discord 25-option limit"

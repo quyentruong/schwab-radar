@@ -14,10 +14,16 @@ from radar.bot.client import SchwabRadarBot, configure_bot_logging
 from radar.bot.config import (
     DEFAULT_SERVICE_NAME,
     SUPPORTED_SYSTEMD_MODES,
+    SUPPORTED_WINDOW_TYPES,
     BotConfig,
     load_bot_config_from_env,
 )
-from radar.data import DEFAULT_DATA_DIR, SUPPORTED_TIMEFRAMES, ConfigurationError
+from radar.data import (
+    DEFAULT_DATA_DIR,
+    SUPPORTED_FORMATS,
+    SUPPORTED_TIMEFRAMES,
+    ConfigurationError,
+)
 from radar.i18n import SUPPORTED_LANGUAGE_MODES
 from radar.scanner import _collect_env_secrets
 from radar.telemetry import DEFAULT_LOG_DIR
@@ -58,6 +64,77 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default="1h",
         choices=SUPPORTED_TIMEFRAMES,
         help="Default candle timeframe for /radar, /chart, and /scan-now (default: 1h)",
+    )
+    parser.add_argument(
+        "--regime-symbol",
+        default="SPY",
+        help="Default market regime ticker for Tier 1 HMM (default: SPY)",
+    )
+    parser.add_argument(
+        "--format",
+        default="parquet",
+        choices=SUPPORTED_FORMATS,
+        help="Local OHLCV cache file format (default: parquet)",
+    )
+    parser.add_argument(
+        "--window-type",
+        default="expanding",
+        choices=SUPPORTED_WINDOW_TYPES,
+        help="Default HMM training window mode (default: expanding)",
+    )
+    parser.add_argument(
+        "--rolling-window",
+        type=int,
+        default=504,
+        help="Default lookback bars when --window-type rolling (default: 504)",
+    )
+    parser.add_argument(
+        "--min-train-bars",
+        type=int,
+        default=252,
+        help="Default minimum bars before first HMM fit (default: 252)",
+    )
+    parser.add_argument(
+        "--retrain-interval",
+        type=int,
+        default=21,
+        help="Default bars between causal HMM refits (default: 21)",
+    )
+    parser.add_argument(
+        "--kalman-q",
+        type=float,
+        default=1e-4,
+        help="Default Kalman process variance Q (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--kalman-r",
+        type=float,
+        default=1e-3,
+        help="Default Kalman measurement variance R (default: 1e-3)",
+    )
+    parser.add_argument(
+        "--kalman-window",
+        type=int,
+        default=20,
+        help="Default rolling window for causal Kalman Z-score (default: 20)",
+    )
+    parser.add_argument(
+        "--entry-z",
+        type=float,
+        default=-1.5,
+        help="Default Kalman Z-score long entry threshold (default: -1.5)",
+    )
+    parser.add_argument(
+        "--exit-z",
+        type=float,
+        default=1.0,
+        help="Default Kalman Z-score exit threshold (default: 1.0)",
+    )
+    parser.add_argument(
+        "--cooldown-hours",
+        type=float,
+        default=4.0,
+        help="Cooldown window in hours shown by /status and /cooldowns (default: 4.0)",
     )
     parser.add_argument(
         "--data-dir",
@@ -146,8 +223,20 @@ def run_from_args(args: argparse.Namespace) -> int:
             service_name=args.service_name,
             systemd_mode=args.systemd_mode,
             timeframe=args.timeframe,
+            regime_symbol=args.regime_symbol,
+            file_format=args.format,
             data_dir=args.data_dir,
             log_dir=args.log_dir,
+            cooldown_hours=args.cooldown_hours,
+            hmm_window_type=args.window_type,
+            hmm_rolling_window=args.rolling_window,
+            hmm_min_train_bars=args.min_train_bars,
+            hmm_retrain_interval=args.retrain_interval,
+            kalman_process_var=args.kalman_q,
+            kalman_measurement_var=args.kalman_r,
+            kalman_zscore_window=args.kalman_window,
+            entry_zscore=args.entry_z,
+            exit_zscore=args.exit_z,
             language_mode=args.lang,
         )
     except (ConfigurationError, ValueError) as exc:

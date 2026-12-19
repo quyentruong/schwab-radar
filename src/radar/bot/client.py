@@ -24,6 +24,7 @@ from radar.bot.config import (
     MAX_LOG_LINES,
     AuthorizationGuard,
     BotConfig,
+    QuantOverrides,
     _regime_color,
     format_duration_compact,
 )
@@ -65,6 +66,48 @@ logger = logging.getLogger(__name__)
 def _ls(key: str) -> app_commands.locale_str:
     """Create a ``locale_str`` backed by the English catalog for ``RadarCommandTranslator``."""
     return app_commands.locale_str(t(key, lang="en")[:100], key=key)
+
+
+def _window_type_choices() -> list[app_commands.Choice[str]]:
+    return [
+        app_commands.Choice(name=_ls("bot.choice.window_type.expanding"), value="expanding"),
+        app_commands.Choice(name=_ls("bot.choice.window_type.rolling"), value="rolling"),
+    ]
+
+
+def _provider_choices() -> list[app_commands.Choice[str]]:
+    return [
+        app_commands.Choice(name=_ls("bot.choice.provider.alpaca"), value="alpaca"),
+        app_commands.Choice(name=_ls("bot.choice.provider.schwab"), value="schwab"),
+    ]
+
+
+def _build_quant_overrides(
+    *,
+    regime_symbol: str | None = None,
+    window_type: str | None = None,
+    rolling_window: int | None = None,
+    min_train_bars: int | None = None,
+    retrain_interval: int | None = None,
+    kalman_q: float | None = None,
+    kalman_r: float | None = None,
+    kalman_window: int | None = None,
+    entry_z: float | None = None,
+    exit_z: float | None = None,
+) -> QuantOverrides | None:
+    ov = QuantOverrides(
+        regime_symbol=regime_symbol,
+        window_type=window_type,
+        rolling_window=rolling_window,
+        min_train_bars=min_train_bars,
+        retrain_interval=retrain_interval,
+        kalman_process_var=kalman_q,
+        kalman_measurement_var=kalman_r,
+        kalman_zscore_window=kalman_window,
+        entry_zscore=entry_z,
+        exit_zscore=exit_z,
+    )
+    return None if ov.is_empty() else ov
 
 
 def configure_bot_logging(
@@ -116,7 +159,10 @@ class SchwabRadarBot(discord.Client):
         self.quant_service = QuantRadarService(config=config)
         self.watchlist_service = WatchlistService(config=config, secrets=self.secrets)
         self.portfolio_service = PortfolioService()
-        self.dry_scan_service = DryRunScanService(secrets=self.secrets)
+        self.dry_scan_service = DryRunScanService(
+            secrets=self.secrets,
+            config=config,
+        )
         self.language_store: LanguageStore | None = (
             LanguageStore(
                 state_path=config.language_path,
@@ -277,25 +323,67 @@ class SchwabRadarBot(discord.Client):
             name="radar",
             description=_ls("bot.cmd.radar.desc"),
         )
-        @app_commands.describe(timeframe=_ls("bot.cmd.radar.param.timeframe"))
+        @app_commands.describe(
+            timeframe=_ls("bot.cmd.radar.param.timeframe"),
+            symbols=_ls("bot.cmd.radar.param.symbols"),
+            regime_symbol=_ls("bot.cmd.quant.param.regime_symbol"),
+            entry_z=_ls("bot.cmd.quant.param.entry_z"),
+            exit_z=_ls("bot.cmd.quant.param.exit_z"),
+            window_type=_ls("bot.cmd.quant.param.window_type"),
+            rolling_window=_ls("bot.cmd.quant.param.rolling_window"),
+            min_train_bars=_ls("bot.cmd.quant.param.min_train_bars"),
+            retrain_interval=_ls("bot.cmd.quant.param.retrain_interval"),
+            kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
+            kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
+            kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+        )
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1h", value="1h"),
                 app_commands.Choice(name="15m", value="15m"),
                 app_commands.Choice(name="1d", value="1d"),
-            ]
+            ],
+            window_type=_window_type_choices(),
         )
         async def radar_cmd(
-            interaction: discord.Interaction, timeframe: str | None = None
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+            symbols: str | None = None,
+            regime_symbol: str | None = None,
+            entry_z: app_commands.Range[float, -10.0, 0.0] | None = None,
+            exit_z: app_commands.Range[float, -5.0, 10.0] | None = None,
+            window_type: str | None = None,
+            rolling_window: app_commands.Range[int, 30, 5000] | None = None,
+            min_train_bars: app_commands.Range[int, 30, 5000] | None = None,
+            retrain_interval: app_commands.Range[int, 1, 500] | None = None,
+            kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_window: app_commands.Range[int, 5, 500] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
                 return
             lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            overrides = _build_quant_overrides(
+                regime_symbol=regime_symbol,
+                window_type=window_type,
+                rolling_window=rolling_window,
+                min_train_bars=min_train_bars,
+                retrain_interval=retrain_interval,
+                kalman_q=kalman_q,
+                kalman_r=kalman_r,
+                kalman_window=kalman_window,
+                entry_z=entry_z,
+                exit_z=exit_z,
+            )
             async with self.heavy_semaphore:
                 snapshot = await asyncio.to_thread(
-                    self.quant_service.build_radar_snapshot, timeframe, lang=lang
+                    self.quant_service.build_radar_snapshot,
+                    timeframe,
+                    symbols=symbols,
+                    overrides=overrides,
+                    lang=lang,
                 )
             await interaction.followup.send(
                 embed=build_radar_embed(snapshot, lang=lang), ephemeral=ephemeral
@@ -308,29 +396,63 @@ class SchwabRadarBot(discord.Client):
         @app_commands.describe(
             symbol=_ls("bot.cmd.chart.param.symbol"),
             timeframe=_ls("bot.cmd.chart.param.timeframe"),
+            regime_symbol=_ls("bot.cmd.quant.param.regime_symbol"),
+            entry_z=_ls("bot.cmd.quant.param.entry_z"),
+            exit_z=_ls("bot.cmd.quant.param.exit_z"),
+            window_type=_ls("bot.cmd.quant.param.window_type"),
+            rolling_window=_ls("bot.cmd.quant.param.rolling_window"),
+            min_train_bars=_ls("bot.cmd.quant.param.min_train_bars"),
+            retrain_interval=_ls("bot.cmd.quant.param.retrain_interval"),
+            kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
+            kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
+            kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
         )
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1h", value="1h"),
                 app_commands.Choice(name="15m", value="15m"),
                 app_commands.Choice(name="1d", value="1d"),
-            ]
+            ],
+            window_type=_window_type_choices(),
         )
         async def chart_cmd(
             interaction: discord.Interaction,
             symbol: str,
             timeframe: str | None = None,
+            regime_symbol: str | None = None,
+            entry_z: app_commands.Range[float, -10.0, 0.0] | None = None,
+            exit_z: app_commands.Range[float, -5.0, 10.0] | None = None,
+            window_type: str | None = None,
+            rolling_window: app_commands.Range[int, 30, 5000] | None = None,
+            min_train_bars: app_commands.Range[int, 30, 5000] | None = None,
+            retrain_interval: app_commands.Range[int, 1, 500] | None = None,
+            kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_window: app_commands.Range[int, 5, 500] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
                 return
             lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            overrides = _build_quant_overrides(
+                regime_symbol=regime_symbol,
+                window_type=window_type,
+                rolling_window=rolling_window,
+                min_train_bars=min_train_bars,
+                retrain_interval=retrain_interval,
+                kalman_q=kalman_q,
+                kalman_r=kalman_r,
+                kalman_window=kalman_window,
+                entry_z=entry_z,
+                exit_z=exit_z,
+            )
             async with self.heavy_semaphore:
                 rendered = await asyncio.to_thread(
                     self.quant_service.render_symbol_chart,
                     symbol,
                     timeframe,
+                    overrides=overrides,
                     lang=lang,
                 )
 
@@ -359,6 +481,7 @@ class SchwabRadarBot(discord.Client):
                     + t(
                         "bot.msg.chart_desc_line2",
                         lang=lang,
+                        regime_symbol=rendered.regime.symbol,
                         label=regime_label,
                         prob=f"{rendered.regime.active_probability * 100:.1f}",
                     )
@@ -380,31 +503,68 @@ class SchwabRadarBot(discord.Client):
             symbol=_ls("bot.cmd.backtest.param.symbol"),
             timeframe=_ls("bot.cmd.backtest.param.timeframe"),
             exit_on_crash=_ls("bot.cmd.backtest.param.exit_on_crash"),
+            regime_symbol=_ls("bot.cmd.quant.param.regime_symbol"),
+            entry_z=_ls("bot.cmd.quant.param.entry_z"),
+            exit_z=_ls("bot.cmd.quant.param.exit_z"),
+            slippage_bps=_ls("bot.cmd.backtest.param.slippage_bps"),
+            window_type=_ls("bot.cmd.quant.param.window_type"),
+            rolling_window=_ls("bot.cmd.quant.param.rolling_window"),
+            min_train_bars=_ls("bot.cmd.quant.param.min_train_bars"),
+            retrain_interval=_ls("bot.cmd.quant.param.retrain_interval"),
+            kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
+            kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
+            kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
         )
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1d", value="1d"),
                 app_commands.Choice(name="1h", value="1h"),
                 app_commands.Choice(name="15m", value="15m"),
-            ]
+            ],
+            window_type=_window_type_choices(),
         )
         async def backtest_cmd(
             interaction: discord.Interaction,
             symbol: str,
             timeframe: str = "1d",
             exit_on_crash: bool = False,
+            regime_symbol: str | None = None,
+            entry_z: app_commands.Range[float, -10.0, 0.0] | None = None,
+            exit_z: app_commands.Range[float, -5.0, 10.0] | None = None,
+            slippage_bps: app_commands.Range[float, 0.0, 500.0] | None = None,
+            window_type: str | None = None,
+            rolling_window: app_commands.Range[int, 30, 5000] | None = None,
+            min_train_bars: app_commands.Range[int, 30, 5000] | None = None,
+            retrain_interval: app_commands.Range[int, 1, 500] | None = None,
+            kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_window: app_commands.Range[int, 5, 500] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
                 return
             lang = self._lang_for(interaction)
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            overrides = _build_quant_overrides(
+                regime_symbol=regime_symbol,
+                window_type=window_type,
+                rolling_window=rolling_window,
+                min_train_bars=min_train_bars,
+                retrain_interval=retrain_interval,
+                kalman_q=kalman_q,
+                kalman_r=kalman_r,
+                kalman_window=kalman_window,
+                entry_z=entry_z,
+                exit_z=exit_z,
+            )
             async with self.heavy_semaphore:
                 bt_res = await asyncio.to_thread(
                     self.quant_service.run_cached_backtest,
                     symbol,
                     timeframe,
                     exit_on_crash,
+                    slippage_bps=slippage_bps,
+                    overrides=overrides,
                     lang=lang,
                 )
             cfg = bt_res.ab_result.config
@@ -497,15 +657,48 @@ class SchwabRadarBot(discord.Client):
             name="scan-now",
             description=_ls("bot.cmd.scan_now.desc"),
         )
-        @app_commands.describe(timeframe=_ls("bot.cmd.scan_now.param.timeframe"))
+        @app_commands.describe(
+            timeframe=_ls("bot.cmd.scan_now.param.timeframe"),
+            symbols=_ls("bot.cmd.scan_now.param.symbols"),
+            provider=_ls("bot.cmd.scan_now.param.provider"),
+            regime_symbol=_ls("bot.cmd.quant.param.regime_symbol"),
+            entry_z=_ls("bot.cmd.quant.param.entry_z"),
+            exit_z=_ls("bot.cmd.quant.param.exit_z"),
+            alert_on_exit=_ls("bot.cmd.scan_now.param.alert_on_exit"),
+            window_type=_ls("bot.cmd.quant.param.window_type"),
+            rolling_window=_ls("bot.cmd.quant.param.rolling_window"),
+            min_train_bars=_ls("bot.cmd.quant.param.min_train_bars"),
+            retrain_interval=_ls("bot.cmd.quant.param.retrain_interval"),
+            kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
+            kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
+            kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+            max_bar_lag=_ls("bot.cmd.scan_now.param.max_bar_lag"),
+        )
         @app_commands.choices(
             timeframe=[
                 app_commands.Choice(name="1h", value="1h"),
                 app_commands.Choice(name="15m", value="15m"),
-            ]
+            ],
+            provider=_provider_choices(),
+            window_type=_window_type_choices(),
         )
         async def scan_now_cmd(
-            interaction: discord.Interaction, timeframe: str | None = None
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+            symbols: str | None = None,
+            provider: str | None = None,
+            regime_symbol: str | None = None,
+            entry_z: app_commands.Range[float, -10.0, 0.0] | None = None,
+            exit_z: app_commands.Range[float, -5.0, 10.0] | None = None,
+            alert_on_exit: bool | None = None,
+            window_type: str | None = None,
+            rolling_window: app_commands.Range[int, 30, 5000] | None = None,
+            min_train_bars: app_commands.Range[int, 30, 5000] | None = None,
+            retrain_interval: app_commands.Range[int, 1, 500] | None = None,
+            kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_window: app_commands.Range[int, 5, 500] | None = None,
+            max_bar_lag: app_commands.Range[float, 0.0, 86400.0] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
                 return
@@ -515,10 +708,28 @@ class SchwabRadarBot(discord.Client):
                 tf = "1h"
             ephemeral = self.config.resolve_ephemeral(is_ops=False)
             await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            overrides = _build_quant_overrides(
+                regime_symbol=regime_symbol,
+                window_type=window_type,
+                rolling_window=rolling_window,
+                min_train_bars=min_train_bars,
+                retrain_interval=retrain_interval,
+                kalman_q=kalman_q,
+                kalman_r=kalman_r,
+                kalman_window=kalman_window,
+                entry_z=entry_z,
+                exit_z=exit_z,
+            )
 
             async with self.heavy_semaphore:
                 code, output = await self.dry_scan_service.run_dry_scan(
-                    timeframe=tf, lang=lang
+                    timeframe=tf,
+                    symbols=symbols,
+                    provider=provider,
+                    overrides=overrides,
+                    alert_on_exit=alert_on_exit,
+                    max_bar_lag=max_bar_lag,
+                    lang=lang,
                 )
 
             badge = "✅" if code == 0 else "⚠️"

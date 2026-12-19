@@ -102,3 +102,59 @@ def test_data_cli_parses_comma_separated_symbols(monkeypatch: pytest.MonkeyPatch
     assert root_cli.main(["data", "--symbols", "spy,qqq", "--skip-quotes"]) == 0
     assert captured["symbols"] == ("SPY", "QQQ")
 
+
+def test_bot_cli_parses_quant_parity_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _capture_run(args: object) -> int:
+        captured["args"] = args
+        return 0
+
+    monkeypatch.setattr(bot_cli, "run_from_args", _capture_run)
+    rc = root_cli.main(
+        [
+            "bot",
+            "--preflight",
+            "--timeframe",
+            "1d",
+            "--regime-symbol",
+            "QQQ",
+            "--format",
+            "csv",
+            "--window-type",
+            "rolling",
+            "--rolling-window",
+            "400",
+            "--min-train-bars",
+            "200",
+            "--retrain-interval",
+            "14",
+            "--kalman-q",
+            "0.0002",
+            "--kalman-r",
+            "0.002",
+            "--kalman-window",
+            "15",
+            "--entry-z",
+            "-2.0",
+            "--exit-z",
+            "1.5",
+            "--cooldown-hours",
+            "6.0",
+        ]
+    )
+    assert rc == 0
+    args = captured["args"]
+    assert getattr(args, "regime_symbol") == "QQQ"
+    assert getattr(args, "format") == "csv"
+    assert getattr(args, "window_type") == "rolling"
+    assert getattr(args, "rolling_window") == 400
+    assert getattr(args, "min_train_bars") == 200
+    assert getattr(args, "retrain_interval") == 14
+    assert getattr(args, "kalman_q") == pytest.approx(0.0002)
+    assert getattr(args, "kalman_r") == pytest.approx(0.002)
+    assert getattr(args, "kalman_window") == 15
+    assert getattr(args, "entry_z") == pytest.approx(-2.0)
+    assert getattr(args, "exit_z") == pytest.approx(1.5)
+    assert getattr(args, "cooldown_hours") == pytest.approx(6.0)
+

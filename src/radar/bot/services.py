@@ -24,8 +24,15 @@ from radar.backtest import (
     plot_backtest_results,
     run_ab_comparison,
 )
-from radar.bot.config import MAX_CHART_BARS, BotConfig
+from radar.bot.config import (
+    MAX_CHART_BARS,
+    BotConfig,
+    QuantOverrides,
+    ResolvedQuantParams,
+    _validate_single_symbol,
+)
 from radar.data import (
+    SUPPORTED_PROVIDERS,
     SUPPORTED_TIMEFRAMES,
     AuthenticationError,
     DataLoaderError,
@@ -33,7 +40,6 @@ from radar.data import (
     WatchlistStore,
     create_data_loader,
     load_alpaca_config_from_env,
-    normalize_symbols,
     parse_symbol_tokens,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
@@ -518,17 +524,20 @@ class QuantRadarService:
         return df
 
     def _evaluate_regime_with_series(
-        self, spy_df: pd.DataFrame
+        self,
+        spy_df: pd.DataFrame,
+        params: ResolvedQuantParams | None = None,
     ) -> tuple[RegimeSnapshot, pd.DataFrame]:
+        p = params or ResolvedQuantParams.from_config(self.config)
         return evaluate_causal_regime(
             spy_df,
-            regime_symbol=self.config.regime_symbol,
+            regime_symbol=p.regime_symbol,
             n_states=self.config.hmm_n_states,
             vol_window=self.config.hmm_vol_window,
-            min_train_bars=self.config.hmm_min_train_bars,
-            retrain_interval=self.config.hmm_retrain_interval,
-            window_type=self.config.hmm_window_type,
-            rolling_window=self.config.hmm_rolling_window,
+            min_train_bars=p.min_train_bars,
+            retrain_interval=p.retrain_interval,
+            window_type=p.window_type,
+            rolling_window=p.rolling_window,
             random_state=self.config.hmm_random_state,
         )
 
@@ -537,33 +546,49 @@ class QuantRadarService:
         timeframe: str | None = None,
         now_utc: datetime | None = None,
         *,
+        symbols: str | None = None,
+        overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> RadarSnapshot:
-        """Compute SPY causal regime and rank cached watchlist symbols by Kalman Z-score."""
+        """Compute causal Tier 1 regime and rank watchlist symbols by Kalman Z-score."""
+        clean_lang = normalize_language(lang)
         tf = (timeframe or self.config.timeframe).strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
             raise ValueError(
                 f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
             )
 
+        params = ResolvedQuantParams.from_config(self.config, overrides)
+        if symbols is not None and symbols.strip():
+            valid_syms, invalid_syms = parse_symbol_tokens(symbols)
+            if invalid_syms:
+                raise ValueError(
+                    t("bot.err.invalid_symbol", lang=clean_lang)
+                    + f" ({', '.join(invalid_syms)})"
+                )
+            if not valid_syms:
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
+            active_watchlist = valid_syms
+        else:
+            active_watchlist = self._get_active_watchlist()
+
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        active_watchlist = self._get_active_watchlist()
         fetch_errors = self._ensure_cached_symbols(
-            [self.config.regime_symbol, *active_watchlist], tf
+            [params.regime_symbol, *active_watchlist], tf
         )
-        spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
+        spy_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
         if spy_df is None or spy_df.empty:
             raise self._missing_cache_error(
-                self.config.regime_symbol, tf, fetch_errors, lang=lang
+                params.regime_symbol, tf, fetch_errors, lang=clean_lang
             )
 
-        regime, _ = self._evaluate_regime_with_series(spy_df)
+        regime, _ = self._evaluate_regime_with_series(spy_df, params)
         kalman_gen = KalmanSignalGenerator(
-            process_var=self.config.kalman_process_var,
-            measurement_var=self.config.kalman_measurement_var,
-            zscore_window=self.config.kalman_zscore_window,
+            process_var=params.kalman_process_var,
+            measurement_var=params.kalman_measurement_var,
+            zscore_window=params.kalman_zscore_window,
         )
-        min_bars = max(10, self.config.kalman_zscore_window)
+        min_bars = max(10, params.kalman_zscore_window)
 
         ok_rows: list[RadarSymbolRow] = []
         issue_rows: list[RadarSymbolRow] = []
@@ -617,8 +642,8 @@ class QuantRadarService:
             generated_at_utc=ref_utc,
             regime=regime,
             rows=tuple(ok_rows + issue_rows),
-            entry_zscore=self.config.entry_zscore,
-            exit_zscore=self.config.exit_zscore,
+            entry_zscore=params.entry_zscore,
+            exit_zscore=params.exit_zscore,
         )
 
     def render_symbol_chart(
@@ -627,27 +652,29 @@ class QuantRadarService:
         timeframe: str | None = None,
         now_utc: datetime | None = None,
         *,
+        overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> ChartRenderResult:
         """Render a causal 2-panel Price/Kalman/HMM + Z-score PNG chart into memory."""
         clean_lang = normalize_language(lang)
-        norm = normalize_symbols([symbol])
-        if not norm:
-            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
-        clean_sym = norm[0]
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
         tf = (timeframe or self.config.timeframe).strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
             raise ValueError(
                 f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
             )
 
+        params = ResolvedQuantParams.from_config(self.config, overrides)
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
-        spy_df = self._load_closed_series(self.config.regime_symbol, tf, ref_utc)
+        fetch_errors = self._ensure_cached_symbols([params.regime_symbol, clean_sym], tf)
+        spy_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
         sym_df = self._load_closed_series(clean_sym, tf, ref_utc)
         if spy_df is None or spy_df.empty:
             raise self._missing_cache_error(
-                self.config.regime_symbol, tf, fetch_errors, lang=clean_lang
+                params.regime_symbol, tf, fetch_errors, lang=clean_lang
             )
         if sym_df is None or sym_df.empty:
             raise self._missing_cache_error(
@@ -660,6 +687,7 @@ class QuantRadarService:
                 t(
                     "bot.err.insufficient_overlap",
                     lang=clean_lang,
+                    regime_symbol=params.regime_symbol,
                     symbol=clean_sym,
                     count=len(common_idx),
                 )
@@ -676,16 +704,17 @@ class QuantRadarService:
                 t(
                     "bot.err.insufficient_valid",
                     lang=clean_lang,
+                    regime_symbol=params.regime_symbol,
                     symbol=clean_sym,
                     count=len(common_idx),
                 )
             )
 
-        regime_snap, hmm_out = self._evaluate_regime_with_series(spy_aligned)
+        regime_snap, hmm_out = self._evaluate_regime_with_series(spy_aligned, params)
         kalman_out = KalmanSignalGenerator(
-            process_var=self.config.kalman_process_var,
-            measurement_var=self.config.kalman_measurement_var,
-            zscore_window=self.config.kalman_zscore_window,
+            process_var=params.kalman_process_var,
+            measurement_var=params.kalman_measurement_var,
+            zscore_window=params.kalman_zscore_window,
         ).transform_causal(sym_aligned["close"])
 
         tail_n = min(MAX_CHART_BARS, len(common_idx))
@@ -756,7 +785,7 @@ class QuantRadarService:
                         lang=clean_lang,
                         symbol=clean_sym,
                         timeframe=tf,
-                        regime_symbol=self.config.regime_symbol,
+                        regime_symbol=params.regime_symbol,
                         bars=tail_n,
                     ),
                     fontsize=11.5,
@@ -771,23 +800,23 @@ class QuantRadarService:
                     label=t("chart.label_kalman_zscore", lang=clean_lang),
                 )
                 ax_z.axhline(
-                    self.config.entry_zscore,
+                    params.entry_zscore,
                     color="#00897b",
                     linestyle="--",
                     label=t(
                         "chart.live.buy_threshold",
                         lang=clean_lang,
-                        threshold=f"{self.config.entry_zscore:+.1f}",
+                        threshold=f"{params.entry_zscore:+.1f}",
                     ),
                 )
                 ax_z.axhline(
-                    self.config.exit_zscore,
+                    params.exit_zscore,
                     color="#c0392b",
                     linestyle="--",
                     label=t(
                         "chart.live.exit_threshold",
                         lang=clean_lang,
-                        threshold=f"{self.config.exit_zscore:+.1f}",
+                        threshold=f"{params.exit_zscore:+.1f}",
                     ),
                 )
                 ax_z.axhline(0.0, color="#7f8c8d", linestyle=":", linewidth=0.9)
@@ -822,43 +851,53 @@ class QuantRadarService:
         timeframe: str = "1d",
         exit_on_crash: bool = False,
         *,
+        slippage_bps: float | None = None,
+        overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> BacktestCommandResult:
         """Run causal A/B backtest on cached data and render equity PNG into memory."""
         clean_lang = normalize_language(lang)
-        norm = normalize_symbols([symbol])
-        if not norm:
-            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
-        clean_sym = norm[0]
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
         tf = timeframe.strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
             raise ValueError(
                 f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
             )
 
-        fetch_errors = self._ensure_cached_symbols([self.config.regime_symbol, clean_sym], tf)
-        for req_sym in (self.config.regime_symbol, clean_sym):
+        effective_slippage_bps = 5.0 if slippage_bps is None else float(slippage_bps)
+        if not math.isfinite(effective_slippage_bps) or effective_slippage_bps < 0:
+            raise ValueError(
+                f"slippage_bps ({effective_slippage_bps}) must be finite and >= 0."
+            )
+
+        params = ResolvedQuantParams.from_config(self.config, overrides)
+        fetch_errors = self._ensure_cached_symbols([params.regime_symbol, clean_sym], tf)
+        for req_sym in (params.regime_symbol, clean_sym):
             if not _is_symbol_cached(self.store, req_sym, tf):
                 raise self._missing_cache_error(req_sym, tf, fetch_errors, lang=clean_lang)
 
         cfg = BacktestConfig(
             target_symbol=clean_sym,
-            regime_symbol=self.config.regime_symbol,
+            regime_symbol=params.regime_symbol,
             timeframe=tf,
             data_dir=self.config.data_dir,
             file_format=self.config.file_format,
             hmm_n_states=self.config.hmm_n_states,
             hmm_vol_window=self.config.hmm_vol_window,
-            hmm_min_train_bars=self.config.hmm_min_train_bars,
-            hmm_retrain_interval=self.config.hmm_retrain_interval,
-            hmm_window_type=self.config.hmm_window_type,
-            hmm_rolling_window=self.config.hmm_rolling_window,
+            hmm_min_train_bars=params.min_train_bars,
+            hmm_retrain_interval=params.retrain_interval,
+            hmm_window_type=params.window_type,
+            hmm_rolling_window=params.rolling_window,
             hmm_random_state=self.config.hmm_random_state,
-            kalman_process_var=self.config.kalman_process_var,
-            kalman_measurement_var=self.config.kalman_measurement_var,
-            kalman_zscore_window=self.config.kalman_zscore_window,
-            entry_zscore=self.config.entry_zscore,
-            exit_zscore=self.config.exit_zscore,
+            kalman_process_var=params.kalman_process_var,
+            kalman_measurement_var=params.kalman_measurement_var,
+            kalman_zscore_window=params.kalman_zscore_window,
+            entry_zscore=params.entry_zscore,
+            exit_zscore=params.exit_zscore,
+            slippage_rate=effective_slippage_bps / 10_000.0,
             exit_on_crash_regime=exit_on_crash,
         )
         ab_result = run_ab_comparison(cfg)
@@ -901,17 +940,26 @@ class DryRunScanService:
         self,
         scanner_script: Path | None = None,
         secrets: Sequence[str] = (),
+        *,
+        config: BotConfig | None = None,
     ) -> None:
         self.scanner_script = scanner_script or (_PROJECT_ROOT / "main.py")
         self.secrets = tuple(secrets)
+        self.config = config
 
     async def run_dry_scan(
         self,
         timeframe: str = "1h",
         timeout_sec: float = 90.0,
         *,
+        symbols: str | None = None,
+        provider: str | None = None,
+        overrides: QuantOverrides | None = None,
+        alert_on_exit: bool | None = None,
+        max_bar_lag: float | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> tuple[int, str]:
+        clean_lang = normalize_language(lang)
         if timeframe not in SUPPORTED_SCANNER_TIMEFRAMES:
             raise ValueError(
                 f"Unsupported scanner timeframe '{timeframe}'. Expected {SUPPORTED_SCANNER_TIMEFRAMES}."
@@ -927,6 +975,41 @@ class DryRunScanService:
             "--timeframe",
             timeframe,
         ]
+        if self.config is not None:
+            cmd.extend(
+                [
+                    "--data-dir",
+                    str(self.config.data_dir),
+                    "--format",
+                    self.config.file_format,
+                ]
+            )
+        if provider is not None:
+            clean_provider = provider.strip().lower()
+            if clean_provider not in SUPPORTED_PROVIDERS:
+                raise ValueError(
+                    f"Unsupported provider '{provider}'. Expected {SUPPORTED_PROVIDERS}."
+                )
+            cmd.extend(["--provider", clean_provider])
+        if symbols is not None and symbols.strip():
+            valid_syms, invalid_syms = parse_symbol_tokens(symbols)
+            if invalid_syms or not valid_syms:
+                detail = f" ({', '.join(invalid_syms)})" if invalid_syms else ""
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang) + detail)
+            cmd.extend(["--symbols", *valid_syms])
+        if self.config is not None:
+            resolved = ResolvedQuantParams.from_config(self.config, overrides)
+            cmd.extend(resolved.to_cli_args())
+        elif overrides is not None and not overrides.is_empty():
+            resolved = ResolvedQuantParams.from_defaults(overrides)
+            cmd.extend(resolved.to_cli_args())
+        if alert_on_exit:
+            cmd.append("--alert-on-exit")
+        if max_bar_lag is not None:
+            lag_val = float(max_bar_lag)
+            if not math.isfinite(lag_val) or lag_val < 0:
+                raise ValueError(f"max_bar_lag ({lag_val}) must be finite and >= 0.")
+            cmd.extend(["--max-bar-lag", str(lag_val)])
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,

@@ -290,6 +290,15 @@ def build_backtest_embed(
             end=end_str,
             bars=len(eval_df),
             slippage=f"{cfg.slippage_rate * 100:.2f}",
+            regime_symbol=cfg.regime_symbol,
+            window=(
+                f"rolling/{cfg.hmm_rolling_window}"
+                if cfg.hmm_window_type == "rolling"
+                else "expanding"
+            ),
+            entry_z=f"{cfg.entry_zscore:+.2f}",
+            exit_z=f"{cfg.exit_zscore:+.2f}",
+            exit_on_crash="ON" if cfg.exit_on_crash_regime else "OFF",
         ),
         color=DISCORD_COLOR_HEARTBEAT_OK,
         timestamp=datetime.now(timezone.utc),
