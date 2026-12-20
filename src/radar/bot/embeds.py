@@ -8,11 +8,17 @@ from typing import Any, Sequence
 
 import discord
 
+from radar.backtest.optimizer import SymbolTuneResult
 from radar.bot.autodelete import (
     AUTODELETE_SWEEP_INTERVAL_SECONDS,
     AutoDeleteRule,
     AutoDeleteSweepResult,
     parse_iso_datetime,
+)
+from radar.bot.scheduler import (
+    AUTOTUNE_SCHEDULE_CHECK_INTERVAL_SECONDS,
+    AutoTuneSchedule,
+    ScheduledTuneExecution,
 )
 from radar.bot.config import _regime_color, format_bytes_human, format_duration_compact
 from radar.bot.inspectors import (
@@ -1135,6 +1141,28 @@ def _format_truncated_table(lines: Sequence[str], max_chars: int = 980) -> str:
     return "\n".join(kept)
 
 
+def _format_tune_results_table(results: Sequence[SymbolTuneResult]) -> str:
+    """Format multi-symbol auto-tune summary rows into a truncated text table."""
+    lines = [
+        f"{'SYM':<6} {'ST':<4} {'Q':>8} {'W':>3} {'ENT':>6} {'EX':>5} {'VAL':>6} {'DEF':>6}",
+        "-" * 50,
+    ]
+    for r in results:
+        p = r.profile.params
+        st = "OK" if r.accepted else "DEF"
+        val_s = (
+            r.best_candidate.val_score
+            if r.best_candidate is not None and r.best_candidate.val_score is not None
+            else r.baseline_val_score
+        )
+        lines.append(
+            f"{r.symbol:<6} {st:<4} {p.kalman_process_var:>8.1e} "
+            f"{p.kalman_zscore_window:>3d} {p.entry_zscore:>+6.2f} {p.exit_zscore:>+5.2f} "
+            f"{val_s:>+6.2f} {r.baseline_val_score:>+6.2f}"
+        )
+    return _format_truncated_table(lines)
+
+
 def _param_source_label(source: str, *, lang: str) -> str:
     key_map = {
         "auto_tuned": "params.source.auto_tuned",
@@ -1360,24 +1388,7 @@ def build_params_tune_embed(
             inline=False,
         )
     elif tune_result.results:
-        lines = [
-            f"{'SYM':<6} {'ST':<4} {'Q':>8} {'W':>3} {'ENT':>6} {'EX':>5} {'VAL':>6} {'DEF':>6}",
-            "-" * 50,
-        ]
-        for r in tune_result.results:
-            p = r.profile.params
-            st = "OK" if r.accepted else "DEF"
-            val_s = (
-                r.best_candidate.val_score
-                if r.best_candidate is not None and r.best_candidate.val_score is not None
-                else r.baseline_val_score
-            )
-            lines.append(
-                f"{r.symbol:<6} {st:<4} {p.kalman_process_var:>8.1e} "
-                f"{p.kalman_zscore_window:>3d} {p.entry_zscore:>+6.2f} {p.exit_zscore:>+5.2f} "
-                f"{val_s:>+6.2f} {r.baseline_val_score:>+6.2f}"
-            )
-        table = _format_truncated_table(lines)
+        table = _format_tune_results_table(tune_result.results)
         embed.add_field(
             name=t("bot.embed.params.field_table", lang=clean_lang),
             value=f"```text\n{table}\n```",
@@ -1452,6 +1463,428 @@ def build_params_reset_embed(
         color=DISCORD_COLOR_CALM if removed > 0 else 0x95A5A6,
         timestamp=datetime.now(timezone.utc),
     )
+
+
+def _format_schedule_cadence(schedule: AutoTuneSchedule, *, lang: str) -> str:
+    freq = schedule.frequency
+    if freq == "daily":
+        return t("bot.embed.schedule.cadence_daily", lang=lang, time_et=schedule.time_et)
+    if freq == "weekly":
+        wd_key = f"bot.embed.schedule.weekday_{schedule.day_of_week or 'sun'}"
+        return t(
+            "bot.embed.schedule.cadence_weekly",
+            lang=lang,
+            weekday=t(wd_key, lang=lang),
+            time_et=schedule.time_et,
+        )
+    if freq == "biweekly":
+        wd_key = f"bot.embed.schedule.weekday_{schedule.day_of_week or 'sun'}"
+        return t(
+            "bot.embed.schedule.cadence_biweekly",
+            lang=lang,
+            weekday=t(wd_key, lang=lang),
+            time_et=schedule.time_et,
+        )
+    if freq == "monthly":
+        return t(
+            "bot.embed.schedule.cadence_monthly",
+            lang=lang,
+            day=schedule.day_of_month or 1,
+            time_et=schedule.time_et,
+        )
+    if freq == "quarterly":
+        return t(
+            "bot.embed.schedule.cadence_quarterly",
+            lang=lang,
+            day=schedule.day_of_month or 1,
+            time_et=schedule.time_et,
+        )
+    return t(
+        "bot.embed.schedule.cadence_custom",
+        lang=lang,
+        days=schedule.interval_days or 1,
+        time_et=schedule.time_et,
+    )
+
+
+def _format_next_run_et_and_countdown(
+    next_run_iso: str, *, now_utc: datetime | None = None
+) -> tuple[str, str]:
+    ref = now_utc or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    else:
+        ref = ref.astimezone(timezone.utc)
+    next_dt = parse_iso_datetime(next_run_iso)
+    if next_dt is None:
+        return "N/A", "N/A"
+    next_et = next_dt.astimezone(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M ET")
+    remaining = max(timedelta(0), next_dt - ref)
+    return next_et, format_duration_compact(remaining)
+
+
+def build_schedule_mutation_embed(
+    *,
+    action: str,
+    timeframe: str,
+    schedule: AutoTuneSchedule | None = None,
+    removed_count: int = 0,
+    missing_permissions: Sequence[str] = (),
+    now_utc: datetime | None = None,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build Discord Embed for ``/schedule set|pause|resume|off``."""
+    clean_lang = normalize_language(lang)
+    yes_txt = t("bot.embed.schedule.yes", lang=clean_lang)
+    no_txt = t("bot.embed.schedule.no", lang=clean_lang)
+
+    if action == "set" and schedule is not None:
+        cadence = _format_schedule_cadence(schedule, lang=clean_lang)
+        next_et, countdown = _format_next_run_et_and_countdown(
+            schedule.next_run_at_utc, now_utc=now_utc
+        )
+        color = DISCORD_COLOR_NOISY if missing_permissions else DISCORD_COLOR_HEARTBEAT_OK
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.title_set",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            description=t(
+                "bot.embed.schedule.desc_set",
+                lang=clean_lang,
+                cadence=cadence,
+                next_run=next_et,
+                countdown=countdown,
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name=t("bot.embed.schedule.field_options", lang=clean_lang),
+            value=t(
+                "bot.embed.schedule.options_value",
+                lang=clean_lang,
+                objective=schedule.objective,
+                apply=yes_txt if schedule.apply else no_txt,
+                refresh=yes_txt if schedule.refresh_data else no_txt,
+            ),
+            inline=False,
+        )
+        symbols_val = (
+            " ".join(f"`{s}`" for s in schedule.symbols)
+            if schedule.symbols
+            else t("bot.embed.schedule.symbols_watchlist", lang=clean_lang)
+        )
+        embed.add_field(
+            name=t("bot.embed.schedule.field_symbols", lang=clean_lang),
+            value=symbols_val[:1024],
+            inline=True,
+        )
+        channel_val = (
+            f"<#{schedule.channel_id}>"
+            if schedule.channel_id is not None
+            else t("bot.embed.schedule.notify_off", lang=clean_lang)
+        )
+        embed.add_field(
+            name=t("bot.embed.schedule.field_report_channel", lang=clean_lang),
+            value=channel_val,
+            inline=True,
+        )
+        if missing_permissions:
+            perms_str = ", ".join(f"`{p}`" for p in missing_permissions)
+            embed.add_field(
+                name=t("bot.embed.schedule.field_perm_warn", lang=clean_lang),
+                value=t(
+                    "bot.embed.schedule.perm_warn_value",
+                    lang=clean_lang,
+                    perms=perms_str,
+                ),
+                inline=False,
+            )
+    elif action == "pause" and schedule is not None:
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.title_pause",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            description=t(
+                "bot.embed.schedule.desc_pause",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            color=DISCORD_COLOR_NOISY,
+            timestamp=datetime.now(timezone.utc),
+        )
+    elif action == "resume" and schedule is not None:
+        next_et, countdown = _format_next_run_et_and_countdown(
+            schedule.next_run_at_utc, now_utc=now_utc
+        )
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.title_resume",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            description=t(
+                "bot.embed.schedule.desc_resume",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+                next_run=next_et,
+                countdown=countdown,
+            ),
+            color=DISCORD_COLOR_HEARTBEAT_OK,
+            timestamp=datetime.now(timezone.utc),
+        )
+    elif action == "off_all":
+        embed = discord.Embed(
+            title=t("bot.embed.schedule.title_off_all", lang=clean_lang),
+            description=t(
+                "bot.embed.schedule.desc_off_all",
+                lang=clean_lang,
+                count=removed_count,
+            ),
+            color=DISCORD_COLOR_CALM if removed_count > 0 else DISCORD_COLOR_NOISY,
+            timestamp=datetime.now(timezone.utc),
+        )
+    elif action == "off" and schedule is not None:
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.title_off",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            description=t(
+                "bot.embed.schedule.desc_off",
+                lang=clean_lang,
+                timeframe=schedule.timeframe,
+            ),
+            color=DISCORD_COLOR_CALM,
+            timestamp=datetime.now(timezone.utc),
+        )
+    else:
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.title_not_found",
+                lang=clean_lang,
+                timeframe=timeframe,
+            ),
+            description=t(
+                "bot.embed.schedule.desc_not_found",
+                lang=clean_lang,
+                timeframe=timeframe,
+            ),
+            color=DISCORD_COLOR_NOISY,
+            timestamp=datetime.now(timezone.utc),
+        )
+
+    embed.set_footer(text=t("bot.embed.schedule.footer", lang=clean_lang))
+    return embed
+
+
+def build_schedule_status_embed(
+    schedules: Sequence[AutoTuneSchedule],
+    *,
+    check_interval_seconds: int = AUTOTUNE_SCHEDULE_CHECK_INTERVAL_SECONDS,
+    now_utc: datetime | None = None,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build Discord Embed for ``/schedule status``."""
+    clean_lang = normalize_language(lang)
+    yes_txt = t("bot.embed.schedule.yes", lang=clean_lang)
+    no_txt = t("bot.embed.schedule.no", lang=clean_lang)
+    embed = discord.Embed(
+        title=t("bot.embed.schedule.title_status", lang=clean_lang, count=len(schedules)),
+        color=DISCORD_COLOR_CALM if schedules else DISCORD_COLOR_NOISY,
+        timestamp=datetime.now(timezone.utc),
+    )
+    if not schedules:
+        embed.description = t("bot.embed.schedule.status_empty", lang=clean_lang)
+        embed.set_footer(text=t("bot.embed.schedule.footer", lang=clean_lang))
+        return embed
+
+    embed.description = t(
+        "bot.embed.schedule.status_desc",
+        lang=clean_lang,
+        interval=format_duration_compact(timedelta(seconds=check_interval_seconds)),
+    )
+    for sched in schedules:
+        state_lbl = t(
+            "bot.embed.schedule.state_active"
+            if sched.enabled
+            else "bot.embed.schedule.state_paused",
+            lang=clean_lang,
+        )
+        cadence = _format_schedule_cadence(sched, lang=clean_lang)
+        next_et, countdown = _format_next_run_et_and_countdown(
+            sched.next_run_at_utc, now_utc=now_utc
+        )
+        symbols_str = (
+            ", ".join(f"`{s}`" for s in sched.symbols)
+            if sched.symbols
+            else t("bot.embed.schedule.symbols_watchlist", lang=clean_lang)
+        )
+        channel_str = (
+            f"<#{sched.channel_id}>"
+            if sched.channel_id is not None
+            else t("bot.embed.schedule.notify_off", lang=clean_lang)
+        )
+        last_dt = parse_iso_datetime(sched.last_run_at_utc)
+        last_str = (
+            last_dt.astimezone(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M ET")
+            if last_dt is not None
+            else t("bot.embed.schedule.never", lang=clean_lang)
+        )
+        last_status = sched.last_run_status or "-"
+        if sched.last_run_summary:
+            last_status = f"{last_status}: {sched.last_run_summary}"
+        lines = [
+            t(
+                "bot.embed.schedule.status_line_cadence",
+                lang=clean_lang,
+                cadence=cadence,
+                next_run=next_et,
+                countdown=countdown,
+            ),
+            t(
+                "bot.embed.schedule.status_line_meta",
+                lang=clean_lang,
+                objective=sched.objective,
+                symbols=symbols_str,
+                channel=channel_str,
+                apply=yes_txt if sched.apply else no_txt,
+                refresh=yes_txt if sched.refresh_data else no_txt,
+            ),
+            t(
+                "bot.embed.schedule.status_line_last",
+                lang=clean_lang,
+                last=last_str,
+                status=last_status,
+                runs=sched.run_count,
+            ),
+        ]
+        if sched.last_error:
+            safe_err = sched.last_error[:200].replace("`", "'")
+            lines.append(
+                t(
+                    "bot.embed.schedule.status_error_line",
+                    lang=clean_lang,
+                    error=safe_err,
+                )
+            )
+        embed.add_field(
+            name=t(
+                "bot.embed.schedule.field_item",
+                lang=clean_lang,
+                state=state_lbl,
+                timeframe=sched.timeframe,
+            ),
+            value="\n".join(lines)[:1024],
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.schedule.footer", lang=clean_lang))
+    return embed
+
+
+def build_scheduled_tune_report_embed(
+    execution: ScheduledTuneExecution,
+    *,
+    now_utc: datetime | None = None,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build Discord Embed summarizing a scheduled or manual ``/schedule run`` execution."""
+    clean_lang = normalize_language(lang)
+    sched = execution.schedule
+    tune_res = execution.tune_result
+    dur_str = format_duration_compact(timedelta(seconds=execution.duration_sec))
+    if execution.dry_run:
+        mode = t("bot.embed.schedule.report_mode_dry", lang=clean_lang)
+    elif execution.is_manual:
+        mode = t("bot.embed.schedule.report_mode_manual", lang=clean_lang)
+    else:
+        mode = t("bot.embed.schedule.report_mode_auto", lang=clean_lang)
+
+    if execution.error is not None and tune_res is None:
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.schedule.report_title_error",
+                lang=clean_lang,
+                timeframe=sched.timeframe,
+                mode=mode,
+            ),
+            description=t(
+                "bot.embed.schedule.report_desc_error",
+                lang=clean_lang,
+                duration=dur_str,
+            ),
+            color=DISCORD_COLOR_ALERT_RED,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(
+            name=t("bot.embed.autodelete.field_error", lang=clean_lang),
+            value=f"```{execution.error[:900]}```",
+            inline=False,
+        )
+    else:
+        results = tune_res.results if tune_res is not None else ()
+        failed = tune_res.failed_symbols if tune_res is not None else ()
+        accepted = sum(1 for r in results if r.accepted)
+        if failed and not results:
+            title_key = "bot.embed.schedule.report_title_error"
+            color = DISCORD_COLOR_ALERT_RED
+        elif failed:
+            title_key = "bot.embed.schedule.report_title_partial"
+            color = DISCORD_COLOR_NOISY
+        else:
+            title_key = "bot.embed.schedule.report_title_ok"
+            color = DISCORD_COLOR_CALM if accepted > 0 else DISCORD_COLOR_NOISY
+        embed = discord.Embed(
+            title=t(
+                title_key,
+                lang=clean_lang,
+                timeframe=sched.timeframe,
+                mode=mode,
+            ),
+            description=t(
+                "bot.embed.schedule.report_desc",
+                lang=clean_lang,
+                objective=sched.objective,
+                accepted=accepted,
+                total=len(results),
+                duration=dur_str,
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        if results:
+            table = _format_tune_results_table(results)
+            embed.add_field(
+                name=t("bot.embed.params.field_table", lang=clean_lang),
+                value=f"```text\n{table}\n```",
+                inline=False,
+            )
+        if failed:
+            fail_text = "\n".join(
+                f"• `{sym}`: {err[:120]}" for sym, err in failed
+            )[:1024]
+            embed.add_field(
+                name=t("bot.embed.params.field_failed", lang=clean_lang),
+                value=fail_text,
+                inline=False,
+            )
+
+    if sched.enabled:
+        next_et, countdown = _format_next_run_et_and_countdown(
+            sched.next_run_at_utc, now_utc=now_utc
+        )
+        embed.add_field(
+            name=t("bot.embed.schedule.field_next_scheduled", lang=clean_lang),
+            value=f"`{next_et}` ({countdown})",
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.schedule.footer", lang=clean_lang))
+    return embed
 
 
 class RestartConfirmView(discord.ui.View):

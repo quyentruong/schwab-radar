@@ -30,6 +30,7 @@ from radar.quant import (
     load_aligned_data,
     resolve_hmm_min_train_bars,
 )
+from radar.scanner import SUPPORTED_SCANNER_TIMEFRAMES, filter_closed_bars
 
 logger = logging.getLogger(__name__)
 
@@ -611,9 +612,13 @@ def tune_watchlist_params(
     apply: bool = True,
     preserve_manual: bool = True,
     updated_by: str | None = None,
+    exclude_open_bars: bool = False,
+    now_utc: datetime | None = None,
 ) -> tuple[tuple[SymbolTuneResult, ...], tuple[tuple[str, str], ...]]:
     """Auto-tune multiple symbols (reusing cached HMM runs per regime ETF)."""
     cfg = config or AutoTuneConfig()
+    filter_intraday = exclude_open_bars and cfg.timeframe in SUPPORTED_SCANNER_TIMEFRAMES
+    ref_utc = now_utc or datetime.now(timezone.utc)
     data_store = MarketDataStore(data_dir=cfg.data_dir, file_format=cfg.file_format)
     reg_store = regime_store or RegimeMapStore(
         state_path=Path(cfg.data_dir) / "regime_map.json"
@@ -645,6 +650,8 @@ def tune_watchlist_params(
                 eff_regime = validate_symbol_token(regime_override)
 
             target_df = data_store.load(sym, cfg.timeframe)
+            if target_df is not None and not target_df.empty and filter_intraday:
+                target_df = filter_closed_bars(target_df, cfg.timeframe, now_utc=ref_utc)
             if target_df is None or target_df.empty:
                 raise FileNotFoundError(
                     f"Missing cached data for {sym} [{cfg.timeframe}] in {cfg.data_dir}."
@@ -652,6 +659,10 @@ def tune_watchlist_params(
 
             if eff_regime not in hmm_cache:
                 regime_df = data_store.load(eff_regime, cfg.timeframe)
+                if regime_df is not None and not regime_df.empty and filter_intraday:
+                    regime_df = filter_closed_bars(
+                        regime_df, cfg.timeframe, now_utc=ref_utc
+                    )
                 if (regime_df is None or regime_df.empty) and (
                     is_auto_regime and eff_regime != clean_default_regime
                 ):
@@ -665,6 +676,14 @@ def tune_watchlist_params(
                     eff_regime = clean_default_regime
                     if eff_regime not in hmm_cache:
                         regime_df = data_store.load(eff_regime, cfg.timeframe)
+                        if (
+                            regime_df is not None
+                            and not regime_df.empty
+                            and filter_intraday
+                        ):
+                            regime_df = filter_closed_bars(
+                                regime_df, cfg.timeframe, now_utc=ref_utc
+                            )
                 if eff_regime not in hmm_cache:
                     if regime_df is None or regime_df.empty:
                         raise FileNotFoundError(

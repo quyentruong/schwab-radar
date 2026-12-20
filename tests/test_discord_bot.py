@@ -1847,5 +1847,636 @@ def test_params_service_and_slash_commands(tmp_path: Path) -> None:
     assert "\nS" in many_table
 
 
+# ---------------------------------------------------------------------------
+# Auto-Tune Scheduler (/schedule)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("02:00", (2, 0)),
+        ("2:05", (2, 5)),
+        ("00:00", (0, 0)),
+        ("23:59", (23, 59)),
+        (" 18:30 ", (18, 30)),
+    ],
+)
+def test_schedule_parse_time_et_valid(raw: str, expected: tuple[int, int]) -> None:
+    assert db.parse_time_et(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_key"),
+    [
+        ("", "bot.err.schedule.time_empty"),
+        ("abc", "bot.err.schedule.time_invalid"),
+        ("24:00", "bot.err.schedule.time_range"),
+        ("12:60", "bot.err.schedule.time_range"),
+    ],
+)
+def test_schedule_parse_time_et_invalid(raw: str, expected_key: str) -> None:
+    with pytest.raises(db.ScheduleParseError) as exc_info:
+        db.parse_time_et(raw)
+    assert exc_info.value.key == expected_key
+
+
+def test_schedule_compute_next_run_all_frequencies_and_dst() -> None:
+    # Daily: before 02:00 ET -> same day; after 02:00 ET -> next day.
+    # 2026-01-05 is Monday, EST (UTC-5): 02:00 ET == 07:00 UTC.
+    before_utc = datetime(2026, 1, 5, 6, 30, tzinfo=timezone.utc)
+    nxt = db.compute_next_run_utc("daily", time_et="02:00", after_utc=before_utc)
+    assert nxt == datetime(2026, 1, 5, 7, 0, tzinfo=timezone.utc)
+
+    after_utc = datetime(2026, 1, 5, 7, 0, tzinfo=timezone.utc)
+    nxt2 = db.compute_next_run_utc("daily", time_et="02:00", after_utc=after_utc)
+    assert nxt2 == datetime(2026, 1, 6, 7, 0, tzinfo=timezone.utc)
+
+    # Weekly: Sunday 02:00 ET from Monday 2026-01-05 -> Sunday 2026-01-11 07:00 UTC.
+    nxt_w = db.compute_next_run_utc(
+        "weekly", day_of_week="sun", time_et="02:00", after_utc=after_utc
+    )
+    assert nxt_w == datetime(2026, 1, 11, 7, 0, tzinfo=timezone.utc)
+
+    # Biweekly: initial creation picks nearest Sunday; anchor advances +14 days.
+    nxt_bw_init = db.compute_next_run_utc(
+        "biweekly", day_of_week="sun", time_et="02:00", after_utc=after_utc
+    )
+    assert nxt_bw_init == datetime(2026, 1, 11, 7, 0, tzinfo=timezone.utc)
+    nxt_bw_next = db.compute_next_run_utc(
+        "biweekly",
+        day_of_week="sun",
+        time_et="02:00",
+        after_utc=nxt_bw_init,
+        anchor_utc=nxt_bw_init,
+    )
+    assert nxt_bw_next == datetime(2026, 1, 25, 7, 0, tzinfo=timezone.utc)
+
+    # Monthly clamping: day=31 across Feb 2026 (non-leap -> 28) and Feb 2028 (leap -> 29).
+    jan_31 = datetime(2026, 1, 31, 8, 0, tzinfo=timezone.utc)
+    feb_2026 = db.compute_next_run_utc(
+        "monthly", day_of_month=31, time_et="02:00", after_utc=jan_31
+    )
+    assert feb_2026 == datetime(2026, 2, 28, 7, 0, tzinfo=timezone.utc)
+    jan_31_leap = datetime(2028, 1, 31, 8, 0, tzinfo=timezone.utc)
+    feb_2028 = db.compute_next_run_utc(
+        "monthly", day_of_month=31, time_et="02:00", after_utc=jan_31_leap
+    )
+    assert feb_2028 == datetime(2028, 2, 29, 7, 0, tzinfo=timezone.utc)
+
+    # Quarterly: anchor +3 months with clamping.
+    q1 = datetime(2026, 1, 31, 7, 0, tzinfo=timezone.utc)
+    q2 = db.compute_next_run_utc(
+        "quarterly", day_of_month=31, time_et="02:00", after_utc=q1, anchor_utc=q1
+    )
+    # April has 30 days, EDT (UTC-4) -> 02:00 EDT == 06:00 UTC.
+    assert q2 == datetime(2026, 4, 30, 6, 0, tzinfo=timezone.utc)
+
+    # Custom interval: every 10 days.
+    c_init = db.compute_next_run_utc(
+        "custom", interval_days=10, time_et="02:00", after_utc=after_utc
+    )
+    assert c_init == datetime(2026, 1, 15, 7, 0, tzinfo=timezone.utc)
+    c_next = db.compute_next_run_utc(
+        "custom",
+        interval_days=10,
+        time_et="02:00",
+        after_utc=c_init + timedelta(days=12),
+        anchor_utc=c_init,
+    )
+    assert c_next == datetime(2026, 2, 4, 7, 0, tzinfo=timezone.utc)
+
+    # DST Spring Forward (2026-03-08 02:00 EST -> EDT): 03:00 ET is 07:00 UTC.
+    pre_dst = datetime(2026, 3, 7, 8, 0, tzinfo=timezone.utc)
+    dst_run = db.compute_next_run_utc("daily", time_et="03:00", after_utc=pre_dst)
+    assert dst_run == datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
+
+    # DST Fall Back (2026-11-01 02:00 EDT -> EST): 02:00 EST is 07:00 UTC.
+    pre_fall = datetime(2026, 10, 31, 8, 0, tzinfo=timezone.utc)
+    fall_run = db.compute_next_run_utc("daily", time_et="02:00", after_utc=pre_fall)
+    assert fall_run == datetime(2026, 11, 1, 7, 0, tzinfo=timezone.utc)
+
+    # Custom requires interval_days.
+    with pytest.raises(db.ScheduleParseError) as exc_info:
+        db.compute_next_run_utc("custom", after_utc=after_utc)
+    assert exc_info.value.key == "bot.err.schedule.interval_required"
+
+
+def test_autotune_schedule_store_persistence_and_hot_reload(tmp_path: Path) -> None:
+    state_path = tmp_path / "autotune_schedules.json"
+    now = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+    store = db.AutoTuneScheduleStore(state_path=state_path)
+
+    sched = store.upsert_schedule(
+        timeframe="1h",
+        frequency="weekly",
+        day_of_week="sun",
+        time_et="02:00",
+        objective="sharpe_dd",
+        symbols=("NVDA", "aapl"),
+        channel_id=123456,
+        apply=True,
+        refresh_data=True,
+        updated_by="discord:99",
+        now_utc=now,
+    )
+    assert sched.timeframe == "1h"
+    assert sched.symbols == ("NVDA", "AAPL")
+    assert sched.enabled is True
+    assert sched.run_count == 0
+
+    # Reload from a second store instance (hot-reload parity).
+    store2 = db.AutoTuneScheduleStore(state_path=state_path)
+    loaded = store2.get_schedule("1h")
+    assert loaded is not None
+    assert loaded.channel_id == 123456
+
+    # Pause preserves config; resume recomputes next_run_at_utc if in the past.
+    paused = store.set_enabled("1h", False, now_utc=now)
+    assert paused is not None and not paused.enabled
+    assert store2.get_schedule("1h") is not None
+    assert not cast(db.AutoTuneSchedule, store2.get_schedule("1h")).enabled
+
+    resumed = store.set_enabled("1h", True, now_utc=now + timedelta(days=20))
+    assert resumed is not None and resumed.enabled
+    next_dt = db.parse_iso_datetime(resumed.next_run_at_utc)
+    assert next_dt is not None and next_dt > now + timedelta(days=20)
+
+    assert store.remove_schedule("1h") is not None
+    assert store.list_schedules() == []
+
+    store.upsert_schedule(timeframe="1h", frequency="daily", now_utc=now)
+    store.upsert_schedule(timeframe="1d", frequency="monthly", now_utc=now)
+    assert store.clear_all() == 2
+    assert store.list_schedules() == []
+
+
+def test_autotune_scheduler_manager_due_misfire_error_and_dry_run(
+    tmp_path: Path,
+) -> None:
+    store = db.AutoTuneScheduleStore(state_path=tmp_path / "autotune_schedules.json")
+    t0 = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+    store.upsert_schedule(
+        timeframe="1h",
+        frequency="weekly",
+        day_of_week="sun",
+        time_et="02:00",
+        channel_id=777,
+        now_utc=t0,
+    )
+
+    calls: list[dict[str, object]] = []
+    should_fail = False
+
+    class _FakeParamsService:
+        def tune_params(
+            self,
+            symbol: str | None = None,
+            timeframe: str | None = None,
+            *,
+            objective: str = "sharpe_dd",
+            apply: bool = True,
+            updated_by: str | None = None,
+            lang: str = "en",
+            refresh_cache: bool = False,
+            preserve_manual: bool | None = None,
+            exclude_open_bars: bool = True,
+        ) -> db.ParamsTuneCommandResult:
+            calls.append(
+                {
+                    "symbol": symbol,
+                    "timeframe": timeframe,
+                    "objective": objective,
+                    "apply": apply,
+                    "updated_by": updated_by,
+                    "refresh_cache": refresh_cache,
+                    "preserve_manual": preserve_manual,
+                    "exclude_open_bars": exclude_open_bars,
+                }
+            )
+            if should_fail:
+                raise RuntimeError("boom secret-tok")
+            return db.ParamsTuneCommandResult(
+                timeframe=timeframe or "1h",
+                objective=objective,
+                applied=apply,
+                results=(),
+                failed_symbols=(),
+            )
+
+    sent_embeds: list[discord.Embed] = []
+
+    class _FakeChannel:
+        async def send(self, *, embed: discord.Embed) -> None:
+            sent_embeds.append(embed)
+
+    class _FakeClient:
+        def get_channel(self, channel_id: int) -> Any:
+            return _FakeChannel() if channel_id == 777 else None
+
+        async def fetch_channel(self, channel_id: int) -> Any:
+            return _FakeChannel()
+
+        async def wait_until_ready(self) -> None:
+            return None
+
+    mgr = db.AutoTuneSchedulerManager(
+        store=store,
+        params_service=_FakeParamsService(),
+        check_interval_seconds=5,
+        secrets=("secret-tok",),
+    )
+
+    async def _run() -> None:
+        nonlocal should_fail
+        client = _FakeClient()
+
+        # Not due yet -> no calls.
+        assert await mgr.run_due_schedules(client, now_utc=t0 + timedelta(days=1)) == []
+        assert calls == []
+
+        # Misfire catch-up: 30 days late -> runs exactly ONCE, advances next_run > now.
+        late = t0 + timedelta(days=30)
+        execs = await mgr.run_due_schedules(client, now_utc=late)
+        assert len(execs) == 1
+        assert len(calls) == 1
+        assert calls[0]["refresh_cache"] is True
+        assert calls[0]["preserve_manual"] is True
+        assert calls[0]["exclude_open_bars"] is True
+        assert len(sent_embeds) == 1
+        after = store.get_schedule("1h")
+        assert after is not None
+        assert after.run_count == 1
+        assert after.last_run_status == "ok"
+        next_after = db.parse_iso_datetime(after.next_run_at_utc)
+        assert next_after is not None and next_after > late
+
+        # Dry-run manual execution preserves run_count and next_run_at_utc.
+        dry = await mgr.execute_schedule(
+            client, after, dry_run=True, is_manual=True, notify=False, now_utc=late
+        )
+        assert dry.dry_run is True
+        assert calls[-1]["apply"] is False
+        after_dry = store.get_schedule("1h")
+        assert after_dry is not None
+        assert after_dry.run_count == 1
+        assert after_dry.next_run_at_utc == after.next_run_at_utc
+
+        # Error resilience: records redacted error, sends error embed, advances next_run.
+        should_fail = True
+        assert next_after is not None
+        err_execs = await mgr.run_due_schedules(client, now_utc=next_after + timedelta(minutes=1))
+        assert len(err_execs) == 1
+        assert err_execs[0].error is not None
+        assert "secret-tok" not in err_execs[0].error
+        after_err = store.get_schedule("1h")
+        assert after_err is not None
+        assert after_err.last_run_status == "error"
+        assert after_err.run_count == 2
+        next_err = db.parse_iso_datetime(after_err.next_run_at_utc)
+        assert next_err is not None and next_err > next_after + timedelta(minutes=1)
+        assert len(sent_embeds) == 2
+
+        # Lifecycle start/stop is clean and idempotent.
+        mgr.start(client)
+        mgr.start(client)
+        await mgr.stop()
+
+    asyncio.run(_run())
+
+
+def test_params_service_refresh_cache_and_fallback(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        data_dir=tmp_path,
+        timeframe="1d",
+        regime_mode="fixed",
+        watchlist=("NVDA",),
+        watchlist_path=tmp_path / "watchlist.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        symbol_params_path=tmp_path / "symbol_params.json",
+        auto_fetch_missing_cache=False,
+    )
+    refreshed: list[tuple[str, str]] = []
+
+    class _FakeLoader:
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            refreshed.append((symbol, timeframe))
+            raise dl.NetworkConnectionError("offline")
+
+        def close(self) -> None:
+            return None
+
+    svc = db.ParamsService(config=cfg, loader_factory=lambda _store: _FakeLoader())
+    errs = svc._refresh_cached(["SPY", "NVDA"], "1d")
+    assert refreshed == [("SPY", "1d"), ("NVDA", "1d")]
+    assert set(errs.keys()) == {"SPY", "NVDA"}
+
+
+def test_schedule_commands_registration_auth_guard_and_embeds(tmp_path: Path) -> None:
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        allowed_channel_ids=frozenset({100}),
+        data_dir=tmp_path,
+        timeframe="1h",
+        autotune_schedule_path=tmp_path / "autotune_schedules.json",
+    )
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+            self.deferred: list[dict[str, object]] = []
+
+        async def send_message(
+            self,
+            content: str | None = None,
+            *,
+            embed: discord.Embed | None = None,
+            ephemeral: bool = False,
+        ) -> None:
+            self.sent.append({"content": content, "embed": embed, "ephemeral": ephemeral})
+
+        async def defer(self, *, ephemeral: bool = False, thinking: bool = False) -> None:
+            self.deferred.append({"ephemeral": ephemeral, "thinking": thinking})
+
+    class _FakeFollowup:
+        def __init__(self) -> None:
+            self.sent: list[dict[str, object]] = []
+
+        async def send(
+            self,
+            content: str | None = None,
+            *,
+            embed: discord.Embed | None = None,
+            ephemeral: bool = False,
+        ) -> None:
+            self.sent.append({"content": content, "embed": embed, "ephemeral": ephemeral})
+
+    class _FakeUser:
+        id = 1
+
+    class _FakeInteraction:
+        def __init__(self, channel_id: int) -> None:
+            self.user = _FakeUser()
+            self.channel_id = channel_id
+            self.channel = None
+            self.locale = discord.Locale.american_english
+            self.response = _FakeResp()
+            self.followup = _FakeFollowup()
+
+    async def _run() -> None:
+        bot = db.SchwabRadarBot(config=cfg)
+        try:
+            sched_group = bot.tree.get_command("schedule")
+            assert isinstance(sched_group, app_commands.Group)
+            sub_names = {sub.name for sub in sched_group.commands}
+            assert sub_names == {"set", "status", "pause", "resume", "off", "run"}
+
+            set_cmd = sched_group.get_command("set")
+            status_cmd = sched_group.get_command("status")
+            pause_cmd = sched_group.get_command("pause")
+            resume_cmd = sched_group.get_command("resume")
+            off_cmd = sched_group.get_command("off")
+            assert isinstance(set_cmd, app_commands.Command)
+            assert isinstance(status_cmd, app_commands.Command)
+            assert isinstance(pause_cmd, app_commands.Command)
+            assert isinstance(resume_cmd, app_commands.Command)
+            assert isinstance(off_cmd, app_commands.Command)
+
+            # Reject channel outside allowlist.
+            class _FakeTC(discord.TextChannel):
+                def __init__(self, channel_id: int) -> None:
+                    self.id = channel_id
+
+            ix_denied = _FakeInteraction(channel_id=100)
+            await cast(Any, set_cmd.callback)(
+                ix_denied, frequency="weekly", notify=True, channel=_FakeTC(999)
+            )
+            assert ix_denied.response.sent
+            assert ix_denied.response.sent[0]["ephemeral"] is True
+            assert "⛔" in str(ix_denied.response.sent[0]["content"])
+            assert bot.autotune_schedule_store.get_schedule("1h") is None
+
+            # Reject missing channel when notify=True and interaction.channel is None.
+            ix_no_chan = _FakeInteraction(channel_id=100)
+            await cast(Any, set_cmd.callback)(
+                ix_no_chan, frequency="weekly", notify=True, channel=None
+            )
+            assert ix_no_chan.response.sent
+            assert ix_no_chan.response.sent[0]["ephemeral"] is True
+            assert bot.autotune_schedule_store.get_schedule("1h") is None
+
+            # Invalid time_et returns immediate ephemeral error without deferring.
+            ix_bad_time = _FakeInteraction(channel_id=100)
+            await cast(Any, set_cmd.callback)(
+                ix_bad_time, frequency="weekly", time_et="25:99", notify=False
+            )
+            assert ix_bad_time.response.sent and not ix_bad_time.response.deferred
+            assert ix_bad_time.response.sent[0]["ephemeral"] is True
+
+            # Pause on missing timeframe returns "Not Found" title (not "Removed").
+            ix_pause_missing = _FakeInteraction(channel_id=100)
+            await cast(Any, pause_cmd.callback)(ix_pause_missing, timeframe="1h")
+            assert ix_pause_missing.response.deferred
+            missing_embed = cast(discord.Embed, ix_pause_missing.followup.sent[0]["embed"])
+            assert "Not Found" in (missing_embed.title or "")
+
+            # Silent schedule (notify=False) defers, succeeds, and persists.
+            ix_ok = _FakeInteraction(channel_id=100)
+            await cast(Any, set_cmd.callback)(
+                ix_ok, frequency="biweekly", day_of_week="sun", time_et="02:00", notify=False
+            )
+            assert ix_ok.response.deferred
+            assert ix_ok.followup.sent
+            saved = bot.autotune_schedule_store.get_schedule("1h")
+            assert saved is not None
+            assert saved.frequency == "biweekly"
+            assert saved.channel_id is None
+
+            # status -> pause -> resume -> off flow.
+            ix_status = _FakeInteraction(channel_id=100)
+            await cast(Any, status_cmd.callback)(ix_status)
+            assert ix_status.response.deferred
+            status_embed = cast(discord.Embed, ix_status.followup.sent[0]["embed"])
+            assert "1h" in (status_embed.fields[0].name or "")
+
+            ix_pause = _FakeInteraction(channel_id=100)
+            await cast(Any, pause_cmd.callback)(ix_pause, timeframe="1h")
+            assert ix_pause.response.deferred
+            paused = bot.autotune_schedule_store.get_schedule("1h")
+            assert paused is not None and not paused.enabled
+
+            ix_resume = _FakeInteraction(channel_id=100)
+            await cast(Any, resume_cmd.callback)(ix_resume, timeframe="1h")
+            assert ix_resume.response.deferred
+            resumed = bot.autotune_schedule_store.get_schedule("1h")
+            assert resumed is not None and resumed.enabled
+
+            ix_off = _FakeInteraction(channel_id=100)
+            await cast(Any, off_cmd.callback)(ix_off, timeframe="1h")
+            assert ix_off.response.deferred
+            assert bot.autotune_schedule_store.get_schedule("1h") is None
+
+            # Localized embeds render cleanly for EN & VI.
+            for lang in ("en", "vi"):
+                e_mut = db.build_schedule_mutation_embed(
+                    action="set", timeframe="1h", schedule=saved, lang=lang
+                )
+                e_nf = db.build_schedule_mutation_embed(
+                    action="pause", timeframe="1h", schedule=None, lang=lang
+                )
+                e_status = db.build_schedule_status_embed([saved], lang=lang)
+                e_empty = db.build_schedule_status_embed([], lang=lang)
+                e_rep = db.build_scheduled_tune_report_embed(
+                    db.ScheduledTuneExecution(schedule=saved, error="err"), lang=lang
+                )
+                assert e_mut.title and e_nf.title and e_status.title and e_empty.description and e_rep.title
+        finally:
+            await bot.close()
+
+    asyncio.run(_run())
+
+
+def test_autotune_scheduler_skips_if_paused_before_lock(tmp_path: Path) -> None:
+    store = db.AutoTuneScheduleStore(state_path=tmp_path / "autotune_schedules.json")
+    t0 = datetime(2026, 1, 5, 12, 0, tzinfo=timezone.utc)
+    sched = store.upsert_schedule(
+        timeframe="1h",
+        frequency="daily",
+        time_et="02:00",
+        now_utc=t0,
+    )
+    called = False
+
+    class _FakeParamsService:
+        def tune_params(
+            self,
+            symbol: str | None = None,
+            timeframe: str | None = None,
+            *,
+            objective: str = "sharpe_dd",
+            apply: bool = True,
+            updated_by: str | None = None,
+            lang: str = "en",
+            refresh_cache: bool = False,
+            preserve_manual: bool | None = None,
+            exclude_open_bars: bool = True,
+        ) -> db.ParamsTuneCommandResult:
+            nonlocal called
+            called = True
+            return db.ParamsTuneCommandResult(
+                timeframe=timeframe or "1h",
+                objective=objective,
+                applied=apply,
+                results=(),
+                failed_symbols=(),
+            )
+
+    mgr = db.AutoTuneSchedulerManager(
+        store=store,
+        params_service=_FakeParamsService(),
+        check_interval_seconds=5,
+    )
+
+    async def _run() -> None:
+        store.set_enabled("1h", False, now_utc=t0)
+        exec_res = await mgr.execute_schedule(
+            client=object(),
+            schedule=sched,
+            dry_run=False,
+            is_manual=False,
+            notify=False,
+            now_utc=t0 + timedelta(days=2),
+        )
+        assert not called
+        assert exec_res.tune_result is None
+        assert not exec_res.schedule.enabled
+
+    asyncio.run(_run())
+
+
+def test_tune_watchlist_exclude_open_bars_drops_in_progress_1h_bar(
+    tmp_path: Path,
+) -> None:
+    from radar.backtest import AutoTuneConfig, tune_watchlist_params
+
+    # Build 260 synthetic RTH 1h bars aligned to America/New_York opens (09:30..15:30 ET).
+    et_dates = pd.bdate_range("2026-01-05", periods=40)
+    timestamps: list[pd.Timestamp] = []
+    for d in et_dates:
+        for h in (9, 10, 11, 12, 13, 14, 15):
+            ts_et = pd.Timestamp(
+                year=d.year, month=d.month, day=d.day, hour=h, minute=30, tz="America/New_York"
+            )
+            timestamps.append(ts_et.tz_convert("UTC"))
+    idx = pd.DatetimeIndex(timestamps, name="timestamp")
+    n = len(idx)
+    rng = np.random.default_rng(11)
+    spy_close = 500.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.003, size=n)))
+    nvda_close = 120.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.008, size=n)))
+
+    data_store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    for sym, closes in (("SPY", spy_close), ("NVDA", nvda_close)):
+        df = pd.DataFrame(
+            {
+                "open": closes * 0.999,
+                "high": closes * 1.002,
+                "low": closes * 0.998,
+                "close": closes,
+                "volume": np.full(n, 500_000.0),
+            },
+            index=idx,
+        )
+        data_store.save(sym, "1h", df)
+
+    # Last bar opens at 15:30 ET (closes at 16:00 ET). Check at 15:45 ET -> excluded.
+    last_open_et = idx[-1].tz_convert("America/New_York")
+    mid_bar_utc = (last_open_et + timedelta(minutes=15)).tz_convert("UTC").to_pydatetime()
+
+    cfg = AutoTuneConfig(
+        timeframe="1h",
+        data_dir=tmp_path,
+        file_format="parquet",
+        hmm_min_train_bars=60,
+        min_train_bars=60,
+        min_val_bars=30,
+        kalman_process_vars=(1e-4,),
+        kalman_zscore_windows=(20,),
+        entry_zscores=(-1.5,),
+        exit_zscores=(1.0,),
+    )
+    res_all, fail_all = tune_watchlist_params(
+        ["NVDA"],
+        config=cfg,
+        default_regime="SPY",
+        regime_override="SPY",
+        apply=False,
+        exclude_open_bars=False,
+        now_utc=mid_bar_utc,
+    )
+    res_closed, fail_closed = tune_watchlist_params(
+        ["NVDA"],
+        config=cfg,
+        default_regime="SPY",
+        regime_override="SPY",
+        apply=False,
+        exclude_open_bars=True,
+        now_utc=mid_bar_utc,
+    )
+    assert not fail_all and not fail_closed
+    assert res_all[0].total_bars == n
+    assert res_closed[0].total_bars == n - 1
+
+
+
 
 

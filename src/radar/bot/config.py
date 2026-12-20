@@ -16,6 +16,11 @@ from radar.bot.autodelete import (
     DEFAULT_AUTODELETE_PATH,
     MIN_SWEEP_INTERVAL_SECONDS,
 )
+from radar.bot.scheduler import (
+    AUTOTUNE_SCHEDULE_CHECK_INTERVAL_SECONDS,
+    DEFAULT_AUTOTUNE_SCHEDULE_PATH,
+    MIN_SCHEDULE_CHECK_INTERVAL_SECONDS,
+)
 from radar.data import (
     DEFAULT_DATA_DIR,
     DEFAULT_REGIME_MODE,
@@ -164,6 +169,10 @@ class BotConfig:
     use_symbol_params: bool = True
     autodelete_path: Path = DEFAULT_AUTODELETE_PATH
     autodelete_sweep_interval_seconds: int = AUTODELETE_SWEEP_INTERVAL_SECONDS
+    autotune_schedule_path: Path = DEFAULT_AUTOTUNE_SCHEDULE_PATH
+    autotune_schedule_check_interval_seconds: int = (
+        AUTOTUNE_SCHEDULE_CHECK_INTERVAL_SECONDS
+    )
 
     def __post_init__(self) -> None:
         if self.systemd_mode not in SUPPORTED_SYSTEMD_MODES:
@@ -200,6 +209,15 @@ class BotConfig:
             raise ValueError(
                 f"autodelete_sweep_interval_seconds ({self.autodelete_sweep_interval_seconds}) "
                 f"must be >= {MIN_SWEEP_INTERVAL_SECONDS}."
+            )
+        if (
+            self.autotune_schedule_check_interval_seconds
+            < MIN_SCHEDULE_CHECK_INTERVAL_SECONDS
+        ):
+            raise ValueError(
+                "autotune_schedule_check_interval_seconds "
+                f"({self.autotune_schedule_check_interval_seconds}) "
+                f"must be >= {MIN_SCHEDULE_CHECK_INTERVAL_SECONDS}."
             )
 
     def resolve_ephemeral(self, *, is_ops: bool) -> bool:
@@ -503,6 +521,7 @@ def load_bot_config_from_env(
         symbol_params_path=resolved_data_dir / "symbol_params.json",
         use_symbol_params=True,
         autodelete_path=resolved_data_dir / "autodelete.json",
+        autotune_schedule_path=resolved_data_dir / "autotune_schedules.json",
     )
     ResolvedQuantParams.from_config(config)
     return config

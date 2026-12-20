@@ -1482,6 +1482,56 @@ class ParamsService:
             exit_zscore=self.config.exit_zscore,
         )
 
+    def _refresh_cached(
+        self, symbols: Sequence[str], timeframe: str
+    ) -> dict[str, str]:
+        """Incrementally refresh OHLCV cache for ``symbols`` (falls back to cache on error)."""
+        unique_symbols = normalize_symbols(symbols)
+        if not unique_symbols:
+            return {}
+        errors: dict[str, str] = {}
+        with self._fetch_lock:
+            loader: _HistoryDataLoader | None = None
+            try:
+                loader = self._loader_factory(self.store)
+                for idx, sym in enumerate(unique_symbols):
+                    try:
+                        loader.update_symbol_history(sym, timeframe=timeframe)
+                    except AuthenticationError as exc:
+                        safe_err = redact_secrets(str(exc), self.secrets)
+                        logger.warning(
+                            "Cache refresh aborted on auth error during tune (%s [%s]): %s",
+                            sym,
+                            timeframe,
+                            safe_err,
+                        )
+                        for remaining in unique_symbols[idx:]:
+                            errors[remaining] = safe_err
+                        break
+                    except (DataLoaderError, ValueError, OSError) as exc:
+                        safe_err = redact_secrets(str(exc), self.secrets)
+                        logger.warning(
+                            "Cache refresh failed during tune (%s [%s]); falling back to cached data: %s",
+                            sym,
+                            timeframe,
+                            safe_err,
+                        )
+                        errors[sym] = safe_err
+            except (DataLoaderError, ValueError, OSError) as exc:
+                safe_err = redact_secrets(str(exc), self.secrets)
+                logger.warning(
+                    "Unable to init loader for cache refresh during tune [%s]: %s",
+                    timeframe,
+                    safe_err,
+                )
+                for sym in unique_symbols:
+                    errors.setdefault(sym, safe_err)
+            finally:
+                close_fn = getattr(loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return errors
+
     def _ensure_cached(self, symbols: Sequence[str], timeframe: str) -> None:
         if not self.config.auto_fetch_missing_cache:
             return
@@ -1583,6 +1633,9 @@ class ParamsService:
         apply: bool = True,
         updated_by: str | None = None,
         lang: str = DEFAULT_LANGUAGE,
+        refresh_cache: bool = False,
+        preserve_manual: bool | None = None,
+        exclude_open_bars: bool = True,
     ) -> ParamsTuneCommandResult:
         """Run causal auto-tuning with Holdout Validation Gate for one symbol or watchlist."""
         clean_lang = normalize_language(lang)
@@ -1608,7 +1661,10 @@ class ParamsService:
         needed_regimes = [
             m.regime_symbol for m in regime_map.values()
         ]
-        self._ensure_cached([*needed_regimes, *targets], tf)
+        if refresh_cache:
+            self._refresh_cached([*needed_regimes, *targets], tf)
+        else:
+            self._ensure_cached([*needed_regimes, *targets], tf)
 
         tune_cfg = AutoTuneConfig(
             timeframe=tf,
@@ -1627,6 +1683,9 @@ class ParamsService:
         regime_override = (
             self.config.regime_symbol if self.config.regime_mode != "auto" else "auto"
         )
+        effective_preserve_manual = (
+            (len(targets) > 1) if preserve_manual is None else bool(preserve_manual)
+        )
         results, failed = tune_watchlist_params(
             targets,
             config=tune_cfg,
@@ -1635,8 +1694,9 @@ class ParamsService:
             regime_override=regime_override,
             params_store=self.symbol_params_store,
             apply=apply,
-            preserve_manual=len(targets) > 1,
+            preserve_manual=effective_preserve_manual,
             updated_by=updated_by,
+            exclude_open_bars=exclude_open_bars,
         )
         return ParamsTuneCommandResult(
             timeframe=tf,

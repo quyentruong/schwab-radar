@@ -490,6 +490,17 @@ def test_language_command_resync_and_http_error_feedback(
                 "re-syncing command descriptions failed" in (f.value or "")
                 for f in ix3.followup.embeds[0].fields
             )
+
+            # Verify /schedule command descriptions translate cleanly to EN/VI.
+            translator = RadarCommandTranslator(mode_provider=lambda: "vi")
+            ctx = cast(Any, None)
+            translated = await translator.translate(
+                app_commands.locale_str("desc", key="bot.cmd.schedule.desc"),
+                discord.Locale.american_english,
+                ctx,
+            )
+            assert translated is not None and "auto-tune" in translated.lower()
+            assert len(translated) <= 100
         finally:
             await bot.close()
 

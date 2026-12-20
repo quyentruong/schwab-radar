@@ -42,12 +42,28 @@ from radar.bot.embeds import (
     build_params_view_embed,
     build_portfolio_embed,
     build_radar_embed,
+    build_schedule_mutation_embed,
+    build_schedule_status_embed,
+    build_scheduled_tune_report_embed,
     build_status_embed,
     build_watchlist_mutation_embed,
     build_watchlist_regime_embed,
     build_watchlist_status_embed,
 )
 from radar.bot.inspectors import LogInspector, SystemdServiceInspector
+from radar.bot.scheduler import (
+    DEFAULT_SCHEDULE_DAY_OF_MONTH,
+    DEFAULT_SCHEDULE_TIME_ET,
+    DEFAULT_SCHEDULE_WEEKDAY,
+    MAX_INTERVAL_DAYS,
+    MIN_INTERVAL_DAYS,
+    SUPPORTED_SCHEDULE_FREQUENCIES,
+    AutoTuneSchedulerManager,
+    AutoTuneScheduleStore,
+    ScheduleParseError,
+    WEEKDAY_CODES,
+    validate_schedule_params,
+)
 from radar.bot.services import (
     DryRunScanService,
     ParamsService,
@@ -186,6 +202,20 @@ class SchwabRadarBot(discord.Client):
             secrets=self.secrets,
         )
         self.heavy_semaphore = asyncio.Semaphore(2)
+        self.autotune_schedule_store = AutoTuneScheduleStore(
+            state_path=config.autotune_schedule_path
+        )
+        self.autotune_scheduler = AutoTuneSchedulerManager(
+            store=self.autotune_schedule_store,
+            params_service=self.params_service,
+            heavy_semaphore=self.heavy_semaphore,
+            check_interval_seconds=config.autotune_schedule_check_interval_seconds,
+            lang_provider=lambda: resolve_effective_language(
+                self._effective_language_mode()
+            ),
+            report_embed_builder=build_scheduled_tune_report_embed,
+            secrets=self.secrets,
+        )
         self.restart_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
 
@@ -1053,6 +1083,7 @@ class SchwabRadarBot(discord.Client):
 
         self.tree.add_command(watchlist_group)
         self._register_params_commands()
+        self._register_schedule_commands()
         self._register_autodelete_commands()
 
     def _register_params_commands(self) -> None:
@@ -1237,6 +1268,360 @@ class SchwabRadarBot(discord.Client):
             )
 
         self.tree.add_command(params_group)
+
+    def _register_schedule_commands(self) -> None:
+        schedule_group = app_commands.Group(
+            name="schedule",
+            description=_ls("bot.cmd.schedule.desc"),
+        )
+
+        def _timeframe_choices(*, include_all: bool = False) -> list[app_commands.Choice[str]]:
+            choices = [
+                app_commands.Choice(name="1h", value="1h"),
+                app_commands.Choice(name="15m", value="15m"),
+                app_commands.Choice(name="1d", value="1d"),
+            ]
+            if include_all:
+                choices.append(
+                    app_commands.Choice(
+                        name=_ls("bot.choice.schedule.off_all"), value="all"
+                    )
+                )
+            return choices
+
+        def _resolve_report_channel(
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | discord.Thread | None,
+        ) -> discord.TextChannel | discord.Thread | None:
+            candidate = channel if channel is not None else interaction.channel
+            if isinstance(candidate, (discord.TextChannel, discord.Thread)):
+                return candidate
+            return None
+
+        @schedule_group.command(
+            name="set",
+            description=_ls("bot.cmd.schedule.set.desc"),
+        )
+        @app_commands.describe(
+            frequency=_ls("bot.cmd.schedule.param.frequency"),
+            timeframe=_ls("bot.cmd.schedule.param.timeframe"),
+            day_of_week=_ls("bot.cmd.schedule.param.day_of_week"),
+            day_of_month=_ls("bot.cmd.schedule.param.day_of_month"),
+            time_et=_ls("bot.cmd.schedule.param.time_et"),
+            interval_days=_ls("bot.cmd.schedule.param.interval_days"),
+            objective=_ls("bot.cmd.schedule.param.objective"),
+            symbols=_ls("bot.cmd.schedule.param.symbols"),
+            channel=_ls("bot.cmd.schedule.param.channel"),
+            notify=_ls("bot.cmd.schedule.param.notify"),
+            refresh_data=_ls("bot.cmd.schedule.param.refresh_data"),
+            apply=_ls("bot.cmd.schedule.param.apply"),
+        )
+        @app_commands.choices(
+            frequency=[
+                app_commands.Choice(
+                    name=_ls(f"bot.choice.schedule.freq.{freq}"), value=freq
+                )
+                for freq in SUPPORTED_SCHEDULE_FREQUENCIES
+            ],
+            timeframe=_timeframe_choices(),
+            day_of_week=[
+                app_commands.Choice(
+                    name=_ls(f"bot.choice.schedule.day.{code}"), value=code
+                )
+                for code in WEEKDAY_CODES
+            ],
+            objective=[
+                app_commands.Choice(name="sharpe_dd", value="sharpe_dd"),
+                app_commands.Choice(name="sharpe", value="sharpe"),
+                app_commands.Choice(name="calmar", value="calmar"),
+                app_commands.Choice(name="return", value="return"),
+            ],
+        )
+        async def schedule_set_cmd(
+            interaction: discord.Interaction,
+            frequency: str,
+            timeframe: str | None = None,
+            day_of_week: str = DEFAULT_SCHEDULE_WEEKDAY,
+            day_of_month: app_commands.Range[int, 1, 31] = DEFAULT_SCHEDULE_DAY_OF_MONTH,
+            time_et: str = DEFAULT_SCHEDULE_TIME_ET,
+            interval_days: app_commands.Range[int, MIN_INTERVAL_DAYS, MAX_INTERVAL_DAYS] | None = None,
+            objective: str = "sharpe_dd",
+            symbols: str | None = None,
+            channel: discord.TextChannel | discord.Thread | None = None,
+            notify: bool = True,
+            refresh_data: bool = True,
+            apply: bool = True,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            tf = (timeframe or self.config.timeframe).strip().lower()
+
+            target_channel: discord.TextChannel | discord.Thread | None = None
+            report_channel_id: int | None = None
+            if notify:
+                target_channel = _resolve_report_channel(interaction, channel)
+                if target_channel is None:
+                    await interaction.response.send_message(
+                        t("bot.err.schedule.invalid_channel", lang=lang),
+                        ephemeral=True,
+                    )
+                    return
+                if (
+                    self.guard.allowed_channel_ids
+                    and target_channel.id not in self.guard.allowed_channel_ids
+                ):
+                    await interaction.response.send_message(
+                        f"⛔ {self.guard.denial_reason(interaction.user.id, target_channel.id, lang=lang)}",
+                        ephemeral=True,
+                    )
+                    return
+                report_channel_id = target_channel.id
+
+            parsed_symbols: tuple[str, ...] = ()
+            if symbols is not None and symbols.strip():
+                valid_syms, invalid_syms = parse_symbol_tokens(symbols)
+                if invalid_syms or not valid_syms:
+                    bad = ", ".join(invalid_syms) if invalid_syms else symbols.strip()
+                    await interaction.response.send_message(
+                        t("bot.err.schedule.invalid_symbols", lang=lang, symbols=bad),
+                        ephemeral=True,
+                    )
+                    return
+                parsed_symbols = valid_syms
+
+            try:
+                clean_freq, clean_dow, clean_dom, clean_time, clean_interval, clean_obj = (
+                    validate_schedule_params(
+                        frequency,
+                        day_of_week=day_of_week,
+                        day_of_month=day_of_month,
+                        time_et=time_et,
+                        interval_days=interval_days,
+                        objective=objective,
+                    )
+                )
+            except ScheduleParseError as exc:
+                await interaction.response.send_message(
+                    t(
+                        "bot.err.schedule.invalid_input",
+                        lang=lang,
+                        error=t(exc.key, lang=lang, **exc.params),
+                    ),
+                    ephemeral=True,
+                )
+                return
+            except ValueError as exc:
+                await interaction.response.send_message(
+                    t("bot.err.schedule.invalid_input", lang=lang, error=str(exc)),
+                    ephemeral=True,
+                )
+                return
+
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            schedule = await asyncio.to_thread(
+                self.autotune_schedule_store.upsert_schedule,
+                timeframe=tf,
+                frequency=clean_freq,
+                day_of_week=clean_dow,
+                day_of_month=clean_dom,
+                time_et=clean_time,
+                interval_days=clean_interval,
+                objective=clean_obj,
+                symbols=parsed_symbols,
+                channel_id=report_channel_id,
+                apply=apply,
+                refresh_data=refresh_data,
+                enabled=True,
+                updated_by=f"discord:{interaction.user.id}",
+            )
+            missing_perms = (
+                self.autotune_scheduler.check_channel_permissions(target_channel)
+                if target_channel is not None
+                else []
+            )
+            embed = build_schedule_mutation_embed(
+                action="set",
+                timeframe=schedule.timeframe,
+                schedule=schedule,
+                missing_permissions=missing_perms,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @schedule_group.command(
+            name="status",
+            description=_ls("bot.cmd.schedule.status.desc"),
+        )
+        @app_commands.describe(
+            timeframe=_ls("bot.cmd.schedule.param.timeframe_filter"),
+        )
+        @app_commands.choices(timeframe=_timeframe_choices())
+        async def schedule_status_cmd(
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            if timeframe is not None:
+                found = await asyncio.to_thread(
+                    self.autotune_schedule_store.get_schedule, timeframe
+                )
+                schedules = [found] if found is not None else []
+            else:
+                schedules = await asyncio.to_thread(
+                    self.autotune_schedule_store.list_schedules
+                )
+            embed = build_schedule_status_embed(
+                schedules,
+                check_interval_seconds=self.config.autotune_schedule_check_interval_seconds,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @schedule_group.command(
+            name="pause",
+            description=_ls("bot.cmd.schedule.pause.desc"),
+        )
+        @app_commands.describe(timeframe=_ls("bot.cmd.schedule.param.timeframe"))
+        @app_commands.choices(timeframe=_timeframe_choices())
+        async def schedule_pause_cmd(
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            tf = (timeframe or self.config.timeframe).strip().lower()
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated = await asyncio.to_thread(
+                self.autotune_schedule_store.set_enabled,
+                tf,
+                False,
+                updated_by=f"discord:{interaction.user.id}",
+            )
+            embed = build_schedule_mutation_embed(
+                action="pause",
+                timeframe=tf,
+                schedule=updated,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @schedule_group.command(
+            name="resume",
+            description=_ls("bot.cmd.schedule.resume.desc"),
+        )
+        @app_commands.describe(timeframe=_ls("bot.cmd.schedule.param.timeframe"))
+        @app_commands.choices(timeframe=_timeframe_choices())
+        async def schedule_resume_cmd(
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            tf = (timeframe or self.config.timeframe).strip().lower()
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated = await asyncio.to_thread(
+                self.autotune_schedule_store.set_enabled,
+                tf,
+                True,
+                updated_by=f"discord:{interaction.user.id}",
+            )
+            embed = build_schedule_mutation_embed(
+                action="resume",
+                timeframe=tf,
+                schedule=updated,
+                lang=lang,
+            )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @schedule_group.command(
+            name="off",
+            description=_ls("bot.cmd.schedule.off.desc"),
+        )
+        @app_commands.describe(timeframe=_ls("bot.cmd.schedule.param.timeframe_off"))
+        @app_commands.choices(timeframe=_timeframe_choices(include_all=True))
+        async def schedule_off_cmd(
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            tf = (timeframe or self.config.timeframe).strip().lower()
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            if tf == "all":
+                removed_count = await asyncio.to_thread(
+                    self.autotune_schedule_store.clear_all
+                )
+                embed = build_schedule_mutation_embed(
+                    action="off_all",
+                    timeframe="all",
+                    removed_count=removed_count,
+                    lang=lang,
+                )
+            else:
+                removed = await asyncio.to_thread(
+                    self.autotune_schedule_store.remove_schedule, tf
+                )
+                embed = build_schedule_mutation_embed(
+                    action="off",
+                    timeframe=tf,
+                    schedule=removed,
+                    lang=lang,
+                )
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        @schedule_group.command(
+            name="run",
+            description=_ls("bot.cmd.schedule.run.desc"),
+        )
+        @app_commands.describe(
+            timeframe=_ls("bot.cmd.schedule.param.timeframe"),
+            dry_run=_ls("bot.cmd.schedule.param.dry_run"),
+        )
+        @app_commands.choices(timeframe=_timeframe_choices())
+        async def schedule_run_cmd(
+            interaction: discord.Interaction,
+            timeframe: str | None = None,
+            dry_run: bool = False,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            tf = (timeframe or self.config.timeframe).strip().lower()
+            schedule = await asyncio.to_thread(
+                self.autotune_schedule_store.get_schedule, tf
+            )
+            if schedule is None:
+                await interaction.response.send_message(
+                    t("bot.err.schedule.not_found", lang=lang, timeframe=tf),
+                    ephemeral=True,
+                )
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=not dry_run)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            execution = await self.autotune_scheduler.execute_schedule(
+                self,
+                schedule,
+                dry_run=dry_run,
+                is_manual=True,
+                notify=False,
+                lang=lang,
+            )
+            embed = build_scheduled_tune_report_embed(execution, lang=lang)
+            await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+
+        self.tree.add_command(schedule_group)
 
     def _register_autodelete_commands(self) -> None:
         autodelete_group = app_commands.Group(
@@ -1455,9 +1840,11 @@ class SchwabRadarBot(discord.Client):
         )
         await self._sync_commands()
         self.autodelete_manager.start(self)
+        self.autotune_scheduler.start(self)
 
     async def close(self) -> None:
         await self.autodelete_manager.stop()
+        await self.autotune_scheduler.stop()
         await super().close()
 
     async def on_ready(self) -> None:
