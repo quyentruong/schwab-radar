@@ -17,6 +17,7 @@ Toàn bộ dự án chạy qua **duy nhất 1 entrypoint ở thư mục gốc**:
 | --- | --- | --- |
 | `main.py data` | Tải / đồng bộ cache OHLCV & xem báo giá | `.venv/bin/python main.py data` |
 | `main.py backtest` | Chạy A/B Backtest & vẽ biểu đồ PNG | `.venv/bin/python main.py backtest --symbol NVDA --timeframe 1d` |
+| `main.py tune` | Auto-tune tham số Kalman từng mã (Holdout Gate) | `.venv/bin/python main.py tune --timeframe 1h --dry-run` |
 | `main.py scan` | Chạy Live Signal Scanner (hỗ trợ `--dry-run`) | `.venv/bin/python main.py scan --run-once --dry-run` |
 | `main.py bot` | Chạy Discord Gateway Bot (2-way Slash Commands) | `.venv/bin/python main.py bot --timeframe 1h` |
 | `main.py logs` | Phân tích log đánh giá JSONL & forward return | `.venv/bin/python main.py logs --with-outcomes` |
@@ -36,18 +37,18 @@ schwab-radar/
 ├── main.py                      # ⭐ Entrypoint DUY NHẤT ở thư mục gốc
 ├── src/
 │   └── radar/                   # Package mã nguồn chính (kiến trúc phân tầng)
-│       ├── cli.py               # Bộ định tuyến CLI thống nhất (scan, bot, backtest, data, logs)
-│       ├── data/                # Kết nối Alpaca / Schwab API, resample RTH, cache OHLCV & watchlist.json
+│       ├── cli.py               # Bộ định tuyến CLI thống nhất (scan, bot, backtest, tune, data, logs)
+│       ├── data/                # Alpaca / Schwab API, resample RTH, cache OHLCV, watchlist/regime_map/symbol_params JSON
 │       ├── telemetry/           # Logging xoay vòng ẩn bí mật, JSONL audit & phân tích log
 │       ├── quant/               # HMM + Kalman nhân quả dùng chung (cưỡng chế Train/Serve Parity)
 │       ├── i18n/                # Đa ngôn ngữ en/vi không phụ thuộc ngoài (locales JSON & LanguageStore)
 │       ├── execution/           # Alpaca Paper Auto-Trading (chỉ paper-api.alpaca.markets)
-│       ├── backtest/            # Mô phỏng A/B backtest, báo cáo & biểu đồ PNG (hỗ trợ en/vi)
-│       ├── scanner/             # Live scanner theo giờ ET, cooldown 4h & Discord Webhook
-│       └── bot/                 # Discord Gateway Bot (/status, /logs, /radar, /watchlist, /autodelete, /language, ...)
+│       ├── backtest/            # A/B backtest, Kalman auto-tuner (optimizer/tune_cli), báo cáo & biểu đồ PNG (en/vi)
+│       ├── scanner/             # Live scanner theo giờ ET, cooldown 4h, hot-reload state JSON & Discord Webhook
+│       └── bot/                 # Discord Gateway Bot (/status, /radar, /backtest, /watchlist, /params, /schedule, /autodelete, ...)
 ├── deploy/                      # Script cài đặt .venv + systemd tự động (install_systemd.sh)
 ├── tests/                       # Bộ unit test (pytest)
-├── data/                        # Cache OHLCV (.parquet/.csv) & state JSON (cooldown, watchlist, autodelete, language) (gitignore)
+├── data/                        # Cache OHLCV (.parquet/.csv) & 7 state JSON (cooldown, watchlist, autodelete, language, regime_map, symbol_params, autotune_schedules) (gitignore)
 ├── logs/                        # signal_scanner.log & scanner_evaluations*.jsonl (gitignore)
 ├── outputs/                     # Biểu đồ backtest PNG (gitignore)
 ├── .env.example                 # Mẫu cấu hình biến môi trường
@@ -110,6 +111,9 @@ RADAR_LANG=auto
 
 # Default watchlist symbols (comma-separated, fallback: SPY,QQQ,NVDA,AAPL,MSFT)
 DEFAULT_WATCHLIST=SPY,QQQ,NVDA,AAPL,MSFT
+
+# Tier 1 HMM regime mapping mode: auto (sector ETF per stock via data/regime_map.json) or fixed (single SPY)
+REGIME_MODE=auto
 ```
 
 > **Lưu ý nguồn dữ liệu & Xác thực:**
@@ -168,20 +172,44 @@ Script sẽ in bảng so sánh hiệu suất **Scenario A (Kalman Only)**, **Sce
 | --- | --- | --- |
 | `--symbol` | `None` | Mã cổ phiếu đơn lẻ cần backtest (không dùng chung với `--symbols`) |
 | `--symbols` | `DEFAULT_WATCHLIST` | Danh sách nhiều mã cần backtest, tách bằng dấu cách hoặc dấu phẩy |
-| `--regime-symbol` | `SPY` | Mã đại diện thị trường dùng cho Tier 1 HMM |
-| `--timeframe` | `1d` | Khung thời gian (`1d`, `1h`) |
+| `--regime-symbol` | `auto` (theo `REGIME_MODE`) | Mã đại diện thị trường dùng cho Tier 1 HMM, hoặc `auto` để tự chọn ETF ngành theo từng mã |
+| `--timeframe` | `1d` | Khung thời gian (`1d`, `1h`, `15m`) |
 | `--data-dir` | `data` | Thư mục chứa cache OHLCV |
 | `--format` | `parquet` | Định dạng cache (`parquet`, `csv`) |
 | `--window-type` | `expanding` | Kiểu cửa sổ huấn luyện HMM (`expanding`, `rolling`) |
 | `--rolling-window` | `504` | Số bar cửa sổ khi dùng `--window-type rolling` |
 | `--min-train-bars` | `252` | Số bar tối thiểu trước lần fit HMM đầu tiên |
 | `--retrain-interval` | `21` | Chu kỳ (số bar) refit HMM |
-| `--entry-z` | `-1.5` | Ngưỡng Kalman Z-score kích hoạt mua |
-| `--exit-z` | `1.0` | Ngưỡng Kalman Z-score đóng vị thế |
+| `--kalman-q` | profile / `1e-4` | Ghi đè phương sai nhiễu quá trình Kalman `Q` |
+| `--kalman-r` | profile / `1e-3` | Ghi đè phương sai nhiễu đo lường Kalman `R` |
+| `--kalman-window` | profile / `20` | Ghi đè cửa sổ rolling Z-score của Kalman |
+| `--entry-z` | profile / `-1.5` | Ghi đè ngưỡng Kalman Z-score kích hoạt mua |
+| `--exit-z` | profile / `1.0` | Ghi đè ngưỡng Kalman Z-score đóng vị thế |
+| `--no-saved-params` | `False` | Bỏ qua profile đã lưu trong `data/symbol_params.json` |
 | `--slippage-bps` | `5.0` | Trượt giá mỗi chiều theo bps (`5.0` = `0.05%`) |
 | `--exit-on-crash` | `False` | Đóng vị thế Long đang mở ở Scenario B nếu HMM vào State 2 |
 | `--output` | `None` | Đường dẫn file ảnh PNG hoặc thư mục xuất ảnh |
 | `--show` | `False` | Mở cửa sổ hiển thị biểu đồ tương tác |
+
+---
+
+### Bước 2b: Auto-Tune tham số Kalman theo từng mã (`main.py tune`)
+Tối ưu nhân quả bộ tham số Tier 2 (`kalman_process_var`, `kalman_zscore_window`, `entry_zscore`, `exit_zscore`; giữ cố định `measurement_var = 1e-3`) cho từng mã qua **Train/Holdout Validation Gate** (`70%` Train / `30%` Holdout Val trên tập OOS, kết hợp plateau smoothing `0.70` lân cận để tránh overfit đỉnh nhọn). Tham số chỉ được chấp nhận (`auto_tuned`) và lưu vào `data/symbol_params.json` khi vượt qua đồng thời: `val_trades >= 2`, `val_score > 0`, `|val_max_dd| <= 25%`, và cải thiện ít nhất `+0.10` so với baseline mặc định trên Holdout Val.
+
+```bash
+# Xem trước kết quả auto-tune cho toàn bộ watchlist hiệu lực (không ghi file)
+.venv/bin/python main.py tune --timeframe 1h --dry-run
+
+# Chạy và lưu profile đạt chuẩn vào data/symbol_params.json (giữ nguyên profile 'manual')
+.venv/bin/python main.py tune --timeframe 1h --objective sharpe_dd --apply
+
+# Tune riêng 1 mã hoặc xem / xóa profile đã lưu
+.venv/bin/python main.py tune --symbol NVDA --timeframe 1h --apply
+.venv/bin/python main.py tune --list
+.venv/bin/python main.py tune --symbol NVDA --timeframe 1h --reset
+```
+
+*(Dùng `--force` khi chạy hàng loạt nếu muốn ghi đè cả các profile đang ghim `manual`; mục tiêu `--objective` hỗ trợ `sharpe_dd` [mặc định], `sharpe`, `calmar`, `return`.)*
 
 ---
 
@@ -216,6 +244,9 @@ Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự độn
 
 # Tùy chọn ghi đè ngôn ngữ Discord cho scanner (auto | en | vi; nếu bỏ qua sẽ đọc data/language.json / RADAR_LANG)
 .venv/bin/python main.py scan --run-once --lang vi
+
+# Tùy chọn cố định regime về 1 mã (bỏ qua mapping ngành tự động) hoặc tắt hot-reload symbol_params.json
+.venv/bin/python main.py scan --run-once --regime-mode fixed --regime-symbol SPY --no-symbol-params
 ```
 
 #### 3.3. Cài đặt tự động với `systemd` (Production 24/7)
@@ -256,8 +287,8 @@ Chạy độc lập với vòng lặp `sleep` của scanner để trả lời l�
 # Kiểm tra cấu hình bot không mở kết nối
 .venv/bin/python main.py bot --preflight
 
-# Chạy bot thủ công (có thể thêm --lang en|vi|auto để ghi đè runtime)
-.venv/bin/python main.py bot --service-name schwab-radar --systemd-mode user --timeframe 1h
+# Chạy bot thủ công (có thể ghi đè --lang, --regime-mode, --regime-symbol và các mặc định HMM/Kalman)
+.venv/bin/python main.py bot --service-name schwab-radar --systemd-mode user --timeframe 1h --regime-mode auto
 ```
 
 Danh sách Slash Commands hỗ trợ:
@@ -265,24 +296,40 @@ Danh sách Slash Commands hỗ trợ:
 | --- | --- |
 | `/status` | Trạng thái `schwab-radar.service`, uptime, audit cuối và cooldown đang bật |
 | `/logs` | Xem `1–100` dòng log gần nhất (`journal` hoặc `file`, lọc `all`/`error`/`signal`), tự đính kèm `.txt` nếu dài |
-| `/radar` | Bảng xếp hạng Kalman Z-score của watchlist và SPY HMM Regime từ cache |
-| `/chart` | Vẽ biểu đồ giá, đường Kalman Trend, Z-score và vùng nền HMM Regime (PNG) |
-| `/backtest` | Chạy A/B backtest trên cache và gửi bảng metrics + ảnh PNG |
+| `/radar` | Bảng xếp hạng Kalman Z-score của watchlist và HMM Regime từng mã từ cache *(hỗ trợ ghi đè tham số HMM/Kalman như CLI)* |
+| `/chart` | Vẽ biểu đồ giá, đường Kalman Trend, Z-score và vùng nền HMM Regime (PNG) *(hỗ trợ ghi đè tham số HMM/Kalman như CLI)* |
+| `/backtest` | Chạy A/B backtest 1 mã (metrics + PNG) hoặc nhiều mã/toàn watchlist (summary embed) *(hỗ trợ ghi đè `--slippage-bps`, `--exit-on-crash` & tham số HMM/Kalman)* |
 | `/portfolio` | Xem số dư, vị thế mở và lệnh chờ tài khoản Alpaca Paper (chỉ đọc) |
 | `/cooldowns` | Xem hoặc xóa khóa chống spam 4h trong `data/alert_cooldowns.json` |
-| `/scan-now` | Chạy thử 1 vòng `main.py scan --run-once --dry-run` ngay lập tức |
+| `/scan-now` | Chạy thử 1 vòng `main.py scan --run-once --dry-run` ngay lập tức *(hỗ trợ `--provider`, `--alert-on-exit`, `--max-bar-lag` & tham số HMM/Kalman)* |
 | `/restart` | Restart `schwab-radar.service` (có nút xác nhận Confirm / Cancel) |
 | `/language` | Xem hoặc chuyển đổi ngôn ngữ Discord (`auto` \| `en` \| `vi`) lưu vào `data/language.json`; tự re-sync mô tả Slash Command khi đổi chế độ |
 | `/watchlist list` | Xem watchlist hiệu lực, phần tùy chỉnh (`+added` / `-removed`) so với `.env` và trạng thái cache |
 | `/watchlist add` | Thêm 1 hoặc nhiều mã (vd: `TSLA, AMD`); mặc định `validate=True` xác thực API & tải sẵn cache OHLCV trước khi lưu |
 | `/watchlist remove` | Xóa 1 hoặc nhiều mã khỏi watchlist hiệu lực (giữ nguyên cache `.parquet` cũ) |
 | `/watchlist reset` | Xóa overlay `data/watchlist.json` và khôi phục về `DEFAULT_WATCHLIST` trong `.env` |
+| `/watchlist regime` | Xem, ghi đè thủ công (`regime_symbol`) hoặc xóa override (`auto`/`clear`/`reset`) ETF regime Tier 1 cho 1 mã trong `data/regime_map.json` |
+| `/params view` | Xem profile tham số Kalman đang hiệu lực (theo mã hoặc toàn bộ timeframe) trong `data/symbol_params.json` |
+| `/params tune` | Chạy auto-tune Kalman (Holdout Validation Gate) từ Discord (`objective`, `apply=True` lưu profile nếu đạt gate) |
+| `/params set` | Ghim thủ công (`manual`) tham số Kalman (`entry_z`, `exit_z`, `kalman_q`, `kalman_r`, `kalman_window`) cho 1 mã |
+| `/params reset` | Xóa profile đã lưu (theo mã hoặc toàn bộ timeframe) để quay về tham số mặc định |
+| `/schedule set` | Đặt/cập nhật lịch auto-tune định kỳ theo timeframe (`daily`, `weekly`, `biweekly`, `monthly`, `quarterly`, `custom`; hỗ trợ `day_of_week`, `day_of_month`, `time_et`, `interval_days`, `objective`, `symbols`, `channel`, `notify`, `refresh_data`, `apply`) |
+| `/schedule status` | Xem các lịch auto-tune đã cấu hình, trạng thái, lần chạy gần nhất và lịch kế tiếp (ET) |
+| `/schedule pause` / `resume` | Tạm dừng hoặc bật lại lịch auto-tune của 1 timeframe |
+| `/schedule off` | Tắt và xóa lịch auto-tune của 1 timeframe (hoặc `all`) |
+| `/schedule run` | Chạy ngay lập tức 1 lịch auto-tune đã lưu (hỗ trợ `dry_run=True`) |
 | `/autodelete set` | Bật hoặc cập nhật thời gian lưu tin nhắn cho kênh/thread (`duration`, vd: `30m`, `6h`, `24h`, `7d`, `1d12h`; tối thiểu `1m`, tối đa `365d`) |
 | `/autodelete off` | Tắt và gỡ quy tắc tự động xóa của kênh/thread khỏi `data/autodelete.json` |
 | `/autodelete status` | Xem tất cả quy tắc tự động xóa đang bật, thời hạn, lần quét cuối (ET), tổng số tin đã xóa và lỗi gần nhất |
 | `/autodelete run` | Chạy quét dọn tin nhắn cũ ngay cho kênh đã cấu hình (hỗ trợ `dry_run=True` để xem trước không xóa thật) |
 
 > **Cơ chế Watchlist Overlay (`data/watchlist.json`):** Bot chỉ lưu phần chênh lệch `{"added": [...], "removed": [...]}` thay vì sửa trực tiếp `.env`. Watchlist hiệu lực luôn được tính là `(DEFAULT_WATCHLIST - removed) + added`, tối đa `50` mã và không cho phép rỗng. Live scanner (`schwab-radar.service`), `/radar`, `/scan-now` và `main.py data` tự động hot-reload thay đổi từ Discord ở chu kỳ tiếp theo mà **không cần restart**; nếu sửa `DEFAULT_WATCHLIST` trong `.env` rồi restart thì thay đổi mới vẫn được giữ song song với overlay. Khi truyền cờ `--symbols` tường minh trên CLI, danh sách đó sẽ được ưu tiên thay vì đọc `data/watchlist.json`.
+>
+> **Cơ chế Sector Regime Mapping (`data/regime_map.json` & `REGIME_MODE`):** Khi `REGIME_MODE=auto` (mặc định), `RegimeMapStore` tự ánh xạ từng cổ phiếu sang ETF ngành SPDR tương ứng (`XLK`, `XLF`, `XLI`, `XLV`, `XLY`, `XLP`, `XLE`, `XLU`, `XLRE`, `XLB`, `XLC`, hoặc `QQQ`/`SPY`) theo thứ tự ưu tiên: `overrides` (chỉnh qua `/watchlist regime`) → bảng built-in offline → tự tra cứu ngành online (Yahoo Finance search, có cache kết quả & negative TTL 6h) → fallback `SPY`. Scanner, bot (`/radar`, `/chart`, `/backtest`, `/scan-now`), `main.py backtest` và `main.py tune` đều dùng chung `RegimeMapStore` với hot-reload nguyên tử; đặt `REGIME_MODE=fixed` hoặc `--regime-mode fixed` để quay về dùng duy nhất `SPY`.
+>
+> **Cơ chế Per-Symbol Kalman Params (`data/symbol_params.json`):** `SymbolParamsStore` lưu profile theo khóa `SYMBOL:timeframe` với 3 nguồn (`auto_tuned`, `manual`, `fallback_default`). Live scanner, bot và `main.py backtest` tự động hot-reload profile đang hiệu lực (trừ khi ghi đè bằng cờ Kalman tường minh trên CLI hoặc `--no-symbol-params` / `--no-saved-params`). Khi chạy tune hàng loạt (CLI không `--force` hoặc lịch tự động toàn watchlist), profile được ghim `manual` qua `/params set` luôn được giữ nguyên không bị ghi đè.
+>
+> **Cơ chế Auto-Tune Scheduler (`data/autotune_schedules.json`):** Bot chạy tiến trình nền kiểm tra mỗi `60s` theo giờ `America/New_York` (xử lý DST đúng), khóa riêng theo từng timeframe và xếp hàng qua `heavy_semaphore` chung với các lệnh nặng khác. Nếu `refresh_data=True`, bot đồng bộ cache mới nhất trước khi tune; báo cáo kết quả gửi về kênh đã cấu hình (tuân thủ `DISCORD_ALLOWED_CHANNEL_IDS`).
 >
 > **Cơ chế Ngôn ngữ / Localization (`data/language.json` & `RADAR_LANG`):** Hỗ trợ tiếng Anh (`en`) và tiếng Việt (`vi`) không phụ thuộc thư viện ngoài (`src/radar/i18n/locales/{en,vi}.json`, tự fallback về `en` khi thiếu khóa). Chế độ `auto` (mặc định) cho phép Bot theo locale của người dùng Discord và Scanner mặc định dùng `en`. Khi đổi qua `/language`, `LanguageStore` ghi nguyên tử vào `data/language.json`, bot tự re-sync mô tả/choices của Slash Command qua `RadarCommandTranslator` (khi đặt cố định `en`/`vi`, mọi locale sẽ dùng ngôn ngữ đó), và live scanner tự hot-reload ở chu kỳ quét/heartbeat kế tiếp mà **không cần restart**. Cờ CLI `--lang` trên `main.py scan` hoặc `main.py bot` sẽ ghi đè `data/language.json` và tắt hot-reload cho tiến trình đó.
 >

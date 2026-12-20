@@ -32,7 +32,7 @@ Chạy script kiểm định tự động (sử dụng môi trường `.venv` c�
 Chạy các test bất biến nhân quả và scanner parity:
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_backtest_engine.py tests/test_signal_scanner.py
+.venv/bin/python -m pytest -q tests/test_backtest_engine.py tests/test_signal_scanner.py tests/test_auto_tuner.py
 ```
 
 Đảm bảo các test `test_truncation_invariance_zero_lookahead_bias`, `test_rolling_hmm_truncation_invariance`, `test_signal_uses_t_minus_1_and_executes_at_open_t`, và `test_filter_closed_bars_drops_in_progress_bar` đều **PASS**.
@@ -43,11 +43,15 @@ Chạy các test bất biến nhân quả và scanner parity:
    MPLCONFIGDIR=/tmp/matplotlib .venv/bin/python main.py backtest --symbol NVDA --timeframe 1d
    ```
    *(Biểu đồ kết quả được xuất ra `outputs/backtest_<SYMBOL>_<TIMEFRAME>.png`.)*
-2. **Kiểm Tra Live Scanner Ở Chế Độ An Toàn (`--dry-run`)** *(chỉ chạy khi cần kiểm tra luồng live với nguồn dữ liệu đã cấu hình — Alpaca hoặc Schwab)*:
+2. **Kiểm Tra Auto-Tune Tham Số Kalman (Dry-Run)** *(tùy chọn khi kiểm toán `data/symbol_params.json`)*:
+   ```bash
+   .venv/bin/python main.py tune --timeframe 1h --dry-run
+   ```
+3. **Kiểm Tra Live Scanner Ở Chế Độ An Toàn (`--dry-run`)** *(chỉ chạy khi cần kiểm tra luồng live với nguồn dữ liệu đã cấu hình — Alpaca hoặc Schwab)*:
    ```bash
    .venv/bin/python main.py scan --run-once --dry-run
    ```
-3. **Báo cáo kết quả ngắn gọn**:
+4. **Báo cáo kết quả ngắn gọn**:
    * Tóm tắt trạng thái dữ liệu cache (`OK` / `WARN` / `ERROR`, số bar, khoảng thời gian).
    * Kết quả test nhân quả (`pytest`).
    * So sánh Scenario A (Kalman Only) vs. Scenario B (HMM + Kalman) vs. Buy & Hold (Total Return, Sharpe Ratio, Max Drawdown, Win Rate, Exposure, số lệnh bị HMM State 2 chặn).

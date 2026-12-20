@@ -126,6 +126,20 @@ while IFS= read -r file; do
       add_related_test "tests/test_data_loader.py"
       add_related_test "tests/test_cli.py"
       ;;
+    src/radar/data/regime_map.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_regime_map.py"
+      ;;
+    src/radar/data/symbol_params.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_symbol_params.py"
+      ;;
+    src/radar/data/__init__.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_data_loader.py"
+      add_related_test "tests/test_regime_map.py"
+      add_related_test "tests/test_symbol_params.py"
+      ;;
     src/radar/data/*)
       DATA_LOADER_CHANGED=1
       add_related_test "tests/test_data_loader.py"
@@ -135,10 +149,24 @@ while IFS= read -r file; do
       add_related_test "tests/test_backtest_engine.py"
       add_related_test "tests/test_signal_scanner.py"
       ;;
+    src/radar/backtest/optimizer.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_auto_tuner.py"
+      ;;
+    src/radar/backtest/tune_cli.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_auto_tuner.py"
+      add_related_test "tests/test_cli.py"
+      ;;
     src/radar/backtest/cli.py)
       BACKTEST_CHANGED=1
       add_related_test "tests/test_backtest_engine.py"
       add_related_test "tests/test_cli.py"
+      ;;
+    src/radar/backtest/__init__.py|src/radar/backtest/engine.py|src/radar/backtest/models.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_backtest_engine.py"
+      add_related_test "tests/test_auto_tuner.py"
       ;;
     src/radar/backtest/*)
       BACKTEST_CHANGED=1

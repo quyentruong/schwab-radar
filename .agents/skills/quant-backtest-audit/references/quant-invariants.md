@@ -18,7 +18,7 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
 ---
 
 ## 2. Tier 1: Walk-Forward Causal HMM (`HMMRegimeFilter`)
-* **Tài sản tham chiếu chế độ thị trường**: Mặc định `SPY`.
+* **Tài sản tham chiếu chế độ thị trường**: Mặc định `SPY` hoặc ETF ngành SPDR tương ứng từng mã khi `REGIME_MODE=auto` (`RegimeMapStore` / `data/regime_map.json`: `overrides` → built-in offline → online Yahoo Finance lookup cache → fallback `SPY`).
 * **Đặc trưng**: `spy_log_return = ln(close[t] / close[t-1])` và `spy_rolling_vol = std(log_ret, window=20)` (`vol_window=20`).
 * **Chuẩn hóa & Fit**:
   * Yêu cầu tối thiểu `hmm_min_train_bars = 252` bar hợp lệ trước khi có tín hiệu regime đầu tiên.
@@ -45,8 +45,12 @@ Tài liệu tham chiếu các bất biến toán học, schema dữ liệu và q
 * **Backtest Execution (`run_backtest`)**:
   * Tại bar `t`, chỉ đọc `kalman_zscore[t - 1]` và `regime[t - 1]`.
   * Thực thi tại `open[t]` với trượt giá mặc định `0.05%` mỗi chiều (`slippage_rate = 0.0005`).
-  * `compute_metrics` chuẩn hóa Sharpe bằng `ANNUALIZATION_BARS`: `252.0` (`1d`) và `252.0 * 7.0` (`1h`).
+  * `compute_metrics` chuẩn hóa Sharpe bằng `ANNUALIZATION_BARS`: `252.0` (`1d`), `252.0 * 7.0` (`1h`) và `252.0 * 26.0` (`15m`).
+* **Auto-Tuning & Holdout Validation Gate (`radar.backtest.optimizer`, `data/symbol_params.json`)**:
+  * Chỉ tìm kiếm grid tham số Tier 2 (`Q`, `zscore_window`, `entry_z`, `exit_z`; giữ cố định `R = 1e-3`) trên cửa sổ Train (`train_ratio = 0.70` trên tập OOS); dùng plateau smoothing (`plateau_self_weight = 0.70`) trước khi chọn `top_k_validate = 8` sang Holdout Validation.
+  * Chỉ lưu profile `auto_tuned` khi vượt toàn bộ gate: `val_trades >= 2`, `val_score > 0`, `|val_max_dd| <= 25.0%`, và `val_score - baseline_val_score >= 0.10`.
+  * Khi chạy batch không `--force`, giữ nguyên các profile ghim `manual`.
 * **Live Scanner Parity (`src/radar/scanner/`)**:
   * Gọi `filter_closed_bars()` trước khi đánh giá để loại nến đang hình thành.
   * Tái sử dụng nguyên vẹn `HMMRegimeFilter` và `KalmanSignalGenerator` từ `radar.quant`.
-  * Mặc định **100% alert-only** (chỉ gửi Discord Embed, kèm cooldown mặc định `4.0h`, hỗ trợ `en`/`vi` và hot-reload `data/watchlist.json`, `data/language.json`). Chế độ auto-trade tùy chọn chỉ được phép trong `src/radar/execution/` và khóa cứng tới `paper-api.alpaca.markets`.
+  * Mặc định **100% alert-only** (chỉ gửi Discord Embed, kèm cooldown mặc định `4.0h`, hỗ trợ `en`/`vi` và hot-reload `data/watchlist.json`, `data/language.json`, `data/regime_map.json`, `data/symbol_params.json`). Chế độ auto-trade tùy chọn chỉ được phép trong `src/radar/execution/` và khóa cứng tới `paper-api.alpaca.markets`.

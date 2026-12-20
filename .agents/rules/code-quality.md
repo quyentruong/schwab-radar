@@ -26,9 +26,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   2. Chạy trình kiểm tra tương thích Pylance (Pyright engine) nếu khả dụng trong môi trường: ưu tiên `.venv/bin/pyright <changed_py_files>`, `pyright --pythonpath .venv/bin/python <changed_py_files>`, `.venv/bin/basedpyright`, hoặc `basedpyright` trên các file bị sửa (hoặc toàn repo nếu sửa interface/type dùng chung), và sửa cho tới khi đạt `0 errors`. Nếu chưa cài `pyright`/`basedpyright`, **bắt buộc** rà soát thủ công từng dòng diff + ngữ cảnh hàm của tất cả file `.py` vừa sửa (kể cả `tests/*.py`) theo 7 quy tắc Pylance ở trên và ghi rõ trạng thái trong báo cáo.
   3. **Chỉ chạy test file liên quan đến file đang chỉnh sửa** (`.venv/bin/python -m pytest -q <related_test_files>`) sau lần sửa cuối cùng; **không** chạy toàn bộ bộ test khi chỉ sửa một vài module cục bộ (trừ khi sửa cấu hình pytest/dependency dùng chung hoặc người dùng yêu cầu rõ). Nếu thay đổi chỉ nằm ở tài liệu, `.agents/`, hoặc file không có test tương ứng thì bỏ qua `pytest`. Khi dùng skill `commit`, **tuyệt đối không chạy test**.
      * Ánh xạ module → file test tương ứng:
-       * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/data/regime_map.py` → `tests/test_regime_map.py`
+       * `src/radar/data/symbol_params.py` → `tests/test_symbol_params.py`
+       * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_regime_map.py tests/test_symbol_params.py` nếu sửa `__init__.py`/interface dùng chung; + `tests/test_cli.py` nếu sửa `cli.py`)
        * `src/radar/quant/*` → `tests/test_backtest_engine.py tests/test_signal_scanner.py`
-       * `src/radar/backtest/*` → `tests/test_backtest_engine.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/backtest/optimizer.py` → `tests/test_auto_tuner.py`
+       * `src/radar/backtest/tune_cli.py` → `tests/test_auto_tuner.py tests/test_cli.py`
+       * `src/radar/backtest/*` → `tests/test_backtest_engine.py` (+ `tests/test_auto_tuner.py` nếu sửa `__init__.py`/engine/models; + `tests/test_cli.py` nếu sửa `cli.py`)
        * `src/radar/i18n/*` → `tests/test_i18n.py`
        * `src/radar/scanner/*` → `tests/test_signal_scanner.py tests/test_i18n.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
        * `src/radar/bot/*` → `tests/test_discord_bot.py tests/test_i18n.py` (+ `tests/test_cli.py` nếu sửa `cli.py`)
@@ -37,13 +41,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
        * `main.py`, `src/radar/cli.py`, `src/radar/__init__.py`, `src/radar/__main__.py` → `tests/test_cli.py`
        * `tests/test_*.py` → chạy đúng file `tests/test_*.py` đang chỉnh sửa.
 * **Phân Tầng Rõ Ràng**:
-  * Giao tiếp Schwab/Alpaca API, `WatchlistStore` & lưu trữ cache OHLCV → `src/radar/data/`.
+  * Giao tiếp Schwab/Alpaca API, `WatchlistStore`, `RegimeMapStore`, `SymbolParamsStore` & lưu trữ cache OHLCV → `src/radar/data/`.
   * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`) → `src/radar/quant/`.
   * Bản dịch `en`/`vi` zero-dependency (`locales/*.json`, `LanguageStore`) → `src/radar/i18n/`.
-  * Mô phỏng danh mục, báo cáo & biểu đồ → `src/radar/backtest/`.
+  * Mô phỏng danh mục, auto-tuner Kalman (`optimizer.py`, `tune_cli.py`), báo cáo & biểu đồ → `src/radar/backtest/`.
   * Thực thi Paper Trading (`paper-api.alpaca.markets`) → `src/radar/execution/`.
   * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `src/radar/scanner/`.
-  * Discord Gateway Bot (`RadarCommandTranslator`, `AutoDeleteManager`, Slash Commands) → `src/radar/bot/`.
+  * Discord Gateway Bot (`RadarCommandTranslator`, `AutoDeleteManager`, `AutoTuneScheduler`, Slash Commands) → `src/radar/bot/`.
   * Logging & JSONL audit/analysis → `src/radar/telemetry/`.
 * **Single Responsibility**: Tách hàm lớn (> 60–80 dòng) hoặc logic lồng nhiều tầng thành các helper thuần, dễ kiểm thử đơn vị bằng dữ liệu tổng hợp (synthetic DataFrame) mà không cần mạng thật.
 
@@ -59,7 +63,7 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   * Dùng `_logsumexp_1d` khi cập nhật xác suất ẩn (`alpha`) để tránh underflow.
 * **Hiệu Năng & Cache**:
   * Dùng incremental update (`merge_ohlcv`) thay vì tải lại toàn bộ lịch sử 5 năm / 6 tháng ở mỗi chu kỳ quét.
-  * Ghi file cache/state nguyên tử (`data/*.parquet|csv`, `alert_cooldowns.json`, `watchlist.json`, `autodelete.json`, `language.json`) qua file tạm `.tmp.<pid>*` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
+  * Ghi file cache/state nguyên tử (`data/*.parquet|csv`, `alert_cooldowns.json`, `watchlist.json`, `autodelete.json`, `language.json`, `regime_map.json`, `symbol_params.json`, `autotune_schedules.json`) qua file tạm `.tmp.<pid>*` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
 
 ---
 
