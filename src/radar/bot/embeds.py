@@ -23,12 +23,14 @@ from radar.bot.inspectors import (
 from radar.bot.services import (
     BacktestCommandResult,
     MultiBacktestCommandResult,
+    ParamsTuneCommandResult,
     RadarSnapshot,
+    SymbolParamsViewResult,
     WatchlistMutationResult,
     WatchlistRegimeResult,
     WatchlistStatusSnapshot,
 )
-from radar.data import TIMEZONE_ET
+from radar.data import TIMEZONE_ET, SymbolParamProfile
 from radar.execution import PaperAccountSnapshot
 from radar.i18n import (
     DEFAULT_LANGUAGE,
@@ -266,23 +268,34 @@ def build_radar_embed(
                 )
             continue
         note = ""
-        if row.kalman_zscore <= snapshot.entry_zscore:
+        row_entry_z = (
+            row.entry_zscore if row.entry_zscore is not None else snapshot.entry_zscore
+        )
+        row_exit_z = (
+            row.exit_zscore if row.exit_zscore is not None else snapshot.exit_zscore
+        )
+        if row.kalman_zscore <= row_entry_z:
             note = (
                 t("bot.embed.radar.note_buy", lang=clean_lang)
                 if row_allows_long
                 else t("bot.embed.radar.note_blocked", lang=clean_lang)
             )
-        elif row.kalman_zscore >= snapshot.exit_zscore:
+        elif row.kalman_zscore >= row_exit_z:
             note = t("bot.embed.radar.note_exit", lang=clean_lang)
+        sym_label = (
+            f"{row.symbol}*"
+            if row.param_source in {"auto_tuned", "manual"}
+            else row.symbol
+        )
         dev_str = f"{row.deviation_pct:+.2f}%" if row.deviation_pct is not None else "-"
         if is_multi_regime:
             table_lines.append(
-                f"{row.symbol:<6} {etf_col:<5} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
+                f"{sym_label:<6} {etf_col:<5} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
                 f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
             )
         else:
             table_lines.append(
-                f"{row.symbol:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
+                f"{sym_label:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
                 f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
             )
 
@@ -1099,6 +1112,346 @@ def build_autodelete_sweep_embed(
         )
     embed.set_footer(text=t("bot.embed.autodelete.footer", lang=clean_lang))
     return embed
+
+
+def _format_truncated_table(lines: Sequence[str], max_chars: int = 980) -> str:
+    """Join table lines without slicing mid-row, appending an omission count if needed."""
+    full_text = "\n".join(lines)
+    if len(full_text) <= max_chars:
+        return full_text
+    header_lines = list(lines[:2])
+    body_lines = list(lines[2:])
+    kept = list(header_lines)
+    current_len = len("\n".join(kept))
+    for idx, line in enumerate(body_lines):
+        remaining = len(body_lines) - idx
+        footer = f"... (+{remaining} more)"
+        projected = current_len + 1 + len(line) + 1 + len(footer)
+        if projected > max_chars:
+            kept.append(footer)
+            break
+        kept.append(line)
+        current_len += 1 + len(line)
+    return "\n".join(kept)
+
+
+def _param_source_label(source: str, *, lang: str) -> str:
+    key_map = {
+        "auto_tuned": "params.source.auto_tuned",
+        "manual": "params.source.manual",
+        "fallback_default": "params.source.fallback_default",
+        "override": "params.source.override",
+    }
+    return t(key_map.get(source, "params.source.default"), lang=lang)
+
+
+def build_params_view_embed(
+    view_result: SymbolParamsViewResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/params view`` (single symbol or watchlist)."""
+    clean_lang = normalize_language(lang)
+    tf = view_result.timeframe
+
+    if view_result.symbol is not None and view_result.resolved_list:
+        res = view_result.resolved_list[0]
+        p = res.params
+        dp = view_result.default_params
+        prof = res.profile
+        reg_mapping = view_result.regime_map.get(res.symbol)
+        reg_sym = reg_mapping.regime_symbol if reg_mapping is not None else "SPY"
+
+        color = (
+            DISCORD_COLOR_CALM
+            if res.source == "auto_tuned"
+            else (
+                DISCORD_COLOR_HEARTBEAT_OK
+                if res.source == "manual"
+                else (
+                    DISCORD_COLOR_NOISY
+                    if res.source == "fallback_default"
+                    else 0x95A5A6
+                )
+            )
+        )
+        embed = discord.Embed(
+            title=t(
+                "bot.embed.params.view_single_title",
+                lang=clean_lang,
+                symbol=res.symbol,
+                timeframe=tf,
+            ),
+            color=color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        src_text = _param_source_label(res.source, lang=clean_lang)
+        if res.is_stale and res.age_days is not None:
+            src_text += "\n" + t(
+                "bot.embed.params.stale_warning",
+                lang=clean_lang,
+                days=f"{res.age_days:.0f}",
+            )
+        embed.add_field(
+            name=t("bot.embed.params.field_source", lang=clean_lang),
+            value=src_text,
+            inline=True,
+        )
+        embed.add_field(
+            name=t("bot.embed.params.field_regime", lang=clean_lang),
+            value=f"`{reg_sym}`",
+            inline=True,
+        )
+        embed.add_field(
+            name=t("bot.embed.params.field_active_params", lang=clean_lang),
+            value=(
+                f"```text\n"
+                f"Q      : {p.kalman_process_var:.1e}  (default: {dp.kalman_process_var:.1e})\n"
+                f"R      : {p.kalman_measurement_var:.1e}  (default: {dp.kalman_measurement_var:.1e})\n"
+                f"Q/R    : {p.qr_ratio:.3f}\n"
+                f"Window : {p.kalman_zscore_window:<5d} (default: {dp.kalman_zscore_window})\n"
+                f"EntryZ : {p.entry_zscore:+.2f} (default: {dp.entry_zscore:+.2f})\n"
+                f"ExitZ  : {p.exit_zscore:+.2f} (default: {dp.exit_zscore:+.2f})\n"
+                f"```"
+            ),
+            inline=False,
+        )
+        if prof is not None:
+            if prof.metrics is not None:
+                m = prof.metrics
+                embed.add_field(
+                    name=t(
+                        "bot.embed.params.field_validation",
+                        lang=clean_lang,
+                        objective=m.objective,
+                    ),
+                    value=(
+                        f"```text\n"
+                        f"Train ({m.train_bars}b): score={m.train_score:+.2f} | ret={m.train_return_pct:+.1f}% | dd={m.train_max_dd_pct:.1f}% | tr={m.train_trades}\n"
+                        f"Val   ({m.val_bars}b): score={m.val_score:+.2f} | ret={m.val_return_pct:+.1f}% | dd={m.val_max_dd_pct:.1f}% | tr={m.val_trades}\n"
+                        f"Def   ({m.val_bars}b): score={m.baseline_val_score:+.2f} | ret={m.baseline_val_return_pct:+.1f}% | dd={m.baseline_val_max_dd_pct:.1f}% | tr={m.baseline_val_trades}\n"
+                        f"```"
+                    ),
+                    inline=False,
+                )
+            meta_parts: list[str] = []
+            if prof.updated_at_utc:
+                meta_parts.append(f"`{prof.updated_at_utc[:19]} UTC`")
+            if prof.updated_by:
+                meta_parts.append(f"`{prof.updated_by}`")
+            if prof.reason:
+                meta_parts.append(prof.reason)
+            if meta_parts:
+                embed.add_field(
+                    name=t("bot.embed.params.field_notes", lang=clean_lang),
+                    value="\n".join(meta_parts)[:1024],
+                    inline=False,
+                )
+        embed.set_footer(text=t("bot.embed.params.footer", lang=clean_lang))
+        return embed
+
+    embed = discord.Embed(
+        title=t(
+            "bot.embed.params.view_all_title",
+            lang=clean_lang,
+            timeframe=tf,
+            count=len(view_result.resolved_list),
+        ),
+        color=DISCORD_COLOR_HEARTBEAT_OK,
+        timestamp=datetime.now(timezone.utc),
+    )
+    lines = [
+        f"{'SYM':<6} {'SRC':<9} {'Q':>8} {'W':>3} {'ENTRY':>6} {'EXIT':>5} {'AGE':>5}",
+        "-" * 48,
+    ]
+    short_src = {
+        "auto_tuned": "TUNED",
+        "manual": "MANUAL",
+        "fallback_default": "FALLBK",
+        "default": "DEFAULT",
+    }
+    for res in view_result.resolved_list:
+        p = res.params
+        tag = short_src.get(res.source, "DEFAULT")
+        if res.is_stale:
+            tag = "STALE!"
+        age_str = f"{res.age_days:.0f}d" if res.age_days is not None else "-"
+        lines.append(
+            f"{res.symbol:<6} {tag:<9} {p.kalman_process_var:>8.1e} "
+            f"{p.kalman_zscore_window:>3d} {p.entry_zscore:>+6.2f} {p.exit_zscore:>+5.2f} {age_str:>5}"
+        )
+    table_text = _format_truncated_table(lines)
+    embed.add_field(
+        name=t("bot.embed.params.field_table", lang=clean_lang),
+        value=f"```text\n{table_text}\n```",
+        inline=False,
+    )
+    embed.set_footer(text=t("bot.embed.params.footer", lang=clean_lang))
+    return embed
+
+
+def build_params_tune_embed(
+    tune_result: ParamsTuneCommandResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/params tune``."""
+    clean_lang = normalize_language(lang)
+    accepted_count = sum(1 for r in tune_result.results if r.accepted)
+    color = (
+        DISCORD_COLOR_CALM
+        if accepted_count > 0
+        else (
+            DISCORD_COLOR_ALERT_RED
+            if tune_result.failed_symbols and not tune_result.results
+            else DISCORD_COLOR_NOISY
+        )
+    )
+    mode_tag = t(
+        "bot.embed.params.mode_saved"
+        if tune_result.applied
+        else "bot.embed.params.mode_preview",
+        lang=clean_lang,
+    )
+    embed = discord.Embed(
+        title=t(
+            "bot.embed.params.tune_title",
+            lang=clean_lang,
+            timeframe=tune_result.timeframe,
+            mode=mode_tag,
+        ),
+        description=t(
+            "bot.embed.params.tune_desc",
+            lang=clean_lang,
+            objective=tune_result.objective,
+            accepted=accepted_count,
+            total=len(tune_result.results),
+        ),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+    if len(tune_result.results) == 1:
+        r = tune_result.results[0]
+        p = r.profile.params
+        status_str = "✅ ACCEPTED" if r.accepted else "⚠️ FALLBACK DEFAULT"
+        lines = [
+            f"**{r.symbol}** (`{r.regime_symbol}`) — {status_str}",
+            r.reason,
+            (
+                f"```text\n"
+                f"Q={p.kalman_process_var:.1e} R={p.kalman_measurement_var:.1e} "
+                f"W={p.kalman_zscore_window} Entry={p.entry_zscore:+.2f} Exit={p.exit_zscore:+.2f}\n"
+                f"```"
+            ),
+        ]
+        if r.best_candidate is not None and r.best_candidate.val_metrics is not None:
+            vm = r.best_candidate.val_metrics
+            bm = r.baseline_val_metrics
+            lines.append(
+                f"```text\n"
+                f"Val Cand ({r.val_bars}b): score={(r.best_candidate.val_score or 0.0):+.2f} | ret={vm.get('total_return_pct', 0.0):+.1f}% | dd={vm.get('max_drawdown_pct', 0.0):.1f}% | tr={int(round(vm.get('num_trades', 0.0)))}\n"
+                f"Val Def  ({r.val_bars}b): score={r.baseline_val_score:+.2f} | ret={bm.get('total_return_pct', 0.0):+.1f}% | dd={bm.get('max_drawdown_pct', 0.0):.1f}% | tr={int(round(bm.get('num_trades', 0.0)))}\n"
+                f"```"
+            )
+        embed.add_field(
+            name=t("bot.embed.params.field_result", lang=clean_lang),
+            value="\n".join(lines)[:1024],
+            inline=False,
+        )
+    elif tune_result.results:
+        lines = [
+            f"{'SYM':<6} {'ST':<4} {'Q':>8} {'W':>3} {'ENT':>6} {'EX':>5} {'VAL':>6} {'DEF':>6}",
+            "-" * 50,
+        ]
+        for r in tune_result.results:
+            p = r.profile.params
+            st = "OK" if r.accepted else "DEF"
+            val_s = (
+                r.best_candidate.val_score
+                if r.best_candidate is not None and r.best_candidate.val_score is not None
+                else r.baseline_val_score
+            )
+            lines.append(
+                f"{r.symbol:<6} {st:<4} {p.kalman_process_var:>8.1e} "
+                f"{p.kalman_zscore_window:>3d} {p.entry_zscore:>+6.2f} {p.exit_zscore:>+5.2f} "
+                f"{val_s:>+6.2f} {r.baseline_val_score:>+6.2f}"
+            )
+        table = _format_truncated_table(lines)
+        embed.add_field(
+            name=t("bot.embed.params.field_table", lang=clean_lang),
+            value=f"```text\n{table}\n```",
+            inline=False,
+        )
+
+    if tune_result.failed_symbols:
+        fail_text = "\n".join(
+            f"• `{sym}`: {err[:120]}" for sym, err in tune_result.failed_symbols
+        )[:1024]
+        embed.add_field(
+            name=t("bot.embed.params.field_failed", lang=clean_lang),
+            value=fail_text,
+            inline=False,
+        )
+
+    embed.set_footer(text=t("bot.embed.params.footer", lang=clean_lang))
+    return embed
+
+
+def build_params_set_embed(
+    profile: SymbolParamProfile,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build confirmation Embed for ``/params set``."""
+    clean_lang = normalize_language(lang)
+    p = profile.params
+    embed = discord.Embed(
+        title=t(
+            "bot.embed.params.set_title",
+            lang=clean_lang,
+            symbol=profile.symbol,
+            timeframe=profile.timeframe,
+        ),
+        color=DISCORD_COLOR_HEARTBEAT_OK,
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(
+        name=t("bot.embed.params.field_active_params", lang=clean_lang),
+        value=(
+            f"```text\n"
+            f"Q={p.kalman_process_var:.1e} R={p.kalman_measurement_var:.1e} "
+            f"W={p.kalman_zscore_window} Entry={p.entry_zscore:+.2f} Exit={p.exit_zscore:+.2f}\n"
+            f"```"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text=t("bot.embed.params.footer", lang=clean_lang))
+    return embed
+
+
+def build_params_reset_embed(
+    symbol: str | None,
+    timeframe: str,
+    removed: int,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build confirmation Embed for ``/params reset``."""
+    clean_lang = normalize_language(lang)
+    scope = symbol if symbol is not None else t("bot.embed.params.scope_all", lang=clean_lang)
+    return discord.Embed(
+        title=t("bot.embed.params.reset_title", lang=clean_lang),
+        description=t(
+            "bot.embed.params.reset_desc",
+            lang=clean_lang,
+            scope=scope,
+            timeframe=timeframe,
+            removed=removed,
+        ),
+        color=DISCORD_COLOR_CALM if removed > 0 else 0x95A5A6,
+        timestamp=datetime.now(timezone.utc),
+    )
 
 
 class RestartConfirmView(discord.ui.View):

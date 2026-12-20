@@ -117,6 +117,8 @@ class ScannerConfig:
     audit_retention_months: int = 12
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_state_path: Path | None = None
+    symbol_params_path: Path | None = None
+    use_symbol_params: bool = True
 
     def __post_init__(self) -> None:
         normalized_mode = normalize_regime_mode(self.regime_mode)
@@ -165,6 +167,7 @@ class SignalEvent:
     trend_deviation_pct: float
     entry_threshold: float
     regime: RegimeSnapshot
+    param_source: str = "default"
 
 
 @dataclass(frozen=True)
@@ -215,3 +218,6 @@ class _SymbolEvalDetail:
     kalman_zscore: float | None = None
     trend_deviation_pct: float | None = None
     error_message: str | None = None
+    entry_zscore: float | None = None
+    exit_zscore: float | None = None
+    param_source: str = "default"

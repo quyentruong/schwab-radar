@@ -89,6 +89,7 @@ def run_backtest(
     config: BacktestConfig,
     use_hmm_filter: bool,
     scenario_name: str,
+    eval_end_idx: int | None = None,
 ) -> BacktestResult:
     """Simulate causal long-only execution from ``t-1`` signals filled at ``open[t]``."""
     opens = market_df["open"].to_numpy(dtype=float)
@@ -97,6 +98,7 @@ def run_backtest(
     regimes = market_df["regime"].to_numpy(dtype=int)
     timestamps = market_df.index
 
+    end_idx = len(market_df) if eval_end_idx is None else min(len(market_df), eval_end_idx)
     cash = float(config.initial_capital)
     shares = 0.0
     in_position = False
@@ -111,7 +113,7 @@ def run_backtest(
     trades: list[TradeRecord] = []
     signal_rows: list[dict[str, object]] = []
 
-    for t in range(eval_start_idx, len(market_df)):
+    for t in range(eval_start_idx, end_idx):
         z_prev = zscores[t - 1]
         reg_prev = int(regimes[t - 1])
         ts_t = timestamps[t]
@@ -232,9 +234,11 @@ def _run_buy_and_hold(
     market_df: pd.DataFrame,
     eval_start_idx: int,
     config: BacktestConfig,
+    eval_end_idx: int | None = None,
 ) -> BacktestResult:
     """Compute passive Buy & Hold benchmark over the exact out-of-sample slice."""
-    eval_slice = market_df.iloc[eval_start_idx:]
+    end_idx = len(market_df) if eval_end_idx is None else min(len(market_df), eval_end_idx)
+    eval_slice = market_df.iloc[eval_start_idx:end_idx]
     entry_price = float(eval_slice["open"].iloc[0]) * (1.0 + config.slippage_rate)
     shares = config.initial_capital / entry_price
     equity_curve = shares * eval_slice["close"]

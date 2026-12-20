@@ -160,6 +160,8 @@ class BotConfig:
     auto_fetch_missing_cache: bool = True
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_path: Path | None = None
+    symbol_params_path: Path | None = None
+    use_symbol_params: bool = True
     autodelete_path: Path = DEFAULT_AUTODELETE_PATH
     autodelete_sweep_interval_seconds: int = AUTODELETE_SWEEP_INTERVAL_SECONDS
 
@@ -498,6 +500,8 @@ def load_bot_config_from_env(
         exit_zscore=exit_zscore,
         language_mode=resolved_lang_mode,
         language_path=resolved_lang_path,
+        symbol_params_path=resolved_data_dir / "symbol_params.json",
+        use_symbol_params=True,
         autodelete_path=resolved_data_dir / "autodelete.json",
     )
     ResolvedQuantParams.from_config(config)

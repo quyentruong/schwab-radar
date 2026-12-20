@@ -9,6 +9,7 @@ import sys
 import pytest
 
 import radar.backtest.cli as backtest_cli
+import radar.backtest.tune_cli as tune_cli
 import radar.bot.cli as bot_cli
 import radar.cli as root_cli
 import radar.data.cli as data_cli
@@ -20,7 +21,7 @@ def test_root_cli_prints_help_when_empty(capsys: pytest.CaptureFixture[str]) -> 
     rc = root_cli.main([])
     assert rc == 0
     out = capsys.readouterr().out
-    for subcmd in ("scan", "bot", "backtest", "data", "logs"):
+    for subcmd in ("scan", "bot", "backtest", "tune", "data", "logs"):
         assert subcmd in out
 
 
@@ -37,16 +38,18 @@ def test_root_cli_dispatches_all_subcommands(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(scanner_cli, "run_from_args", _rec("scan"))
     monkeypatch.setattr(bot_cli, "run_from_args", _rec("bot"))
     monkeypatch.setattr(backtest_cli, "run_from_args", _rec("backtest"))
+    monkeypatch.setattr(tune_cli, "run_from_args", _rec("tune"))
     monkeypatch.setattr(data_cli, "run_from_args", _rec("data"))
     monkeypatch.setattr(telemetry_cli, "run_from_args", _rec("logs"))
 
     assert root_cli.main(["scan", "--run-once", "--dry-run", "--timeframe", "15m"]) == 0
     assert root_cli.main(["bot", "--preflight", "--timeframe", "1h"]) == 0
     assert root_cli.main(["backtest", "--symbol", "NVDA", "--timeframe", "1d"]) == 0
+    assert root_cli.main(["tune", "--symbol", "NVDA", "--timeframe", "1h", "--dry-run"]) == 0
     assert root_cli.main(["data", "--provider", "alpaca", "--skip-quotes"]) == 0
     assert root_cli.main(["logs", "--with-outcomes", "--top", "10"]) == 0
 
-    assert [name for name, _ in dispatched] == ["scan", "bot", "backtest", "data", "logs"]
+    assert [name for name, _ in dispatched] == ["scan", "bot", "backtest", "tune", "data", "logs"]
     scan_args = dispatched[0][1]
     assert getattr(scan_args, "run_once") is True
     assert getattr(scan_args, "dry_run") is True
@@ -56,11 +59,16 @@ def test_root_cli_dispatches_all_subcommands(monkeypatch: pytest.MonkeyPatch) ->
     assert getattr(bt_args, "symbol") == "NVDA"
     assert getattr(bt_args, "timeframe") == "1d"
 
-    data_args = dispatched[3][1]
+    tune_args = dispatched[3][1]
+    assert getattr(tune_args, "symbol") == "NVDA"
+    assert getattr(tune_args, "timeframe") == "1h"
+    assert getattr(tune_args, "dry_run") is True
+
+    data_args = dispatched[4][1]
     assert getattr(data_args, "provider") == "alpaca"
     assert getattr(data_args, "skip_quotes") is True
 
-    logs_args = dispatched[4][1]
+    logs_args = dispatched[5][1]
     assert getattr(logs_args, "with_outcomes") is True
     assert getattr(logs_args, "top") == 10
 
@@ -77,7 +85,7 @@ def test_main_py_help_smoke() -> None:
     assert proc.returncode == 0
     assert "available commands" in proc.stdout
     assert "Matplotlib" not in proc.stderr
-    for subcmd in ("scan", "bot", "backtest", "data", "logs"):
+    for subcmd in ("scan", "bot", "backtest", "tune", "data", "logs"):
         assert subcmd in proc.stdout
 
 

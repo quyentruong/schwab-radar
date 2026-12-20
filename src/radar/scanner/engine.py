@@ -17,9 +17,12 @@ from radar.data import (
     TIMEZONE_ET,
     AuthenticationError,
     DataLoaderError,
+    KalmanParamSet,
     MarketSession,
     NetworkConnectionError,
     RegimeMapStore,
+    ResolvedSymbolParams,
+    SymbolParamsStore,
     WatchlistStore,
     get_refresh_token_remaining,
     normalize_symbols,
@@ -193,6 +196,11 @@ class SignalScanner:
             if config.language_state_path is not None
             else None
         )
+        self.symbol_params_store: SymbolParamsStore | None = (
+            SymbolParamsStore(state_path=config.symbol_params_path)
+            if config.use_symbol_params and config.symbol_params_path is not None
+            else None
+        )
         self._last_language: str = self._resolve_language(log_changes=False)
         self.notifier.language = self._last_language
         self.audit_writer = (
@@ -287,6 +295,32 @@ class SignalScanner:
             for sym in watchlist
         }
 
+    def _default_kalman_params(self) -> KalmanParamSet:
+        return KalmanParamSet(
+            kalman_process_var=self.config.kalman_process_var,
+            kalman_measurement_var=self.config.kalman_measurement_var,
+            kalman_zscore_window=self.config.kalman_zscore_window,
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+        )
+
+    def _resolve_symbol_kalman_params(self, symbol: str) -> ResolvedSymbolParams:
+        """Resolve effective Tier 2 Kalman params for ``symbol`` (hot-reloading JSON)."""
+        defaults = self._default_kalman_params()
+        if self.symbol_params_store is None or not self.config.use_symbol_params:
+            return ResolvedSymbolParams(
+                symbol=symbol.strip().upper(),
+                timeframe=self.config.timeframe,
+                params=defaults,
+                source="default",
+            )
+        return self.symbol_params_store.resolve(
+            symbol,
+            self.config.timeframe,
+            defaults,
+            use_stored=True,
+        )
+
     def _evaluate_symbol_detail(
         self,
         symbol: str,
@@ -299,7 +333,9 @@ class SignalScanner:
         regime_stale: bool = False,
     ) -> _SymbolEvalDetail:
         """Compute Tier 2 Kalman metrics, bar freshness, and decision for ``symbol``."""
-        if symbol_df is None or len(symbol_df) < max(10, self.config.kalman_zscore_window):
+        resolved_k = self._resolve_symbol_kalman_params(symbol)
+        kp = resolved_k.params
+        if symbol_df is None or len(symbol_df) < max(10, kp.kalman_zscore_window):
             count = 0 if symbol_df is None else len(symbol_df)
             logger.warning("Skipping %s: insufficient closed bars (%d).", symbol, count)
             return _SymbolEvalDetail(
@@ -307,12 +343,15 @@ class SignalScanner:
                 signal_event=None,
                 live_price=live_price,
                 error_message=f"Insufficient closed bars ({count}).",
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
         kalman_gen = KalmanSignalGenerator(
-            process_var=self.config.kalman_process_var,
-            measurement_var=self.config.kalman_measurement_var,
-            zscore_window=self.config.kalman_zscore_window,
+            process_var=kp.kalman_process_var,
+            measurement_var=kp.kalman_measurement_var,
+            zscore_window=kp.kalman_zscore_window,
         )
         kalman_out = kalman_gen.transform_causal(symbol_df["close"])
 
@@ -344,6 +383,9 @@ class SignalScanner:
                 bar_close=bar_close,
                 live_price=live_price,
                 error_message="Non-finite Kalman output or non-positive trend.",
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
         deviation_pct = (resolved_price / trend - 1.0) * 100.0
@@ -374,9 +416,12 @@ class SignalScanner:
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
                 error_message=stale_reason,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
-        if zscore <= self.config.entry_zscore and regime.allows_long:
+        if zscore <= kp.entry_zscore and regime.allows_long:
             event = SignalEvent(
                 symbol=symbol,
                 signal_type="BUY",
@@ -388,8 +433,9 @@ class SignalScanner:
                 kalman_trend=trend,
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
-                entry_threshold=self.config.entry_zscore,
+                entry_threshold=kp.entry_zscore,
                 regime=regime,
+                param_source=resolved_k.source,
             )
             return _SymbolEvalDetail(
                 decision=DECISION_BUY_SENT,
@@ -402,14 +448,17 @@ class SignalScanner:
                 kalman_trend=trend,
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
-        if zscore <= self.config.entry_zscore and not regime.allows_long:
+        if zscore <= kp.entry_zscore and not regime.allows_long:
             logger.info(
                 "Blocked BUY on %s (Z=%.2f <= %.2f): %s HMM in High-Vol Regime 2 (%.1f%%).",
                 symbol,
                 zscore,
-                self.config.entry_zscore,
+                kp.entry_zscore,
                 regime.symbol,
                 regime.prob_crash * 100.0,
             )
@@ -424,10 +473,13 @@ class SignalScanner:
                 kalman_trend=trend,
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
         if (self.config.alert_on_exit or has_open_paper_position) and (
-            zscore >= self.config.exit_zscore
+            zscore >= kp.exit_zscore
         ):
             event = SignalEvent(
                 symbol=symbol,
@@ -440,8 +492,9 @@ class SignalScanner:
                 kalman_trend=trend,
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
-                entry_threshold=self.config.exit_zscore,
+                entry_threshold=kp.exit_zscore,
                 regime=regime,
+                param_source=resolved_k.source,
             )
             return _SymbolEvalDetail(
                 decision=DECISION_EXIT_SENT,
@@ -454,6 +507,9 @@ class SignalScanner:
                 kalman_trend=trend,
                 kalman_zscore=zscore,
                 trend_deviation_pct=deviation_pct,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
             )
 
         return _SymbolEvalDetail(
@@ -467,6 +523,9 @@ class SignalScanner:
             kalman_trend=trend,
             kalman_zscore=zscore,
             trend_deviation_pct=deviation_pct,
+            entry_zscore=kp.entry_zscore,
+            exit_zscore=kp.exit_zscore,
+            param_source=resolved_k.source,
         )
 
     def evaluate_symbol_signal(
@@ -584,8 +643,16 @@ class SignalScanner:
             kalman_trend=detail.kalman_trend if detail else None,
             kalman_zscore=detail.kalman_zscore if detail else None,
             trend_deviation_pct=detail.trend_deviation_pct if detail else None,
-            entry_zscore=self.config.entry_zscore,
-            exit_zscore=self.config.exit_zscore,
+            entry_zscore=(
+                detail.entry_zscore
+                if detail is not None and detail.entry_zscore is not None
+                else self.config.entry_zscore
+            ),
+            exit_zscore=(
+                detail.exit_zscore
+                if detail is not None and detail.exit_zscore is not None
+                else self.config.exit_zscore
+            ),
             alert_on_exit=self.config.alert_on_exit,
             decision=resolved_decision,
             signal_type=signal_type,
@@ -597,6 +664,7 @@ class SignalScanner:
             order_status=trade_result.status if trade_result else None,
             order_notional=trade_result.notional if trade_result else None,
             order_qty=trade_result.qty if trade_result else None,
+            param_source=detail.param_source if detail is not None else "default",
         )
 
     def _log_symbol_evaluation(
@@ -848,10 +916,15 @@ class SignalScanner:
                     snapshot=paper_snapshot,
                 )
             elif signal_event.signal_type == "EXIT" and has_open_pos:
+                eff_exit_z = (
+                    detail.exit_zscore
+                    if detail.exit_zscore is not None
+                    else self.config.exit_zscore
+                )
                 trade_result = self.paper_trader.execute_exit(
                     symbol=sym,
                     bar_timestamp=bar_ts_arg,
-                    reason=f"Kalman Z={signal_event.kalman_zscore:+.2f} >= {self.config.exit_zscore:+.2f}",
+                    reason=f"Kalman Z={signal_event.kalman_zscore:+.2f} >= {eff_exit_z:+.2f}",
                     snapshot=paper_snapshot,
                 )
             if trade_result is not None:

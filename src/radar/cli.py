@@ -6,6 +6,7 @@ import argparse
 from typing import Callable, Sequence
 
 from radar.backtest import cli as backtest_cli
+from radar.backtest import tune_cli
 from radar.bot import cli as bot_cli
 from radar.data import cli as data_cli
 from radar.scanner import cli as scanner_cli
@@ -14,6 +15,7 @@ from radar.telemetry import cli as telemetry_cli
 _EXAMPLES_EPILOG = """examples:
   .venv/bin/python main.py data                             # Sync OHLCV cache & check quotes
   .venv/bin/python main.py backtest --symbol NVDA           # Run A/B backtest & save PNG chart
+  .venv/bin/python main.py tune --timeframe 1h --dry-run    # Auto-tune per-symbol Kalman params (OOS gate)
   .venv/bin/python main.py scan --run-once --dry-run        # Dry-run 1 live scanner cycle safely
   .venv/bin/python main.py scan --timeframe 1h              # Start live scanner daemon
   .venv/bin/python main.py bot --timeframe 1h               # Start Discord Gateway Bot
@@ -61,6 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest_cli.configure_parser(backtest_parser)
     backtest_parser.set_defaults(_runner=backtest_cli.run_from_args)
+
+    tune_parser = subparsers.add_parser(
+        "tune",
+        help="Auto-tune per-symbol Tier 2 Kalman parameters with Holdout Validation Gate",
+        description="Causal per-symbol Kalman auto-tuner with Train/Holdout Validation Gate.",
+    )
+    tune_cli.configure_parser(tune_parser)
+    tune_parser.set_defaults(_runner=tune_cli.run_from_args)
 
     data_parser = subparsers.add_parser(
         "data",

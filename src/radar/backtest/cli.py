@@ -13,7 +13,10 @@ from radar.backtest.plotting import plot_backtest_results
 from radar.backtest.reporting import format_ab_report, format_watchlist_summary
 from radar.data import (
     DEFAULT_DATA_DIR,
+    SUPPORTED_TIMEFRAMES,
+    KalmanParamSet,
     RegimeMapStore,
+    SymbolParamsStore,
     load_default_watchlist,
     load_regime_mode_from_env,
     normalize_symbols,
@@ -96,11 +99,44 @@ def _build_backtest_config(
     symbol: str,
     *,
     regime_store: RegimeMapStore | None = None,
+    params_store: SymbolParamsStore | None = None,
 ) -> BacktestConfig:
     """Construct a ``BacktestConfig`` for a single target symbol from parsed CLI args."""
     resolved_regime = _resolve_backtest_regime_symbol(
         args.regime_symbol, symbol, regime_store=regime_store
     )
+    kalman_q = getattr(args, "kalman_q", None)
+    kalman_r = getattr(args, "kalman_r", None)
+    kalman_window = getattr(args, "kalman_window", None)
+    entry_z = getattr(args, "entry_z", None)
+    exit_z = getattr(args, "exit_z", None)
+    no_saved_params = bool(getattr(args, "no_saved_params", False))
+
+    default_kalman = KalmanParamSet()
+    overrides = {
+        "kalman_process_var": kalman_q,
+        "kalman_measurement_var": kalman_r,
+        "kalman_zscore_window": kalman_window,
+        "entry_zscore": entry_z,
+        "exit_zscore": exit_z,
+    }
+    if params_store is not None and not no_saved_params:
+        resolved_k = params_store.resolve(
+            symbol,
+            args.timeframe,
+            default_kalman,
+            overrides=overrides,
+            use_stored=True,
+        ).params
+    else:
+        resolved_k = KalmanParamSet(
+            kalman_process_var=float(kalman_q) if kalman_q is not None else default_kalman.kalman_process_var,
+            kalman_measurement_var=float(kalman_r) if kalman_r is not None else default_kalman.kalman_measurement_var,
+            kalman_zscore_window=int(kalman_window) if kalman_window is not None else default_kalman.kalman_zscore_window,
+            entry_zscore=float(entry_z) if entry_z is not None else default_kalman.entry_zscore,
+            exit_zscore=float(exit_z) if exit_z is not None else default_kalman.exit_zscore,
+        )
+
     return BacktestConfig(
         target_symbol=symbol,
         regime_symbol=resolved_regime,
@@ -111,8 +147,11 @@ def _build_backtest_config(
         hmm_retrain_interval=args.retrain_interval,
         hmm_window_type=args.window_type,
         hmm_rolling_window=args.rolling_window,
-        entry_zscore=args.entry_z,
-        exit_zscore=args.exit_z,
+        kalman_process_var=resolved_k.kalman_process_var,
+        kalman_measurement_var=resolved_k.kalman_measurement_var,
+        kalman_zscore_window=resolved_k.kalman_zscore_window,
+        entry_zscore=resolved_k.entry_zscore,
+        exit_zscore=resolved_k.exit_zscore,
         slippage_rate=args.slippage_bps / 10_000.0,
         exit_on_crash_regime=args.exit_on_crash,
     )
@@ -139,7 +178,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="Market regime symbol, or 'auto' for per-symbol sector ETF mapping (default: follows REGIME_MODE, 'auto')",
     )
     parser.add_argument(
-        "--timeframe", default="1d", choices=("1d", "1h"), help="Bar timeframe"
+        "--timeframe", default="1d", choices=SUPPORTED_TIMEFRAMES, help="Bar timeframe"
     )
     parser.add_argument(
         "--data-dir", default=str(DEFAULT_DATA_DIR), help="Cached data directory"
@@ -169,13 +208,39 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--retrain-interval", type=int, default=21, help="Bars between HMM refits"
     )
     parser.add_argument(
-        "--entry-z",
+        "--kalman-q",
         type=float,
-        default=-1.5,
-        help="Kalman Z-score long entry threshold",
+        default=None,
+        help="Override Kalman process variance Q (default: saved profile or 1e-4)",
     )
     parser.add_argument(
-        "--exit-z", type=float, default=1.0, help="Kalman Z-score exit threshold"
+        "--kalman-r",
+        type=float,
+        default=None,
+        help="Override Kalman measurement variance R (default: saved profile or 1e-3)",
+    )
+    parser.add_argument(
+        "--kalman-window",
+        type=int,
+        default=None,
+        help="Override Kalman rolling Z-score window (default: saved profile or 20)",
+    )
+    parser.add_argument(
+        "--entry-z",
+        type=float,
+        default=None,
+        help="Override Kalman Z-score long entry threshold (default: saved profile or -1.5)",
+    )
+    parser.add_argument(
+        "--exit-z",
+        type=float,
+        default=None,
+        help="Override Kalman Z-score exit threshold (default: saved profile or 1.0)",
+    )
+    parser.add_argument(
+        "--no-saved-params",
+        action="store_true",
+        help="Ignore saved per-symbol profiles in data/symbol_params.json",
     )
     parser.add_argument(
         "--slippage-bps",
@@ -219,12 +284,17 @@ def run_from_args(args: argparse.Namespace) -> int:
     target_symbols = resolve_target_symbols(symbol=args.symbol, symbols=args.symbols)
     multi_symbol = len(target_symbols) > 1
     regime_store = RegimeMapStore(state_path=Path(args.data_dir) / "regime_map.json")
+    params_store = SymbolParamsStore(
+        state_path=Path(args.data_dir) / "symbol_params.json"
+    )
 
     results: list[ABComparisonResult] = []
     failed_symbols: list[tuple[str, Exception]] = []
 
     for sym in target_symbols:
-        config = _build_backtest_config(args, sym, regime_store=regime_store)
+        config = _build_backtest_config(
+            args, sym, regime_store=regime_store, params_store=params_store
+        )
         try:
             result = run_ab_comparison(config)
         except (FileNotFoundError, ValueError) as exc:

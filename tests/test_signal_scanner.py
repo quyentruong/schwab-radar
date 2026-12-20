@@ -1155,3 +1155,117 @@ def test_scanner_multi_regime_dedup_fallback_and_paper_crash_isolation(
     assert crash_syms == ["FIS"]
     assert eval_by_sym["FIS"].decision == "BLOCKED_HMM_CRASH"
 
+
+def test_scanner_hot_reloads_symbol_params_and_badges_embed(tmp_path: Path) -> None:
+    spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
+    params_path = tmp_path / "symbol_params.json"
+    params_store = dl.SymbolParamsStore(state_path=params_path)
+    # Pin a very strict entry_zscore so NVDA does NOT trigger BUY with manual params
+    params_store.set_manual(
+        "NVDA",
+        "1h",
+        dl.KalmanParamSet(
+            kalman_process_var=1e-4,
+            kalman_measurement_var=1e-3,
+            kalman_zscore_window=20,
+            entry_zscore=-50.0,
+            exit_zscore=1.0,
+        ),
+        updated_by="pytest",
+    )
+
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "alert_cooldowns.json",
+        symbol_params_path=params_path,
+        use_symbol_params=True,
+        entry_zscore=-1.5,
+        dry_run=True,
+    )
+    scanner = ss.SignalScanner(
+        config=cfg,
+        loader=MagicMock(),
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+    regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=dip_df.index[-1],
+        regime=0,
+        label="State 0: Calm Growth",
+        prob_calm=0.95,
+        prob_noisy=0.04,
+        prob_crash=0.01,
+    )
+    strict_detail = scanner._evaluate_symbol_detail("NVDA", dip_df, regime)
+    assert strict_detail.signal_event is None
+    assert strict_detail.param_source == "manual"
+    assert strict_detail.entry_zscore == pytest.approx(-50.0)
+
+    # Hot-reload looser threshold -> BUY fires and embeds param_source badge
+    params_store.set_manual(
+        "NVDA",
+        "1h",
+        dl.KalmanParamSet(
+            kalman_process_var=1e-4,
+            kalman_measurement_var=1e-3,
+            kalman_zscore_window=20,
+            entry_zscore=-0.1,
+            exit_zscore=1.0,
+        ),
+        updated_by="pytest",
+    )
+    buy_detail = scanner._evaluate_symbol_detail("NVDA", dip_df, regime)
+    assert buy_detail.signal_event is not None
+    assert buy_detail.signal_event.signal_type == "BUY"
+    assert buy_detail.signal_event.param_source == "manual"
+    assert buy_detail.signal_event.entry_threshold == pytest.approx(-0.1)
+
+    embed = ss_notifier.build_signal_embed(buy_detail.signal_event, lang="en")
+    tier2_val = embed["fields"][3]["value"]
+    assert "Manual Override" in tier2_val
+    _ = spy_df
+
+
+def test_scanner_cli_explicit_kalman_override_disables_symbol_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import radar.scanner.cli as scanner_cli
+
+    captured_cfgs: list[ss.ScannerConfig] = []
+
+    class _FakeScanner:
+        def __init__(self, config: ss.ScannerConfig, **_kwargs: object) -> None:
+            captured_cfgs.append(config)
+
+        def run_scan_cycle(self) -> ss.ScanSummary:
+            return ss.ScanSummary(
+                scanned_at_utc=datetime.now(timezone.utc),
+                regime=None,
+                evaluated_symbols=0,
+                triggered_signals=(),
+                suppressed_cooldown=(),
+                errors=(),
+            )
+
+    monkeypatch.setattr(scanner_cli, "SignalScanner", _FakeScanner)
+    monkeypatch.setattr(scanner_cli, "create_data_loader", lambda **_kw: MagicMock())
+    monkeypatch.setattr(scanner_cli, "load_discord_webhook_url", lambda **_kw: "")
+
+    base = ["--run-once", "--dry-run", "--no-file-log", "--data-dir", str(tmp_path)]
+    # 1. No Kalman flags -> loads data/symbol_params.json
+    scanner_cli.main(base)
+    # 2. Explicit --entry-z -> disables symbol_params.json so CLI override wins
+    scanner_cli.main([*base, "--entry-z", "-2.3"])
+    # 3. Forwarded defaults with --symbol-params (used by /scan-now) -> keeps loading JSON
+    scanner_cli.main([*base, "--entry-z", "-2.3", "--symbol-params"])
+
+    assert captured_cfgs[0].use_symbol_params is True
+    assert captured_cfgs[1].use_symbol_params is False
+    assert captured_cfgs[1].entry_zscore == pytest.approx(-2.3)
+    assert captured_cfgs[2].use_symbol_params is True
+    assert captured_cfgs[2].entry_zscore == pytest.approx(-2.3)
+
+
+

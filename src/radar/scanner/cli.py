@@ -130,32 +130,43 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--kalman-q",
         type=float,
-        default=1e-4,
-        help="Kalman process variance Q (default: 1e-4)",
+        default=None,
+        help="Kalman process variance Q override (default: saved profile or 1e-4)",
     )
     parser.add_argument(
         "--kalman-r",
         type=float,
-        default=1e-3,
-        help="Kalman measurement variance R (default: 1e-3)",
+        default=None,
+        help="Kalman measurement variance R override (default: saved profile or 1e-3)",
     )
     parser.add_argument(
         "--kalman-window",
         type=int,
-        default=20,
-        help="Rolling window for causal Kalman Z-score (default: 20)",
+        default=None,
+        help="Rolling window for causal Kalman Z-score override (default: saved profile or 20)",
     )
     parser.add_argument(
         "--entry-z",
         type=float,
-        default=-1.5,
-        help="Kalman Z-score BUY alert/order threshold (default: -1.5)",
+        default=None,
+        help="Kalman Z-score BUY alert/order threshold override (default: saved profile or -1.5)",
     )
     parser.add_argument(
         "--exit-z",
         type=float,
-        default=1.0,
-        help="Kalman Z-score EXIT alert/order threshold (default: 1.0)",
+        default=None,
+        help="Kalman Z-score EXIT alert/order threshold override (default: saved profile or 1.0)",
+    )
+    params_group = parser.add_mutually_exclusive_group()
+    params_group.add_argument(
+        "--no-symbol-params",
+        action="store_true",
+        help="Disable hot-reloading per-symbol tuned parameters from data/symbol_params.json",
+    )
+    params_group.add_argument(
+        "--symbol-params",
+        action="store_true",
+        help="Keep loading data/symbol_params.json even when baseline Kalman flags are supplied",
     )
     parser.add_argument(
         "--alert-on-exit",
@@ -454,6 +465,33 @@ def run_from_args(args: argparse.Namespace) -> int:
         regime_mode = load_regime_mode_from_env()
     regime_map_path = data_dir / "regime_map.json" if regime_mode == "auto" else None
 
+    kalman_q = 1e-4 if args.kalman_q is None else float(args.kalman_q)
+    kalman_r = 1e-3 if args.kalman_r is None else float(args.kalman_r)
+    kalman_window = 20 if args.kalman_window is None else int(args.kalman_window)
+    entry_z = -1.5 if args.entry_z is None else float(args.entry_z)
+    exit_z = 1.0 if args.exit_z is None else float(args.exit_z)
+    has_explicit_kalman_override = any(
+        val is not None
+        for val in (
+            args.kalman_q,
+            args.kalman_r,
+            args.kalman_window,
+            args.entry_z,
+            args.exit_z,
+        )
+    )
+    if args.no_symbol_params:
+        use_symbol_params = False
+    elif args.symbol_params:
+        use_symbol_params = True
+    elif has_explicit_kalman_override:
+        use_symbol_params = False
+        logger.info(
+            "Explicit CLI Kalman override detected; ignoring data/symbol_params.json for this run."
+        )
+    else:
+        use_symbol_params = True
+
     config = ScannerConfig(
         watchlist=initial_watchlist,
         watchlist_state_path=watchlist_state_path,
@@ -467,11 +505,11 @@ def run_from_args(args: argparse.Namespace) -> int:
         hmm_retrain_interval=args.retrain_interval,
         hmm_window_type=args.window_type,
         hmm_rolling_window=args.rolling_window,
-        kalman_process_var=args.kalman_q,
-        kalman_measurement_var=args.kalman_r,
-        kalman_zscore_window=args.kalman_window,
-        entry_zscore=args.entry_z,
-        exit_zscore=args.exit_z,
+        kalman_process_var=kalman_q,
+        kalman_measurement_var=kalman_r,
+        kalman_zscore_window=kalman_window,
+        entry_zscore=entry_z,
+        exit_zscore=exit_z,
         alert_on_exit=args.alert_on_exit,
         provider=provider,
         discord_webhook_url=webhook_url,
@@ -486,6 +524,10 @@ def run_from_args(args: argparse.Namespace) -> int:
         audit_retention_months=args.audit_retention_months,
         language_mode=language_mode,
         language_state_path=language_state_path,
+        symbol_params_path=(
+            data_dir / "symbol_params.json" if use_symbol_params else None
+        ),
+        use_symbol_params=use_symbol_params,
     )
 
     notifier = DiscordNotifier(

@@ -176,6 +176,13 @@ def build_signal_embed(
         trend=f"{signal_event.kalman_trend:,.2f}",
         dev=f"{signal_event.trend_deviation_pct:+.2f}",
     )
+    if signal_event.param_source in {"auto_tuned", "manual"}:
+        src_key = (
+            "params.source.auto_tuned"
+            if signal_event.param_source == "auto_tuned"
+            else "params.source.manual"
+        )
+        kalman_val += f"\n⚙️ {t('scanner.signal.param_source', lang=clean_lang, source=t(src_key, lang=clean_lang))}"
 
     fields: list[dict[str, Any]] = [
         {"name": t("scanner.signal.field_price", lang=clean_lang), "value": price_val, "inline": True},

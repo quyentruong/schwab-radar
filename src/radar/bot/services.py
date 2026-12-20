@@ -18,11 +18,14 @@ import pandas as pd
 
 from radar.backtest import (
     ABComparisonResult,
+    AutoTuneConfig,
     BacktestConfig,
+    SymbolTuneResult,
     _count_blocked_buys,
     _shade_hmm_regimes,
     plot_backtest_results,
     run_ab_comparison,
+    tune_watchlist_params,
 )
 from radar.bot.config import (
     MAX_CHART_BARS,
@@ -36,9 +39,13 @@ from radar.data import (
     SUPPORTED_TIMEFRAMES,
     AuthenticationError,
     DataLoaderError,
+    KalmanParamSet,
     MarketDataStore,
     RegimeMapping,
     RegimeMapStore,
+    ResolvedSymbolParams,
+    SymbolParamProfile,
+    SymbolParamsStore,
     WatchlistStore,
     create_data_loader,
     load_alpaca_config_from_env,
@@ -97,6 +104,9 @@ class RadarSymbolRow:
     regime_symbol: str | None = None
     regime: int | None = None
     regime_allows_long: bool | None = None
+    entry_zscore: float | None = None
+    exit_zscore: float | None = None
+    param_source: str = "default"
 
 
 @dataclass(frozen=True)
@@ -193,6 +203,28 @@ class WatchlistMutationResult:
     failed_validation: tuple[tuple[str, str], ...]
     watchlist: tuple[str, ...]
     prefetched_timeframe: str | None = None
+
+
+@dataclass(frozen=True)
+class SymbolParamsViewResult:
+    """Snapshot for ``/params view`` (single symbol detail or watchlist overview)."""
+
+    timeframe: str
+    symbol: str | None
+    resolved_list: tuple[ResolvedSymbolParams, ...]
+    default_params: KalmanParamSet
+    regime_map: dict[str, RegimeMapping] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ParamsTuneCommandResult:
+    """Outcome of ``/params tune`` across one or more symbols."""
+
+    timeframe: str
+    objective: str
+    applied: bool
+    results: tuple[SymbolTuneResult, ...]
+    failed_symbols: tuple[tuple[str, str], ...] = ()
 
 
 class WatchlistService:
@@ -584,8 +616,46 @@ class QuantRadarService:
         )
         regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
         self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
+        symbol_params_path = config.symbol_params_path or (
+            config.data_dir / "symbol_params.json"
+        )
+        self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self._fetch_lock = threading.Lock()
+
+    def _resolve_effective_symbol_kalman(
+        self,
+        symbol: str,
+        timeframe: str,
+        params: ResolvedQuantParams,
+        overrides: QuantOverrides | None = None,
+    ) -> ResolvedSymbolParams:
+        """Resolve Tier 2 Kalman params: command overrides > saved profile > config default."""
+        base_default = KalmanParamSet(
+            kalman_process_var=self.config.kalman_process_var,
+            kalman_measurement_var=self.config.kalman_measurement_var,
+            kalman_zscore_window=self.config.kalman_zscore_window,
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+        )
+        cmd_overrides = (
+            {
+                "kalman_process_var": overrides.kalman_process_var,
+                "kalman_measurement_var": overrides.kalman_measurement_var,
+                "kalman_zscore_window": overrides.kalman_zscore_window,
+                "entry_zscore": overrides.entry_zscore,
+                "exit_zscore": overrides.exit_zscore,
+            }
+            if overrides is not None
+            else None
+        )
+        return self.symbol_params_store.resolve(
+            symbol,
+            timeframe,
+            base_default,
+            overrides=cmd_overrides,
+            use_stored=self.config.use_symbol_params,
+        )
 
     def _get_active_watchlist(self) -> tuple[str, ...]:
         """Return latest effective watchlist (hot-reloaded from overlay JSON)."""
@@ -831,18 +901,16 @@ class QuantRadarService:
                 continue
             regime_snapshots[rsym] = r_snap
 
-        kalman_gen = KalmanSignalGenerator(
-            process_var=params.kalman_process_var,
-            measurement_var=params.kalman_measurement_var,
-            zscore_window=params.kalman_zscore_window,
-        )
-        min_bars = max(10, params.kalman_zscore_window)
-
         ok_rows: list[RadarSymbolRow] = []
         issue_rows: list[RadarSymbolRow] = []
         for sym in active_watchlist:
             mapped_rsym = symbol_regime_map.get(sym, params.regime_symbol)
             sym_regime = regime_snapshots.get(mapped_rsym, default_regime)
+            resolved_k = self._resolve_effective_symbol_kalman(
+                sym, tf, params, overrides
+            )
+            kp = resolved_k.params
+            sym_min_bars = max(10, kp.kalman_zscore_window)
             sym_df = self._load_closed_series(sym, tf, ref_utc)
             if sym_df is None or sym_df.empty:
                 issue_rows.append(
@@ -852,10 +920,13 @@ class QuantRadarService:
                         regime_symbol=sym_regime.symbol,
                         regime=sym_regime.regime,
                         regime_allows_long=sym_regime.allows_long,
+                        entry_zscore=kp.entry_zscore,
+                        exit_zscore=kp.exit_zscore,
+                        param_source=resolved_k.source,
                     )
                 )
                 continue
-            if len(sym_df) < min_bars:
+            if len(sym_df) < sym_min_bars:
                 issue_rows.append(
                     RadarSymbolRow(
                         symbol=sym,
@@ -863,12 +934,20 @@ class QuantRadarService:
                         regime_symbol=sym_regime.symbol,
                         regime=sym_regime.regime,
                         regime_allows_long=sym_regime.allows_long,
+                        entry_zscore=kp.entry_zscore,
+                        exit_zscore=kp.exit_zscore,
+                        param_source=resolved_k.source,
                     )
                 )
                 continue
 
             try:
-                k_out = kalman_gen.transform_causal(sym_df["close"])
+                sym_kalman_gen = KalmanSignalGenerator(
+                    process_var=kp.kalman_process_var,
+                    measurement_var=kp.kalman_measurement_var,
+                    zscore_window=kp.kalman_zscore_window,
+                )
+                k_out = sym_kalman_gen.transform_causal(sym_df["close"])
             except (ValueError, KeyError):
                 issue_rows.append(
                     RadarSymbolRow(
@@ -877,6 +956,9 @@ class QuantRadarService:
                         regime_symbol=sym_regime.symbol,
                         regime=sym_regime.regime,
                         regime_allows_long=sym_regime.allows_long,
+                        entry_zscore=kp.entry_zscore,
+                        exit_zscore=kp.exit_zscore,
+                        param_source=resolved_k.source,
                     )
                 )
                 continue
@@ -898,6 +980,9 @@ class QuantRadarService:
                         regime_symbol=sym_regime.symbol,
                         regime=sym_regime.regime,
                         regime_allows_long=sym_regime.allows_long,
+                        entry_zscore=kp.entry_zscore,
+                        exit_zscore=kp.exit_zscore,
+                        param_source=resolved_k.source,
                     )
                 )
                 continue
@@ -914,6 +999,9 @@ class QuantRadarService:
                     regime_symbol=sym_regime.symbol,
                     regime=sym_regime.regime,
                     regime_allows_long=sym_regime.allows_long,
+                    entry_zscore=kp.entry_zscore,
+                    exit_zscore=kp.exit_zscore,
+                    param_source=resolved_k.source,
                 )
             )
 
@@ -1003,13 +1091,17 @@ class QuantRadarService:
                 )
             )
 
+        resolved_k = self._resolve_effective_symbol_kalman(
+            clean_sym, tf, params, overrides
+        )
+        kp = resolved_k.params
         regime_snap, hmm_out = self._evaluate_regime_with_series(
             spy_aligned, params, regime_symbol=eff_regime_sym
         )
         kalman_out = KalmanSignalGenerator(
-            process_var=params.kalman_process_var,
-            measurement_var=params.kalman_measurement_var,
-            zscore_window=params.kalman_zscore_window,
+            process_var=kp.kalman_process_var,
+            measurement_var=kp.kalman_measurement_var,
+            zscore_window=kp.kalman_zscore_window,
         ).transform_causal(sym_aligned["close"])
 
         tail_n = min(MAX_CHART_BARS, len(common_idx))
@@ -1095,23 +1187,23 @@ class QuantRadarService:
                     label=t("chart.label_kalman_zscore", lang=clean_lang),
                 )
                 ax_z.axhline(
-                    params.entry_zscore,
+                    kp.entry_zscore,
                     color="#00897b",
                     linestyle="--",
                     label=t(
                         "chart.live.buy_threshold",
                         lang=clean_lang,
-                        threshold=f"{params.entry_zscore:+.1f}",
+                        threshold=f"{kp.entry_zscore:+.1f}",
                     ),
                 )
                 ax_z.axhline(
-                    params.exit_zscore,
+                    kp.exit_zscore,
                     color="#c0392b",
                     linestyle="--",
                     label=t(
                         "chart.live.exit_threshold",
                         lang=clean_lang,
-                        threshold=f"{params.exit_zscore:+.1f}",
+                        threshold=f"{kp.exit_zscore:+.1f}",
                     ),
                 )
                 ax_z.axhline(0.0, color="#7f8c8d", linestyle=":", linewidth=0.9)
@@ -1175,6 +1267,10 @@ class QuantRadarService:
             if not _is_symbol_cached(self.store, req_sym, tf):
                 raise self._missing_cache_error(req_sym, tf, fetch_errors, lang=clean_lang)
 
+        resolved_k = self._resolve_effective_symbol_kalman(
+            clean_sym, tf, params, overrides
+        )
+        kp = resolved_k.params
         cfg = BacktestConfig(
             target_symbol=clean_sym,
             regime_symbol=eff_regime_sym,
@@ -1188,11 +1284,11 @@ class QuantRadarService:
             hmm_window_type=params.window_type,
             hmm_rolling_window=params.rolling_window,
             hmm_random_state=self.config.hmm_random_state,
-            kalman_process_var=params.kalman_process_var,
-            kalman_measurement_var=params.kalman_measurement_var,
-            kalman_zscore_window=params.kalman_zscore_window,
-            entry_zscore=params.entry_zscore,
-            exit_zscore=params.exit_zscore,
+            kalman_process_var=kp.kalman_process_var,
+            kalman_measurement_var=kp.kalman_measurement_var,
+            kalman_zscore_window=kp.kalman_zscore_window,
+            entry_zscore=kp.entry_zscore,
+            exit_zscore=kp.exit_zscore,
             slippage_rate=effective_slippage_bps / 10_000.0,
             exit_on_crash_regime=exit_on_crash,
         )
@@ -1298,6 +1394,10 @@ class QuantRadarService:
                 failed_symbols.append((sym, reason))
                 continue
 
+            resolved_k = self._resolve_effective_symbol_kalman(
+                sym, tf, params, overrides
+            )
+            kp = resolved_k.params
             cfg = BacktestConfig(
                 target_symbol=sym,
                 regime_symbol=eff_regime_sym,
@@ -1311,11 +1411,11 @@ class QuantRadarService:
                 hmm_window_type=params.window_type,
                 hmm_rolling_window=params.rolling_window,
                 hmm_random_state=self.config.hmm_random_state,
-                kalman_process_var=params.kalman_process_var,
-                kalman_measurement_var=params.kalman_measurement_var,
-                kalman_zscore_window=params.kalman_zscore_window,
-                entry_zscore=params.entry_zscore,
-                exit_zscore=params.exit_zscore,
+                kalman_process_var=kp.kalman_process_var,
+                kalman_measurement_var=kp.kalman_measurement_var,
+                kalman_zscore_window=kp.kalman_zscore_window,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
                 slippage_rate=effective_slippage_bps / 10_000.0,
                 exit_on_crash_regime=exit_on_crash,
             )
@@ -1342,6 +1442,289 @@ class QuantRadarService:
             exit_on_crash=exit_on_crash,
             blocked_by_symbol=blocked_by_symbol,
         )
+
+
+class ParamsService:
+    """Manages per-symbol Tier 2 Kalman parameter inspection, auto-tuning, and overrides."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self.config = config
+        self.store = MarketDataStore(
+            data_dir=config.data_dir, file_format=config.file_format
+        )
+        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        self.watchlist_store = WatchlistStore(
+            state_path=watchlist_path,
+            base_watchlist=config.watchlist,
+        )
+        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
+        symbol_params_path = config.symbol_params_path or (
+            config.data_dir / "symbol_params.json"
+        )
+        self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
+        self._loader_factory = loader_factory or _default_loader_factory
+        self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
+        self._fetch_lock = threading.Lock()
+
+    def _default_kalman(self) -> KalmanParamSet:
+        return KalmanParamSet(
+            kalman_process_var=self.config.kalman_process_var,
+            kalman_measurement_var=self.config.kalman_measurement_var,
+            kalman_zscore_window=self.config.kalman_zscore_window,
+            entry_zscore=self.config.entry_zscore,
+            exit_zscore=self.config.exit_zscore,
+        )
+
+    def _ensure_cached(self, symbols: Sequence[str], timeframe: str) -> None:
+        if not self.config.auto_fetch_missing_cache:
+            return
+        missing = [
+            sym
+            for sym in normalize_symbols(symbols)
+            if not _is_symbol_cached(self.store, sym, timeframe)
+        ]
+        if not missing:
+            return
+        with self._fetch_lock:
+            still_missing = [
+                sym
+                for sym in missing
+                if not _is_symbol_cached(self.store, sym, timeframe)
+            ]
+            if not still_missing:
+                return
+            loader: _HistoryDataLoader | None = None
+            try:
+                loader = self._loader_factory(self.store)
+                for sym in still_missing:
+                    try:
+                        loader.update_symbol_history(sym, timeframe=timeframe)
+                    except AuthenticationError:
+                        break
+                    except (DataLoaderError, ValueError, OSError) as exc:
+                        logger.warning(
+                            "Auto-fetch failed during /params tune (%s [%s]): %s",
+                            sym,
+                            timeframe,
+                            redact_secrets(str(exc), self.secrets),
+                        )
+            except (DataLoaderError, ValueError, OSError) as exc:
+                logger.warning(
+                    "Unable to init loader during /params tune: %s",
+                    redact_secrets(str(exc), self.secrets),
+                )
+            finally:
+                close_fn = getattr(loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    def view_params(
+        self,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> SymbolParamsViewResult:
+        """Inspect effective params for one symbol or the entire active watchlist."""
+        clean_lang = normalize_language(lang)
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        defaults = self._default_kalman()
+        if symbol is not None and symbol.strip():
+            try:
+                clean_sym = _validate_single_symbol(symbol, "symbol")
+            except ValueError as exc:
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+            targets = (clean_sym,)
+            single_sym: str | None = clean_sym
+        else:
+            targets = self.watchlist_store.load()
+            single_sym = None
+
+        resolved_list = tuple(
+            self.symbol_params_store.resolve(
+                sym,
+                tf,
+                defaults,
+                use_stored=self.config.use_symbol_params,
+            )
+            for sym in targets
+        )
+        regime_map = self.regime_map_store.resolve_many(
+            targets,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=False,
+        )
+        return SymbolParamsViewResult(
+            timeframe=tf,
+            symbol=single_sym,
+            resolved_list=resolved_list,
+            default_params=defaults,
+            regime_map=regime_map,
+        )
+
+    def tune_params(
+        self,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        *,
+        objective: str = "sharpe_dd",
+        apply: bool = True,
+        updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> ParamsTuneCommandResult:
+        """Run causal auto-tuning with Holdout Validation Gate for one symbol or watchlist."""
+        clean_lang = normalize_language(lang)
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        if symbol is not None and symbol.strip():
+            valid_syms, invalid_syms = parse_symbol_tokens(symbol)
+            if invalid_syms or not valid_syms:
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
+            targets = valid_syms
+        else:
+            targets = self.watchlist_store.load()
+
+        regime_map = self.regime_map_store.resolve_many(
+            targets,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=True,
+        )
+        needed_regimes = [
+            m.regime_symbol for m in regime_map.values()
+        ]
+        self._ensure_cached([*needed_regimes, *targets], tf)
+
+        tune_cfg = AutoTuneConfig(
+            timeframe=tf,
+            data_dir=self.config.data_dir,
+            file_format=self.config.file_format,
+            objective=objective,
+            hmm_n_states=self.config.hmm_n_states,
+            hmm_vol_window=self.config.hmm_vol_window,
+            hmm_min_train_bars=self.config.hmm_min_train_bars,
+            hmm_retrain_interval=self.config.hmm_retrain_interval,
+            hmm_window_type=self.config.hmm_window_type,
+            hmm_rolling_window=self.config.hmm_rolling_window,
+            hmm_random_state=self.config.hmm_random_state,
+            baseline_params=self._default_kalman(),
+        )
+        regime_override = (
+            self.config.regime_symbol if self.config.regime_mode != "auto" else "auto"
+        )
+        results, failed = tune_watchlist_params(
+            targets,
+            config=tune_cfg,
+            regime_store=self.regime_map_store,
+            default_regime=self.config.regime_symbol,
+            regime_override=regime_override,
+            params_store=self.symbol_params_store,
+            apply=apply,
+            preserve_manual=len(targets) > 1,
+            updated_by=updated_by,
+        )
+        return ParamsTuneCommandResult(
+            timeframe=tf,
+            objective=tune_cfg.objective,
+            applied=apply,
+            results=results,
+            failed_symbols=failed,
+        )
+
+    def set_manual_params(
+        self,
+        symbol: str,
+        timeframe: str | None = None,
+        *,
+        entry_z: float | None = None,
+        exit_z: float | None = None,
+        kalman_q: float | None = None,
+        kalman_r: float | None = None,
+        kalman_window: int | None = None,
+        updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> SymbolParamProfile:
+        """Persist a manual parameter profile merged on top of current/default values."""
+        clean_lang = normalize_language(lang)
+        try:
+            clean_sym = _validate_single_symbol(symbol, "symbol")
+        except ValueError as exc:
+            raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        if all(
+            val is None
+            for val in (entry_z, exit_z, kalman_q, kalman_r, kalman_window)
+        ):
+            raise ValueError(
+                "Provide at least one parameter to set "
+                "(entry_z, exit_z, kalman_q, kalman_r, or kalman_window)."
+            )
+        current = self.symbol_params_store.resolve(
+            clean_sym, tf, self._default_kalman(), use_stored=True
+        ).params
+        merged = KalmanParamSet(
+            kalman_process_var=float(kalman_q) if kalman_q is not None else current.kalman_process_var,
+            kalman_measurement_var=float(kalman_r) if kalman_r is not None else current.kalman_measurement_var,
+            kalman_zscore_window=int(kalman_window) if kalman_window is not None else current.kalman_zscore_window,
+            entry_zscore=float(entry_z) if entry_z is not None else current.entry_zscore,
+            exit_zscore=float(exit_z) if exit_z is not None else current.exit_zscore,
+        )
+        eff_regime = self.regime_map_store.resolve(
+            clean_sym,
+            default_regime=self.config.regime_symbol,
+            regime_mode=self.config.regime_mode,
+            auto_discover=False,
+        ).regime_symbol
+        return self.symbol_params_store.set_manual(
+            clean_sym,
+            tf,
+            merged,
+            updated_by=updated_by,
+            regime_symbol=eff_regime,
+        )
+
+    def reset_params(
+        self,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> tuple[str | None, str, int]:
+        """Delete saved profile(s) for one symbol or the entire timeframe."""
+        clean_lang = normalize_language(lang)
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        if symbol is not None and symbol.strip():
+            try:
+                clean_sym = _validate_single_symbol(symbol, "symbol")
+            except ValueError as exc:
+                raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang)) from exc
+            removed = self.symbol_params_store.delete_profile(clean_sym, timeframe=tf)
+            return clean_sym, tf, removed
+        removed = self.symbol_params_store.clear_all(timeframe=tf)
+        return None, tf, removed
 
 
 class PortfolioService:
@@ -1426,6 +1809,16 @@ class DryRunScanService:
         has_regime_override = (
             overrides is not None and overrides.regime_symbol is not None
         )
+        has_kalman_override = overrides is not None and any(
+            val is not None
+            for val in (
+                overrides.kalman_process_var,
+                overrides.kalman_measurement_var,
+                overrides.kalman_zscore_window,
+                overrides.entry_zscore,
+                overrides.exit_zscore,
+            )
+        )
         if self.config is not None:
             resolved = ResolvedQuantParams.from_config(self.config, overrides)
             cmd.extend(resolved.to_cli_args())
@@ -1433,11 +1826,17 @@ class DryRunScanService:
                 "fixed" if has_regime_override else self.config.regime_mode
             )
             cmd.extend(["--regime-mode", effective_regime_mode])
+            if has_kalman_override or not self.config.use_symbol_params:
+                cmd.append("--no-symbol-params")
+            else:
+                cmd.append("--symbol-params")
         elif overrides is not None and not overrides.is_empty():
             resolved = ResolvedQuantParams.from_defaults(overrides)
             cmd.extend(resolved.to_cli_args())
             if has_regime_override:
                 cmd.extend(["--regime-mode", "fixed"])
+            if has_kalman_override:
+                cmd.append("--no-symbol-params")
         if alert_on_exit:
             cmd.append("--alert-on-exit")
         if max_bar_lag is not None:

@@ -1497,6 +1497,20 @@ def test_dry_run_scan_passes_cli_parity_flags_and_rejects_bad_inputs(
     assert "--regime-symbol" in cmd2 and "QQQ" in cmd2
     assert "--entry-z" in cmd2 and "-2.2" in cmd2
     assert "--exit-z" in cmd2 and "1.4" in cmd2
+    assert "--symbol-params" in cmd2
+    assert "--no-symbol-params" not in cmd2
+
+    captured_cmds.clear()
+    code3, _ = asyncio.run(
+        cfg_service.run_dry_scan(
+            timeframe="1h",
+            overrides=db.QuantOverrides(entry_zscore=-2.5),
+        )
+    )
+    assert code3 == 0
+    cmd3 = list(captured_cmds[0])
+    assert "--entry-z" in cmd3 and "-2.5" in cmd3
+    assert "--no-symbol-params" in cmd3
 
     with pytest.raises(ValueError, match="entry_z"):
         asyncio.run(
@@ -1736,6 +1750,102 @@ def test_quant_multi_backtest_and_embed(tmp_path: Path) -> None:
     assert len(large_table) <= 1024
     assert "more)" in large_table
     assert "AVG" in large_table
+
+
+def test_params_service_and_slash_commands(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    cfg = db.BotConfig(
+        bot_token="fake-token",
+        allowed_user_ids=frozenset({123}),
+        data_dir=tmp_path,
+        timeframe="1d",
+        watchlist=("NVDA", "AAPL"),
+        watchlist_path=tmp_path / "watchlist.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        symbol_params_path=tmp_path / "symbol_params.json",
+        use_symbol_params=True,
+        auto_fetch_missing_cache=False,
+    )
+    svc = db.ParamsService(config=cfg)
+
+    # Initial view returns defaults for active watchlist
+    all_view = svc.view_params(timeframe="1d")
+    assert len(all_view.resolved_list) == 2
+    assert all(r.source == "default" for r in all_view.resolved_list)
+    all_embed = db.build_params_view_embed(all_view, lang="en")
+    assert "NVDA" in (all_embed.fields[0].value or "")
+
+    # Empty /params set must raise ValueError instead of saving a dummy manual profile
+    with pytest.raises(ValueError, match="at least one parameter"):
+        svc.set_manual_params("NVDA", timeframe="1d")
+
+    # Manual set persists and shows up in view + QuantRadarService parity
+    saved = svc.set_manual_params(
+        "NVDA",
+        timeframe="1d",
+        entry_z=-2.2,
+        exit_z=1.4,
+        kalman_window=15,
+        updated_by="discord:123",
+    )
+    assert saved.source == "manual"
+    set_embed = db.build_params_set_embed(saved, lang="en")
+    assert "NVDA" in (set_embed.title or "")
+
+    single_view = svc.view_params("NVDA", timeframe="1d")
+    assert single_view.resolved_list[0].source == "manual"
+    assert single_view.resolved_list[0].params.entry_zscore == pytest.approx(-2.2)
+    single_embed = db.build_params_view_embed(single_view, lang="en")
+    assert "-2.20" in (single_embed.fields[2].value or "")
+
+    # QuantRadarService picks up saved manual profile automatically in /radar
+    qsvc = db.QuantRadarService(config=cfg)
+    snap = qsvc.build_radar_snapshot(timeframe="1d", symbols="NVDA,AAPL")
+    row_by_sym = {r.symbol: r for r in snap.rows}
+    assert row_by_sym["NVDA"].param_source == "manual"
+    assert row_by_sym["NVDA"].entry_zscore == pytest.approx(-2.2)
+    assert row_by_sym["AAPL"].param_source == "default"
+
+    # Reset deletes only NVDA[1d]
+    sym, tf, removed = svc.reset_params("NVDA", timeframe="1d")
+    assert (sym, tf, removed) == ("NVDA", "1d", 1)
+    reset_embed = db.build_params_reset_embed(sym, tf, removed, lang="en")
+    assert "1" in (reset_embed.description or "")
+
+    # Verify /params group and subcommands are registered on SchwabRadarBot
+    bot = db.SchwabRadarBot(config=cfg)
+    top_names = {cmd.name for cmd in bot.tree.get_commands()}
+    assert "params" in top_names
+    params_group = next(
+        cmd
+        for cmd in bot.tree.get_commands()
+        if isinstance(cmd, app_commands.Group) and cmd.name == "params"
+    )
+    sub_names = {sub.name for sub in params_group.commands}
+    assert sub_names == {"view", "tune", "set", "reset"}
+
+    # Row-boundary truncation on large /params view watchlist embed
+    many_resolved = tuple(
+        dl.ResolvedSymbolParams(
+            symbol=f"S{i:02d}",
+            timeframe="1d",
+            params=dl.KalmanParamSet(),
+            source="default",
+        )
+        for i in range(35)
+    )
+    many_view = db.SymbolParamsViewResult(
+        timeframe="1d",
+        symbol=None,
+        resolved_list=many_resolved,
+        default_params=dl.KalmanParamSet(),
+    )
+    many_embed = db.build_params_view_embed(many_view, lang="en")
+    many_table = many_embed.fields[0].value or ""
+    assert len(many_table) <= 1024
+    assert "more)" in many_table
+    assert "\nS" in many_table
+
 
 
 

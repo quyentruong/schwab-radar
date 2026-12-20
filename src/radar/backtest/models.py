@@ -14,6 +14,7 @@ DEFAULT_OUTPUT_DIR = Path("outputs")
 ANNUALIZATION_BARS: dict[str, float] = {
     "1d": 252.0,
     "1h": 252.0 * 7.0,
+    "15m": 252.0 * 26.0,
 }
 
 

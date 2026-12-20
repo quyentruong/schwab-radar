@@ -23,6 +23,17 @@ from radar.backtest.models import (
     BacktestResult,
     TradeRecord,
 )
+from radar.backtest.optimizer import (
+    SUPPORTED_OBJECTIVES,
+    AutoTuneConfig,
+    CandidateScore,
+    SymbolTuneResult,
+    compute_objective_score,
+    format_tune_report,
+    format_tune_summary,
+    tune_symbol_params,
+    tune_watchlist_params,
+)
 from radar.backtest.plotting import _shade_hmm_regimes, plot_backtest_results
 from radar.backtest.reporting import (
     _count_blocked_buys,
@@ -44,13 +55,17 @@ from radar.quant import (
 __all__ = [
     "ABComparisonResult",
     "ANNUALIZATION_BARS",
+    "AutoTuneConfig",
     "BacktestConfig",
     "BacktestResult",
+    "CandidateScore",
     "DEFAULT_OUTPUT_DIR",
     "HMMRegimeFilter",
     "KalmanSignalGenerator",
     "REGIME_COLORS",
     "REGIME_LABELS",
+    "SUPPORTED_OBJECTIVES",
+    "SymbolTuneResult",
     "TradeRecord",
     "_FittedHMMState",
     "_build_backtest_config",
@@ -61,7 +76,10 @@ __all__ = [
     "_run_buy_and_hold",
     "_shade_hmm_regimes",
     "compute_metrics",
+    "compute_objective_score",
     "format_ab_report",
+    "format_tune_report",
+    "format_tune_summary",
     "format_watchlist_summary",
     "load_aligned_data",
     "main",
@@ -71,4 +89,6 @@ __all__ = [
     "resolve_target_symbols",
     "run_ab_comparison",
     "run_backtest",
+    "tune_symbol_params",
+    "tune_watchlist_params",
 ]

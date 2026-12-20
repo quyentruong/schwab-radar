@@ -36,6 +36,10 @@ from radar.bot.embeds import (
     build_backtest_embed,
     build_language_embed,
     build_multi_backtest_embed,
+    build_params_reset_embed,
+    build_params_set_embed,
+    build_params_tune_embed,
+    build_params_view_embed,
     build_portfolio_embed,
     build_radar_embed,
     build_status_embed,
@@ -46,6 +50,7 @@ from radar.bot.embeds import (
 from radar.bot.inspectors import LogInspector, SystemdServiceInspector
 from radar.bot.services import (
     DryRunScanService,
+    ParamsService,
     PortfolioService,
     QuantRadarService,
     WatchlistService,
@@ -160,6 +165,7 @@ class SchwabRadarBot(discord.Client):
         )
         self.quant_service = QuantRadarService(config=config)
         self.watchlist_service = WatchlistService(config=config, secrets=self.secrets)
+        self.params_service = ParamsService(config=config, secrets=self.secrets)
         self.portfolio_service = PortfolioService()
         self.dry_scan_service = DryRunScanService(
             secrets=self.secrets,
@@ -1046,7 +1052,191 @@ class SchwabRadarBot(discord.Client):
             )
 
         self.tree.add_command(watchlist_group)
+        self._register_params_commands()
         self._register_autodelete_commands()
+
+    def _register_params_commands(self) -> None:
+        params_group = app_commands.Group(
+            name="params",
+            description=_ls("bot.cmd.params.desc"),
+        )
+
+        @params_group.command(
+            name="view",
+            description=_ls("bot.cmd.params.view.desc"),
+        )
+        @app_commands.describe(
+            symbol=_ls("bot.cmd.params.param.symbol"),
+            timeframe=_ls("bot.cmd.params.param.timeframe"),
+        )
+        @app_commands.choices(
+            timeframe=[
+                app_commands.Choice(name="1h", value="1h"),
+                app_commands.Choice(name="15m", value="15m"),
+                app_commands.Choice(name="1d", value="1d"),
+            ]
+        )
+        async def params_view_cmd(
+            interaction: discord.Interaction,
+            symbol: str | None = None,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=False)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await asyncio.to_thread(
+                self.params_service.view_params,
+                symbol,
+                timeframe,
+                lang=lang,
+            )
+            await interaction.followup.send(
+                embed=build_params_view_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @params_group.command(
+            name="tune",
+            description=_ls("bot.cmd.params.tune.desc"),
+        )
+        @app_commands.describe(
+            symbol=_ls("bot.cmd.params.param.symbol"),
+            timeframe=_ls("bot.cmd.params.param.timeframe"),
+            objective=_ls("bot.cmd.params.tune.param.objective"),
+            apply=_ls("bot.cmd.params.tune.param.apply"),
+        )
+        @app_commands.choices(
+            timeframe=[
+                app_commands.Choice(name="1h", value="1h"),
+                app_commands.Choice(name="15m", value="15m"),
+                app_commands.Choice(name="1d", value="1d"),
+            ],
+            objective=[
+                app_commands.Choice(name="sharpe_dd", value="sharpe_dd"),
+                app_commands.Choice(name="sharpe", value="sharpe"),
+                app_commands.Choice(name="calmar", value="calmar"),
+                app_commands.Choice(name="return", value="return"),
+            ],
+        )
+        async def params_tune_cmd(
+            interaction: discord.Interaction,
+            symbol: str | None = None,
+            timeframe: str | None = None,
+            objective: str = "sharpe_dd",
+            apply: bool = True,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=apply)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated_by = f"discord:{interaction.user.id}"
+            async with self.heavy_semaphore:
+                result = await asyncio.to_thread(
+                    self.params_service.tune_params,
+                    symbol,
+                    timeframe,
+                    objective=objective,
+                    apply=apply,
+                    updated_by=updated_by,
+                    lang=lang,
+                )
+            await interaction.followup.send(
+                embed=build_params_tune_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @params_group.command(
+            name="set",
+            description=_ls("bot.cmd.params.set.desc"),
+        )
+        @app_commands.describe(
+            symbol=_ls("bot.cmd.params.set.param.symbol"),
+            timeframe=_ls("bot.cmd.params.param.timeframe"),
+            entry_z=_ls("bot.cmd.quant.param.entry_z"),
+            exit_z=_ls("bot.cmd.quant.param.exit_z"),
+            kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
+            kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
+            kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+        )
+        @app_commands.choices(
+            timeframe=[
+                app_commands.Choice(name="1h", value="1h"),
+                app_commands.Choice(name="15m", value="15m"),
+                app_commands.Choice(name="1d", value="1d"),
+            ]
+        )
+        async def params_set_cmd(
+            interaction: discord.Interaction,
+            symbol: str,
+            timeframe: str | None = None,
+            entry_z: app_commands.Range[float, -10.0, 0.0] | None = None,
+            exit_z: app_commands.Range[float, -5.0, 10.0] | None = None,
+            kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
+            kalman_window: app_commands.Range[int, 5, 500] | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            profile = await asyncio.to_thread(
+                self.params_service.set_manual_params,
+                symbol,
+                timeframe,
+                entry_z=entry_z,
+                exit_z=exit_z,
+                kalman_q=kalman_q,
+                kalman_r=kalman_r,
+                kalman_window=kalman_window,
+                updated_by=f"discord:{interaction.user.id}",
+                lang=lang,
+            )
+            await interaction.followup.send(
+                embed=build_params_set_embed(profile, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @params_group.command(
+            name="reset",
+            description=_ls("bot.cmd.params.reset.desc"),
+        )
+        @app_commands.describe(
+            symbol=_ls("bot.cmd.params.param.symbol"),
+            timeframe=_ls("bot.cmd.params.param.timeframe"),
+        )
+        @app_commands.choices(
+            timeframe=[
+                app_commands.Choice(name="1h", value="1h"),
+                app_commands.Choice(name="15m", value="15m"),
+                app_commands.Choice(name="1d", value="1d"),
+            ]
+        )
+        async def params_reset_cmd(
+            interaction: discord.Interaction,
+            symbol: str | None = None,
+            timeframe: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            target_sym, tf, removed = await asyncio.to_thread(
+                self.params_service.reset_params,
+                symbol,
+                timeframe,
+                lang=lang,
+            )
+            await interaction.followup.send(
+                embed=build_params_reset_embed(target_sym, tf, removed, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        self.tree.add_command(params_group)
 
     def _register_autodelete_commands(self) -> None:
         autodelete_group = app_commands.Group(
