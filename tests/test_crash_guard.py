@@ -81,7 +81,9 @@ def test_stock_gap_down_and_cooldown_bars() -> None:
     opens[26:] = 96.0
     df = _make_ohlcv(closes, opens=opens)
 
-    out = CrashGuardEvaluator(CrashGuardConfig(shock_cooldown_bars=3)).transform_causal(df)
+    out = CrashGuardEvaluator(
+        CrashGuardConfig(shock_gap_down_pct=0.03, shock_cooldown_bars=3)
+    ).transform_causal(df)
     assert bool(out.iloc[24]["shock_cooldown_active"]) is False
     assert bool(out.iloc[25]["stock_shock"]) is True
     assert "gap_down" in str(out.iloc[25]["shock_reason"])

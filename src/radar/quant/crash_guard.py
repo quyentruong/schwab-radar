@@ -23,7 +23,7 @@ class CrashGuardConfig:
     atr_window: int = 14
     volume_window: int = 20
     shock_atr_mult: float = 2.5
-    shock_gap_down_pct: float = 0.03
+    shock_gap_down_pct: float = 0.07
     shock_volume_mult: float = 2.5
     volume_climax_atr_mult: float = 1.5
 

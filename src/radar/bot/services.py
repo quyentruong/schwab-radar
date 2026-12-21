@@ -172,7 +172,7 @@ class RadarSnapshot:
     live_quotes_used: bool = False
     live_quotes_at_utc: datetime | None = None
     bars_refreshed: bool = False
-    shock_gap_down_pct: float = 0.03
+    shock_gap_down_pct: float = 0.07
     hmm_crash_prob_threshold: float = 0.40
 
 
