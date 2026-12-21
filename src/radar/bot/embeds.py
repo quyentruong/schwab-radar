@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
@@ -31,6 +32,7 @@ from radar.bot.services import (
     MultiBacktestCommandResult,
     ParamsTuneCommandResult,
     RadarSnapshot,
+    RadarSymbolRow,
     SymbolParamsViewResult,
     WatchlistMutationResult,
     WatchlistRegimeResult,
@@ -181,6 +183,184 @@ def build_status_embed(
     return embed
 
 
+def _format_signed_pct(value: float | None) -> str:
+    """Format percentage without negative-zero artifacts (e.g. ``-0.00%`` -> ``+0.00%``)."""
+    if value is None or not math.isfinite(value):
+        return "-"
+    cleaned = 0.0 if abs(value) < 0.005 else value
+    return f"{cleaned:+.2f}%"
+
+
+def _radar_row_note(
+    row: RadarSymbolRow,
+    *,
+    reg_allows_long: bool,
+    snapshot: RadarSnapshot,
+    lang: str,
+) -> str:
+    """Map a radar row's gate status to a compact table label (<= 7 chars)."""
+    status = row.gate_status
+    if status == "BUY":
+        return t("bot.embed.radar.note_buy", lang=lang)
+    if status == "EXIT":
+        return t("bot.embed.radar.note_exit", lang=lang)
+    if status == "BLOCKED_HMM":
+        return t("bot.embed.radar.note_blocked_hmm", lang=lang)
+    if status == "BLOCKED_SHOCK":
+        if row.gate_reason == "live_gap_down":
+            return t("bot.embed.radar.note_blocked_gap", lang=lang)
+        return t("bot.embed.radar.note_blocked_shock", lang=lang)
+    if status == "BLOCKED_EARNINGS":
+        return t("bot.embed.radar.note_blocked_earnings", lang=lang)
+    if status == "BLOCKED_NEWS":
+        return t("bot.embed.radar.note_blocked_news", lang=lang)
+    if status == "COOLDOWN":
+        return t("bot.embed.radar.note_cooldown", lang=lang)
+
+    # Backward compatibility for manually constructed RadarSymbolRow fixtures.
+    if row.kalman_zscore is None:
+        return ""
+    entry_z = row.entry_zscore if row.entry_zscore is not None else snapshot.entry_zscore
+    exit_z = row.exit_zscore if row.exit_zscore is not None else snapshot.exit_zscore
+    if row.kalman_zscore <= entry_z:
+        return (
+            t("bot.embed.radar.note_buy", lang=lang)
+            if reg_allows_long
+            else t("bot.embed.radar.note_blocked_hmm", lang=lang)
+        )
+    if row.kalman_zscore >= exit_z:
+        return t("bot.embed.radar.note_exit", lang=lang)
+    return ""
+
+
+def _format_radar_signal_reason(
+    row: RadarSymbolRow,
+    *,
+    snapshot: RadarSnapshot,
+    regime_prob_crash_map: dict[str, float],
+    lang: str,
+) -> str | None:
+    """Build a human-readable explanation line for BUY / BLOCKED / COOLDOWN / EXIT rows."""
+    if row.status != "OK" or row.kalman_zscore is None:
+        return None
+    z_str = f"{row.kalman_zscore:+.2f}"
+    entry_z = row.entry_zscore if row.entry_zscore is not None else snapshot.entry_zscore
+    exit_z = row.exit_zscore if row.exit_zscore is not None else snapshot.exit_zscore
+    entry_str = f"{entry_z:+.2f}"
+    exit_str = f"{exit_z:+.2f}"
+    trend_str = f"{row.kalman_trend:.2f}" if row.kalman_trend is not None else "-"
+    rsym = row.regime_symbol or snapshot.regime.symbol
+    r_state = row.regime if row.regime is not None else snapshot.regime.regime
+
+    status = row.gate_status
+    if status == "BUY":
+        return t(
+            "bot.embed.radar.reason_buy_ready",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            trend=trend_str,
+            regime_symbol=rsym,
+            regime=r_state,
+        )
+    if status == "BLOCKED_HMM":
+        if row.gate_reason == "hmm_prob_crash":
+            prob_pct = regime_prob_crash_map.get(rsym, snapshot.regime.prob_crash) * 100.0
+            return t(
+                "bot.embed.radar.reason_hmm_prob",
+                lang=lang,
+                symbol=row.symbol,
+                z=z_str,
+                entry_z=entry_str,
+                regime_symbol=rsym,
+                prob=f"{prob_pct:.1f}",
+                threshold=f"{snapshot.hmm_crash_prob_threshold * 100.0:.0f}",
+            )
+        return t(
+            "bot.embed.radar.reason_hmm_crash",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            regime_symbol=rsym,
+        )
+    if status == "BLOCKED_SHOCK":
+        if row.gate_reason == "live_gap_down":
+            return t(
+                "bot.embed.radar.reason_live_gap_down",
+                lang=lang,
+                symbol=row.symbol,
+                z=z_str,
+                entry_z=entry_str,
+                chg=_format_signed_pct(row.daily_change_pct),
+                threshold=f"{snapshot.shock_gap_down_pct * 100.0:.1f}",
+            )
+        if row.gate_reason == "zscore_floor":
+            return t(
+                "bot.embed.radar.reason_zscore_floor",
+                lang=lang,
+                symbol=row.symbol,
+                z=z_str,
+                entry_z=entry_str,
+            )
+        return t(
+            "bot.embed.radar.reason_shock_cooldown",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            detail=row.gate_reason or "shock_cooldown",
+        )
+    if status == "BLOCKED_EARNINGS":
+        return t(
+            "bot.embed.radar.reason_earnings",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            detail=row.gate_detail or "earnings_blackout",
+        )
+    if status == "BLOCKED_NEWS":
+        headline = (row.gate_detail or "").strip()
+        if len(headline) > 100:
+            headline = headline[:97] + "..."
+        return t(
+            "bot.embed.radar.reason_bad_news",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            detail=headline or (row.gate_reason or "bad_news"),
+        )
+    if status == "COOLDOWN":
+        rem_sec = 0
+        if row.gate_detail:
+            try:
+                rem_sec = max(0, int(row.gate_detail))
+            except ValueError:
+                rem_sec = 0
+        rem_str = format_duration_compact(timedelta(seconds=rem_sec))
+        return t(
+            "bot.embed.radar.reason_cooldown",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            remaining=rem_str,
+        )
+    if status == "EXIT":
+        return t(
+            "bot.embed.radar.reason_exit",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            exit_z=exit_str,
+            trend=trend_str,
+        )
+    return None
+
+
 def build_radar_embed(
     snapshot: RadarSnapshot,
     *,
@@ -206,6 +386,17 @@ def build_radar_embed(
         if reg.allows_long
         else t("bot.embed.radar.long_blocked", lang=clean_lang)
     )
+    is_multi_regime = snapshot.regime_mode == "auto" and len(snapshot.regimes) > 1
+    long_line = (
+        t(
+            "bot.embed.radar.long_line_auto",
+            lang=clean_lang,
+            symbol=reg.symbol,
+            status=long_status,
+        )
+        if is_multi_regime
+        else t("bot.embed.radar.long_line", lang=clean_lang, status=long_status)
+    )
     embed.add_field(
         name=t("bot.embed.radar.field_tier1", lang=clean_lang, symbol=reg.symbol, bar_et=bar_et),
         value=(
@@ -218,12 +409,11 @@ def build_radar_embed(
                 crash=f"{reg.prob_crash * 100:.1f}",
             )
             + "\n"
-            + t("bot.embed.radar.long_line", lang=clean_lang, status=long_status)
+            + long_line
         ),
         inline=False,
     )
 
-    is_multi_regime = snapshot.regime_mode == "auto" and len(snapshot.regimes) > 1
     if is_multi_regime:
         sector_regimes = [r for r in snapshot.regimes if r.symbol != reg.symbol]
         if sector_regimes:
@@ -242,15 +432,16 @@ def build_radar_embed(
             )
 
     if is_multi_regime:
-        table_lines = [
-            t("bot.embed.radar.table_header_etf", lang=clean_lang),
-            "-" * 58,
-        ]
+        header = t("bot.embed.radar.table_header_etf", lang=clean_lang)
+        table_lines = [header, "-" * 48]
     else:
-        table_lines = [
-            t("bot.embed.radar.table_header", lang=clean_lang),
-            "-" * 52,
-        ]
+        header = t("bot.embed.radar.table_header", lang=clean_lang)
+        table_lines = [header, "-" * 42]
+
+    regime_prob_crash_map = {r.symbol: r.prob_crash for r in snapshot.regimes}
+    regime_prob_crash_map.setdefault(reg.symbol, reg.prob_crash)
+    reason_lines: list[str] = []
+
     for row in snapshot.rows:
         etf_col = (row.regime_symbol or reg.symbol)[:5]
         row_allows_long = (
@@ -266,44 +457,53 @@ def build_radar_embed(
         ):
             if is_multi_regime:
                 table_lines.append(
-                    f"{row.symbol:<6} {etf_col:<5} {'-':>9} {'-':>9} {'-':>7} {'-':>8}  {row.status}"
+                    f"{row.symbol:<6} {etf_col:<5} {'-':>7} {'-':>7} {'-':>6}  {row.status}"
                 )
             else:
                 table_lines.append(
-                    f"{row.symbol:<6} {'-':>9} {'-':>9} {'-':>7} {'-':>8}  {row.status}"
+                    f"{row.symbol:<6} {'-':>7} {'-':>7} {'-':>6}  {row.status}"
                 )
             continue
-        note = ""
-        row_entry_z = (
-            row.entry_zscore if row.entry_zscore is not None else snapshot.entry_zscore
+
+        note = _radar_row_note(
+            row,
+            reg_allows_long=row_allows_long,
+            snapshot=snapshot,
+            lang=clean_lang,
         )
-        row_exit_z = (
-            row.exit_zscore if row.exit_zscore is not None else snapshot.exit_zscore
-        )
-        if row.kalman_zscore <= row_entry_z:
-            note = (
-                t("bot.embed.radar.note_buy", lang=clean_lang)
-                if row_allows_long
-                else t("bot.embed.radar.note_blocked", lang=clean_lang)
-            )
-        elif row.kalman_zscore >= row_exit_z:
-            note = t("bot.embed.radar.note_exit", lang=clean_lang)
         sym_label = (
             f"{row.symbol}*"
             if row.param_source in {"auto_tuned", "manual"}
             else row.symbol
         )
-        dev_str = f"{row.deviation_pct:+.2f}%" if row.deviation_pct is not None else "-"
+        display_price = (
+            row.live_price if row.live_price is not None else row.close_price
+        )
+        display_pct = (
+            row.daily_change_pct
+            if row.daily_change_pct is not None
+            else row.deviation_pct
+        )
+        pct_str = _format_signed_pct(display_pct)
         if is_multi_regime:
             table_lines.append(
-                f"{sym_label:<6} {etf_col:<5} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
-                f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
+                f"{sym_label:<6} {etf_col:<5} {display_price:>7.2f} {pct_str:>7} "
+                f"{row.kalman_zscore:>+6.2f}  {note}"
             )
         else:
             table_lines.append(
-                f"{sym_label:<6} {row.close_price:>9.2f} {row.kalman_trend:>9.2f} "
-                f"{dev_str:>7} {row.kalman_zscore:>+8.2f}  {note}"
+                f"{sym_label:<6} {display_price:>7.2f} {pct_str:>7} "
+                f"{row.kalman_zscore:>+6.2f}  {note}"
             )
+
+        reason = _format_radar_signal_reason(
+            row,
+            snapshot=snapshot,
+            regime_prob_crash_map=regime_prob_crash_map,
+            lang=clean_lang,
+        )
+        if reason is not None:
+            reason_lines.append(reason)
 
     table_text = "\n".join(table_lines)
     if len(table_text) > 980:
@@ -318,7 +518,25 @@ def build_radar_embed(
         value=f"```text\n{table_text}\n```",
         inline=False,
     )
-    embed.set_footer(text=t("bot.embed.radar.footer", lang=clean_lang))
+
+    if reason_lines:
+        reasons_text = "\n".join(reason_lines)
+        if len(reasons_text) > 1000:
+            reasons_text = reasons_text[:995] + "\n..."
+        embed.add_field(
+            name=t("bot.embed.radar.field_signals", lang=clean_lang),
+            value=reasons_text,
+            inline=False,
+        )
+
+    footer_key = (
+        "bot.embed.radar.footer_live"
+        if snapshot.live_quotes_used
+        else "bot.embed.radar.footer_cache"
+    )
+    embed.set_footer(
+        text=t(footer_key, lang=clean_lang, bar_et=bar_et)
+    )
     return embed
 
 

@@ -374,6 +374,7 @@ class SchwabRadarBot(discord.Client):
             kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
             kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
             kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+            refresh=_ls("bot.cmd.radar.param.refresh"),
         )
         @app_commands.choices(
             timeframe=[
@@ -397,6 +398,7 @@ class SchwabRadarBot(discord.Client):
             kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_window: app_commands.Range[int, 5, 500] | None = None,
+            refresh: bool = False,
         ) -> None:
             if not await self._authorize(interaction):
                 return
@@ -422,6 +424,7 @@ class SchwabRadarBot(discord.Client):
                     symbols=symbols,
                     overrides=overrides,
                     lang=lang,
+                    refresh=refresh,
                 )
             await interaction.followup.send(
                 embed=build_radar_embed(snapshot, lang=lang), ephemeral=ephemeral

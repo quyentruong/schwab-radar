@@ -41,6 +41,7 @@ from radar.i18n import (
     normalize_language_mode,
     t,
 )
+from radar.quant import CrashGuardConfig
 from radar.scanner import (
     DEFAULT_COOLDOWN_PATH,
     DISCORD_COLOR_ALERT_RED,
@@ -163,6 +164,16 @@ class BotConfig:
     entry_zscore: float = -1.5
     exit_zscore: float = 1.0
     auto_fetch_missing_cache: bool = True
+    radar_live_quotes: bool = True
+    crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    earnings_blackout_enabled: bool = True
+    earnings_blackout_days_before: int = 2
+    earnings_blackout_days_after: int = 1
+    earnings_cache_path: Path | None = None
+    news_guard_enabled: bool = True
+    news_lookback_hours: float = 12.0
+    news_severity_threshold: int = 3
+    news_cache_path: Path | None = None
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_path: Path | None = None
     symbol_params_path: Path | None = None

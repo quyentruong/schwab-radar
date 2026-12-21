@@ -6,13 +6,14 @@ import asyncio
 import io
 import logging
 import math
+import os
 import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 import pandas as pd
 
@@ -37,10 +38,13 @@ from radar.bot.config import (
 from radar.data import (
     SUPPORTED_PROVIDERS,
     SUPPORTED_TIMEFRAMES,
+    TIMEZONE_ET,
     AuthenticationError,
     DataLoaderError,
+    EarningsCalendarStore,
     KalmanParamSet,
     MarketDataStore,
+    NewsRiskMonitor,
     RegimeMapping,
     RegimeMapStore,
     ResolvedSymbolParams,
@@ -54,9 +58,15 @@ from radar.data import (
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
 from radar.i18n import DEFAULT_LANGUAGE, get_regime_label, normalize_language, t
-from radar.quant import REGIME_COLORS, KalmanSignalGenerator
+from radar.quant import (
+    REGIME_COLORS,
+    CrashGuardEvaluator,
+    KalmanSignalGenerator,
+    evaluate_entry_guard,
+)
 from radar.scanner import (
     SUPPORTED_SCANNER_TIMEFRAMES,
+    AlertCooldownManager,
     RegimeSnapshot,
     evaluate_causal_regime,
     filter_closed_bars,
@@ -90,6 +100,38 @@ def _is_symbol_cached(store: MarketDataStore, symbol: str, timeframe: str) -> bo
     return df is not None and not df.empty
 
 
+def _coerce_finite_float(value: object) -> float | None:
+    """Return ``float(value)`` when finite and non-boolean, else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, str)):
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+@dataclass(frozen=True)
+class _RadarCandidate:
+    """Typed intermediate candidate row computed before batch news-risk evaluation."""
+
+    symbol: str
+    close_px: float
+    trend: float
+    zscore: float
+    bar_timestamp: pd.Timestamp
+    regime: RegimeSnapshot
+    kp: KalmanParamSet
+    source: str
+    live_price: float | None
+    daily_change_pct: float | None
+    quote_time_utc: pd.Timestamp | None
+    shock_active: bool
+    shock_reason: str
+
+
 @dataclass(frozen=True)
 class RadarSymbolRow:
     """Single symbol row in the causal ``/radar`` ranking."""
@@ -107,6 +149,12 @@ class RadarSymbolRow:
     entry_zscore: float | None = None
     exit_zscore: float | None = None
     param_source: str = "default"
+    live_price: float | None = None
+    daily_change_pct: float | None = None
+    quote_time_utc: pd.Timestamp | None = None
+    gate_status: str = "NONE"
+    gate_reason: str | None = None
+    gate_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,6 +169,11 @@ class RadarSnapshot:
     exit_zscore: float
     regimes: tuple[RegimeSnapshot, ...] = ()
     regime_mode: str = "fixed"
+    live_quotes_used: bool = False
+    live_quotes_at_utc: datetime | None = None
+    bars_refreshed: bool = False
+    shock_gap_down_pct: float = 0.03
+    hmm_crash_prob_threshold: float = 0.40
 
 
 @dataclass(frozen=True)
@@ -604,6 +657,9 @@ class QuantRadarService:
         config: BotConfig,
         *,
         loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
+        earnings_store: EarningsCalendarStore | None = None,
+        news_monitor: NewsRiskMonitor | None = None,
+        cooldown_manager: AlertCooldownManager | None = None,
     ) -> None:
         self.config = config
         self.store = MarketDataStore(
@@ -620,6 +676,39 @@ class QuantRadarService:
             config.data_dir / "symbol_params.json"
         )
         self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
+        self.crash_guard_evaluator = CrashGuardEvaluator(config.crash_guard)
+        self.cooldown_manager = cooldown_manager or AlertCooldownManager(
+            cooldown_hours=config.cooldown_hours,
+            state_path=config.cooldown_path,
+        )
+        if earnings_store is not None:
+            self.earnings_store: EarningsCalendarStore | None = earnings_store
+        elif config.earnings_blackout_enabled:
+            earnings_path = config.earnings_cache_path or (
+                config.data_dir / "earnings_calendar.json"
+            )
+            self.earnings_store = EarningsCalendarStore(state_path=earnings_path)
+        else:
+            self.earnings_store = None
+
+        if news_monitor is not None:
+            self.news_monitor: NewsRiskMonitor | None = news_monitor
+        elif config.news_guard_enabled:
+            news_path = config.news_cache_path or (config.data_dir / "news_cache.json")
+            alpaca_key = (os.getenv("ALPACA_API_KEY") or "").strip() or None
+            alpaca_sec = (os.getenv("ALPACA_API_SECRET") or "").strip() or None
+            if alpaca_key == "your_alpaca_api_key_here":
+                alpaca_key = None
+            if alpaca_sec == "your_alpaca_api_secret_here":
+                alpaca_sec = None
+            self.news_monitor = NewsRiskMonitor(
+                alpaca_api_key=alpaca_key,
+                alpaca_api_secret=alpaca_sec,
+                cache_path=news_path,
+            )
+        else:
+            self.news_monitor = None
+
         self._loader_factory = loader_factory or _default_loader_factory
         self._fetch_lock = threading.Lock()
 
@@ -798,6 +887,163 @@ class QuantRadarService:
             random_state=self.config.hmm_random_state,
         )
 
+    def _fetch_live_quotes(
+        self,
+        symbols: Sequence[str],
+        *,
+        loader: _HistoryDataLoader | None = None,
+    ) -> dict[str, tuple[float | None, float | None, pd.Timestamp | None]]:
+        """Fetch latest batch quotes cleanly; returns ``{}`` on error or unsupported loader."""
+        unique_symbols = tuple(
+            dict.fromkeys(sym.strip().upper() for sym in symbols if sym.strip())
+        )
+        if not unique_symbols:
+            return {}
+        owned_loader: _HistoryDataLoader | None = None
+        active_loader = loader
+        try:
+            if active_loader is None:
+                owned_loader = self._loader_factory(self.store)
+                active_loader = owned_loader
+            quote_fn = getattr(active_loader, "get_realtime_quotes", None)
+            if not callable(quote_fn):
+                return {}
+            quotes_df = quote_fn(unique_symbols)
+            if not isinstance(quotes_df, pd.DataFrame) or quotes_df.empty:
+                return {}
+            parsed: dict[str, tuple[float | None, float | None, pd.Timestamp | None]] = {}
+            for row_idx in range(len(quotes_df)):
+                row = quotes_df.iloc[row_idx]
+                sym = str(row.get("symbol", "")).strip().upper()
+                if not sym:
+                    continue
+                last_px = _coerce_finite_float(row.get("last_price"))
+                if last_px is None:
+                    last_px = _coerce_finite_float(row.get("mark"))
+                chg_pct = _coerce_finite_float(row.get("net_percent_change"))
+                raw_ts = row.get("quote_time")
+                q_ts: pd.Timestamp | None = None
+                if raw_ts is not None and not bool(pd.isna(raw_ts)):
+                    parsed_ts = pd.Timestamp(raw_ts)
+                    q_ts = (
+                        parsed_ts.tz_localize("UTC")
+                        if parsed_ts.tzinfo is None
+                        else parsed_ts.tz_convert("UTC")
+                    )
+                parsed[sym] = (last_px, chg_pct, q_ts)
+            return parsed
+        except Exception as exc:
+            logger.warning("Live quote fetch for /radar failed; using cache-only: %s", exc)
+            return {}
+        finally:
+            if owned_loader is not None:
+                close_fn = getattr(owned_loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+    def _compute_shock_flags(
+        self,
+        sym_df: pd.DataFrame,
+        regime_df: pd.DataFrame | None,
+    ) -> tuple[bool, str]:
+        """Compute latest causal OHLCV shock cooldown status matching SignalScanner."""
+        try:
+            cg_out = self.crash_guard_evaluator.transform_causal(sym_df, regime_df)
+            if cg_out.empty:
+                return False, ""
+            last = cg_out.iloc[-1]
+            active = bool(last["shock_cooldown_active"])
+            reason = str(last["shock_reason"] or "")
+            return active, reason
+        except Exception as exc:
+            logger.warning("CrashGuard evaluation failed in /radar: %s", exc)
+            return False, ""
+
+    def _evaluate_radar_row_gate(
+        self,
+        *,
+        symbol: str,
+        regime: RegimeSnapshot,
+        zscore: float,
+        entry_zscore: float,
+        exit_zscore: float,
+        shock_cooldown_active: bool,
+        shock_reason: str,
+        daily_change_pct: float | None,
+        ref_utc: datetime,
+        allow_network: bool,
+        news_assessments: dict[str, Any],
+        default_regime_symbol: str,
+    ) -> tuple[str, str | None, str | None]:
+        """Mirror SignalScanner's entry/exit guard chain for a single /radar row."""
+        if zscore <= entry_zscore:
+            allowed, block_reason = evaluate_entry_guard(
+                config=self.config.crash_guard,
+                regime=regime.regime,
+                prob_crash=regime.prob_crash,
+                zscore=zscore,
+                shock_cooldown_active=shock_cooldown_active,
+                shock_reason=shock_reason,
+                live_daily_change_pct=daily_change_pct,
+            )
+            if not allowed:
+                is_hmm = block_reason in {"hmm_crash", "hmm_prob_crash"}
+                return (
+                    "BLOCKED_HMM" if is_hmm else "BLOCKED_SHOCK",
+                    block_reason,
+                    None,
+                )
+
+            if self.earnings_store is not None:
+                try:
+                    ref_date = ref_utc.astimezone(TIMEZONE_ET).date()
+                    e_status = self.earnings_store.check_blackout(
+                        symbol,
+                        ref_date,
+                        days_before=self.config.earnings_blackout_days_before,
+                        days_after=self.config.earnings_blackout_days_after,
+                        allow_network=allow_network,
+                    )
+                    if e_status.is_blocked:
+                        return ("BLOCKED_EARNINGS", "earnings_blackout", e_status.reason)
+                except Exception as exc:
+                    logger.warning("Earnings check failed for %s in /radar: %s", symbol, exc)
+
+            sym_news = news_assessments.get(symbol)
+            macro_news = (
+                news_assessments.get(default_regime_symbol)
+                if default_regime_symbol != symbol
+                else None
+            )
+            active_bad_news = (
+                sym_news
+                if sym_news is not None and sym_news.is_high_risk
+                else (
+                    macro_news
+                    if macro_news is not None and macro_news.is_high_risk
+                    else None
+                )
+            )
+            if active_bad_news is not None:
+                return (
+                    "BLOCKED_NEWS",
+                    f"bad_news:{active_bad_news.symbol}",
+                    str(active_bad_news.top_headline or ""),
+                )
+
+            remaining = self.cooldown_manager.remaining_cooldown(
+                symbol, "BUY", now_utc=ref_utc
+            )
+            if remaining.total_seconds() > 0:
+                return ("COOLDOWN", "cooldown", str(int(remaining.total_seconds())))
+
+            return ("BUY", None, None)
+
+        if zscore >= exit_zscore:
+            return ("EXIT", None, None)
+
+        return ("NONE", None, None)
+
     def build_radar_snapshot(
         self,
         timeframe: str | None = None,
@@ -806,8 +1052,10 @@ class QuantRadarService:
         symbols: str | None = None,
         overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
+        refresh: bool = False,
+        include_live_quotes: bool | None = None,
     ) -> RadarSnapshot:
-        """Compute causal Tier 1 regime and rank watchlist symbols by Kalman Z-score."""
+        """Compute causal Tier 1 regime, live quotes, and full scanner guard parity for ``/radar``."""
         clean_lang = normalize_language(lang)
         tf = (timeframe or self.config.timeframe).strip().lower()
         if tf not in SUPPORTED_TIMEFRAMES:
@@ -859,9 +1107,79 @@ class QuantRadarService:
             (params.regime_symbol, *symbol_regime_map.values())
         )
         ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        fetch_errors = self._ensure_cached_symbols(
-            [*unique_regime_symbols, *active_watchlist], tf
+        all_needed_symbols = [*unique_regime_symbols, *active_watchlist]
+        use_live_quotes = (
+            self.config.radar_live_quotes
+            if include_live_quotes is None
+            else include_live_quotes
         )
+        fetch_errors: dict[str, str] = {}
+        live_quotes: dict[str, tuple[float | None, float | None, pd.Timestamp | None]] = {}
+
+        needs_history_fetch = refresh or (
+            self.config.auto_fetch_missing_cache
+            and any(
+                not _is_symbol_cached(self.store, sym, tf)
+                for sym in dict.fromkeys(all_needed_symbols)
+            )
+        )
+        shared_loader: _HistoryDataLoader | None = None
+        try:
+            if needs_history_fetch or use_live_quotes:
+                try:
+                    shared_loader = self._loader_factory(self.store)
+                except (DataLoaderError, ValueError, OSError) as exc:
+                    logger.warning(
+                        "Unable to initialize data loader for /radar [%s]: %s",
+                        tf,
+                        exc,
+                    )
+                    if needs_history_fetch:
+                        for sym in dict.fromkeys(all_needed_symbols):
+                            if refresh or not _is_symbol_cached(self.store, sym, tf):
+                                fetch_errors[sym] = str(exc)
+
+            if shared_loader is not None and needs_history_fetch:
+                with self._fetch_lock:
+                    target_syms = tuple(
+                        dict.fromkeys(
+                            sym
+                            for sym in all_needed_symbols
+                            if refresh or not _is_symbol_cached(self.store, sym, tf)
+                        )
+                    )
+                    for idx, sym in enumerate(target_syms):
+                        try:
+                            shared_loader.update_symbol_history(sym, timeframe=tf)
+                        except AuthenticationError as exc:
+                            logger.warning(
+                                "Cache sync aborted due to auth error on %s [%s]: %s",
+                                sym,
+                                tf,
+                                exc,
+                            )
+                            for remaining in target_syms[idx:]:
+                                fetch_errors[remaining] = str(exc)
+                            break
+                        except (DataLoaderError, ValueError, OSError) as exc:
+                            logger.warning(
+                                "Auto-fetch failed for %s [%s]: %s", sym, tf, exc
+                            )
+                            fetch_errors[sym] = str(exc)
+
+            if shared_loader is not None and use_live_quotes:
+                live_quotes = self._fetch_live_quotes(
+                    active_watchlist, loader=shared_loader
+                )
+        finally:
+            if shared_loader is not None:
+                close_fn = getattr(shared_loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        live_quotes_used = bool(live_quotes)
+        live_quotes_at_utc = ref_utc if live_quotes_used else None
+
         default_df = self._load_closed_series(params.regime_symbol, tf, ref_utc)
         if default_df is None or default_df.empty:
             raise self._missing_cache_error(
@@ -869,10 +1187,12 @@ class QuantRadarService:
             )
 
         regime_snapshots: dict[str, RegimeSnapshot] = {}
+        regime_frames: dict[str, pd.DataFrame] = {}
         default_regime, _ = self._evaluate_regime_with_series(
             default_df, params, regime_symbol=params.regime_symbol
         )
         regime_snapshots[params.regime_symbol] = default_regime
+        regime_frames[params.regime_symbol] = default_df
 
         for rsym in unique_regime_symbols:
             if rsym == params.regime_symbol:
@@ -900,17 +1220,22 @@ class QuantRadarService:
                 )
                 continue
             regime_snapshots[rsym] = r_snap
+            regime_frames[rsym] = r_df
 
-        ok_rows: list[RadarSymbolRow] = []
+        prelim_rows: list[_RadarCandidate] = []
         issue_rows: list[RadarSymbolRow] = []
+        news_candidates: list[str] = []
+
         for sym in active_watchlist:
             mapped_rsym = symbol_regime_map.get(sym, params.regime_symbol)
             sym_regime = regime_snapshots.get(mapped_rsym, default_regime)
+            sym_regime_df = regime_frames.get(sym_regime.symbol, default_df)
             resolved_k = self._resolve_effective_symbol_kalman(
                 sym, tf, params, overrides
             )
             kp = resolved_k.params
             sym_min_bars = max(10, kp.kalman_zscore_window)
+            q_live_px, q_chg_pct, q_ts = live_quotes.get(sym, (None, None, None))
             sym_df = self._load_closed_series(sym, tf, ref_utc)
             if sym_df is None or sym_df.empty:
                 issue_rows.append(
@@ -923,6 +1248,9 @@ class QuantRadarService:
                         entry_zscore=kp.entry_zscore,
                         exit_zscore=kp.exit_zscore,
                         param_source=resolved_k.source,
+                        live_price=q_live_px,
+                        daily_change_pct=q_chg_pct,
+                        quote_time_utc=q_ts,
                     )
                 )
                 continue
@@ -937,6 +1265,9 @@ class QuantRadarService:
                         entry_zscore=kp.entry_zscore,
                         exit_zscore=kp.exit_zscore,
                         param_source=resolved_k.source,
+                        live_price=q_live_px,
+                        daily_change_pct=q_chg_pct,
+                        quote_time_utc=q_ts,
                     )
                 )
                 continue
@@ -959,6 +1290,9 @@ class QuantRadarService:
                         entry_zscore=kp.entry_zscore,
                         exit_zscore=kp.exit_zscore,
                         param_source=resolved_k.source,
+                        live_price=q_live_px,
+                        daily_change_pct=q_chg_pct,
+                        quote_time_utc=q_ts,
                     )
                 )
                 continue
@@ -983,25 +1317,101 @@ class QuantRadarService:
                         entry_zscore=kp.entry_zscore,
                         exit_zscore=kp.exit_zscore,
                         param_source=resolved_k.source,
+                        live_price=q_live_px,
+                        daily_change_pct=q_chg_pct,
+                        quote_time_utc=q_ts,
                     )
                 )
                 continue
 
+            shock_active, shock_reason = self._compute_shock_flags(
+                sym_df, sym_regime_df
+            )
+            if zscore <= kp.entry_zscore:
+                prelim_allowed, _ = evaluate_entry_guard(
+                    config=self.config.crash_guard,
+                    regime=sym_regime.regime,
+                    prob_crash=sym_regime.prob_crash,
+                    zscore=zscore,
+                    shock_cooldown_active=shock_active,
+                    shock_reason=shock_reason,
+                    live_daily_change_pct=q_chg_pct,
+                )
+                if prelim_allowed:
+                    news_candidates.append(sym)
+
+            prelim_rows.append(
+                _RadarCandidate(
+                    symbol=sym,
+                    close_px=close_px,
+                    trend=trend,
+                    zscore=zscore,
+                    bar_timestamp=sym_df.index[-1],
+                    regime=sym_regime,
+                    kp=kp,
+                    source=resolved_k.source,
+                    live_price=q_live_px,
+                    daily_change_pct=q_chg_pct,
+                    quote_time_utc=q_ts,
+                    shock_active=shock_active,
+                    shock_reason=shock_reason,
+                )
+            )
+
+        news_assessments: dict[str, Any] = {}
+        if use_live_quotes and self.news_monitor is not None and news_candidates:
+            news_query_symbols = list(
+                dict.fromkeys([*news_candidates, params.regime_symbol])
+            )
+            try:
+                news_assessments = self.news_monitor.assess_symbols(
+                    news_query_symbols,
+                    now_utc=ref_utc,
+                    lookback_hours=self.config.news_lookback_hours,
+                    severity_threshold=self.config.news_severity_threshold,
+                )
+            except Exception as exc:
+                logger.warning("News risk check failed in /radar: %s", exc)
+
+        ok_rows: list[RadarSymbolRow] = []
+        for item in prelim_rows:
+            sym_regime = item.regime
+            kp = item.kp
+            gate_status, gate_reason, gate_detail = self._evaluate_radar_row_gate(
+                symbol=item.symbol,
+                regime=sym_regime,
+                zscore=item.zscore,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                shock_cooldown_active=item.shock_active,
+                shock_reason=item.shock_reason,
+                daily_change_pct=item.daily_change_pct,
+                ref_utc=ref_utc,
+                allow_network=use_live_quotes,
+                news_assessments=news_assessments,
+                default_regime_symbol=params.regime_symbol,
+            )
             ok_rows.append(
                 RadarSymbolRow(
-                    symbol=sym,
+                    symbol=item.symbol,
                     status="OK",
-                    close_price=close_px,
-                    kalman_trend=trend,
-                    kalman_zscore=zscore,
-                    deviation_pct=(close_px / trend - 1.0) * 100.0,
-                    bar_timestamp=sym_df.index[-1],
+                    close_price=item.close_px,
+                    kalman_trend=item.trend,
+                    kalman_zscore=item.zscore,
+                    deviation_pct=(item.close_px / item.trend - 1.0) * 100.0,
+                    bar_timestamp=item.bar_timestamp,
                     regime_symbol=sym_regime.symbol,
                     regime=sym_regime.regime,
                     regime_allows_long=sym_regime.allows_long,
                     entry_zscore=kp.entry_zscore,
                     exit_zscore=kp.exit_zscore,
-                    param_source=resolved_k.source,
+                    param_source=item.source,
+                    live_price=item.live_price,
+                    daily_change_pct=item.daily_change_pct,
+                    quote_time_utc=item.quote_time_utc,
+                    gate_status=gate_status,
+                    gate_reason=gate_reason,
+                    gate_detail=gate_detail,
                 )
             )
 
@@ -1024,6 +1434,11 @@ class QuantRadarService:
             exit_zscore=params.exit_zscore,
             regimes=ordered_regimes,
             regime_mode=effective_mode,
+            live_quotes_used=live_quotes_used,
+            live_quotes_at_utc=live_quotes_at_utc,
+            bars_refreshed=refresh,
+            shock_gap_down_pct=self.config.crash_guard.shock_gap_down_pct,
+            hmm_crash_prob_threshold=self.config.crash_guard.hmm_crash_prob_threshold,
         )
 
     def render_symbol_chart(

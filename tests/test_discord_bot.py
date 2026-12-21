@@ -271,6 +271,7 @@ def test_quant_radar_chart_and_backtest(tmp_path: Path) -> None:
         log_dir=tmp_path,
         cooldown_path=tmp_path / "alert_cooldowns.json",
         auto_fetch_missing_cache=False,
+        radar_live_quotes=False,
     )
     svc = db.QuantRadarService(cfg)
 
@@ -703,6 +704,7 @@ def test_watchlist_service_validation_auth_failfast_and_radar_reload(tmp_path: P
         cooldown_path=tmp_path / "alert_cooldowns.json",
         watchlist_path=wl_path,
         auto_fetch_missing_cache=False,
+        radar_live_quotes=False,
     )
 
     fetched: list[str] = []
@@ -1310,6 +1312,7 @@ def test_quant_services_accept_cli_parity_overrides(tmp_path: Path) -> None:
         cooldown_path=tmp_path / "alert_cooldowns.json",
         watchlist_path=tmp_path / "watchlist.json",
         auto_fetch_missing_cache=False,
+        radar_live_quotes=False,
     )
     svc = db.QuantRadarService(config=cfg)
     overrides = db.QuantOverrides(
@@ -1599,6 +1602,7 @@ def test_quant_auto_regime_radar_chart_backtest_and_watchlist_override(
         watchlist_path=tmp_path / "watchlist.json",
         regime_map_path=tmp_path / "regime_map.json",
         auto_fetch_missing_cache=False,
+        radar_live_quotes=False,
     )
     quant_svc = db.QuantRadarService(cfg)
     wl_svc = db.WatchlistService(cfg)
@@ -2475,6 +2479,328 @@ def test_tune_watchlist_exclude_open_bars_drops_in_progress_1h_bar(
     assert not fail_all and not fail_closed
     assert res_all[0].total_bars == n
     assert res_closed[0].total_bars == n - 1
+
+
+def test_radar_live_quotes_guard_parity_and_embed_formatting(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    frames = _build_synthetic_frames()
+    store.save("XLK", "1d", frames["SPY"])
+
+    class _FakeQuoteLoader:
+        def __init__(self) -> None:
+            self.refreshed: list[str] = []
+            self.raise_on_quotes = False
+
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            self.refreshed.append(symbol)
+            return frames.get(symbol, frames["SPY"])
+
+        def get_realtime_quotes(self, symbols: list[str] | tuple[str, ...]) -> pd.DataFrame:
+            if self.raise_on_quotes:
+                raise dl.NetworkConnectionError("simulated timeout")
+            return pd.DataFrame(
+                [
+                    {
+                        "symbol": "NVDA",
+                        "last_price": 137.53,
+                        "net_percent_change": -3.41,
+                        "quote_time": pd.Timestamp("2026-12-21T16:30:00Z"),
+                    },
+                    {
+                        "symbol": "AAPL",
+                        "last_price": 215.10,
+                        "net_percent_change": -0.001,
+                        "quote_time": pd.Timestamp("2026-12-21T16:30:00Z"),
+                    },
+                ]
+            )
+
+    fake_loader = _FakeQuoteLoader()
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        regime_mode="auto",
+        regime_symbol="SPY",
+        watchlist=("NVDA", "AAPL"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        auto_fetch_missing_cache=False,
+        radar_live_quotes=True,
+        earnings_blackout_enabled=False,
+        news_guard_enabled=False,
+    )
+    svc = db.QuantRadarService(cfg, loader_factory=lambda _store: fake_loader)
+
+    # Test real CrashGuard parity: synthetic NVDA ends with sharp dip -> shock_cooldown
+    snap_shock = svc.build_radar_snapshot(timeframe="1d", lang="vi")
+    assert snap_shock.live_quotes_used is True
+    by_sym_shock = {r.symbol: r for r in snap_shock.rows}
+    assert by_sym_shock["NVDA"].gate_status == "BLOCKED_SHOCK"
+    assert (by_sym_shock["NVDA"].gate_reason or "").startswith("shock_cooldown")
+
+    # Isolate live_gap_down (-3.41% <= -3.0%): set final bar's open=prev_close so OHLCV gap_down is false
+    nvda_gap_df = frames["NVDA"].copy()
+    prev_c = float(nvda_gap_df["close"].iloc[-2])
+    open_vals = nvda_gap_df["open"].to_numpy(copy=True)
+    open_vals[-1] = prev_c
+    nvda_gap_df["open"] = open_vals
+    store.save("NVDA", "1d", nvda_gap_df)
+
+    from radar.quant import CrashGuardConfig
+
+    cfg_gap = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        regime_mode="auto",
+        regime_symbol="SPY",
+        watchlist=("NVDA", "AAPL"),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        regime_map_path=tmp_path / "regime_map.json",
+        auto_fetch_missing_cache=False,
+        radar_live_quotes=True,
+        crash_guard=CrashGuardConfig(
+            shock_atr_mult=99.0,
+            shock_volume_mult=99.0,
+            market_shock_1bar_pct=0.99,
+            market_shock_3bar_pct=0.99,
+            shock_cooldown_bars=0,
+            shock_gap_down_pct=0.03,
+        ),
+        earnings_blackout_enabled=False,
+        news_guard_enabled=False,
+    )
+    svc_gap = db.QuantRadarService(cfg_gap, loader_factory=lambda _store: fake_loader)
+
+    snap = svc_gap.build_radar_snapshot(timeframe="1d", lang="vi")
+    assert snap.live_quotes_used is True
+    by_sym = {r.symbol: r for r in snap.rows}
+    nvda = by_sym["NVDA"]
+    assert nvda.live_price == 137.53
+    assert nvda.daily_change_pct == -3.41
+    # NVDA ended with sharp dip -> Z <= -1.5, blocked by live_gap_down (-3.41% <= -3.0%)
+    assert nvda.gate_status == "BLOCKED_SHOCK"
+    assert nvda.gate_reason == "live_gap_down"
+
+    embed_vi = db.build_radar_embed(snap, lang="vi")
+    field_values = [f.value or "" for f in embed_vi.fields]
+    table_field = next(v for v in field_values if v.startswith("```text"))
+    code_body = table_field.removeprefix("```text\n").removesuffix("\n```")
+    for line in code_body.splitlines():
+        assert len(line) <= 58, f"Table line too wide ({len(line)} chars): {line!r}"
+    assert "BLK:GAP" in code_body
+    assert "-0.00%" not in code_body
+    assert any("Shock Guard" in v and "-3.41%" in v for v in field_values)
+    assert "Live" in (embed_vi.footer.text or "")
+
+    # English parity check
+    embed_en = db.build_radar_embed(snap, lang="en")
+    en_values = [f.value or "" for f in embed_en.fields]
+    assert any("Shock Guard" in v and "-3.41%" in v for v in en_values)
+
+    # Refresh=True triggers incremental update for watchlist + regime ETFs
+    snap_refresh = svc.build_radar_snapshot(timeframe="1d", refresh=True)
+    assert snap_refresh.bars_refreshed is True
+    assert set(["SPY", "XLK", "NVDA", "AAPL"]).issubset(set(fake_loader.refreshed))
+
+    # Graceful fallback on live quote error
+    fake_loader.raise_on_quotes = True
+    snap_offline = svc.build_radar_snapshot(timeframe="1d")
+    assert snap_offline.live_quotes_used is False
+    offline_embed = db.build_radar_embed(snap_offline, lang="vi")
+    assert "Cache" in (offline_embed.footer.text or "")
+
+
+def test_radar_gate_earnings_news_cooldown_and_buy_ready(tmp_path: Path) -> None:
+    _seed_synthetic_cache(tmp_path, timeframe="1d")
+    frames = _build_synthetic_frames()
+
+    class _NoQuoteLoader:
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            return frames["SPY"]
+
+        def get_realtime_quotes(self, symbols: list[str] | tuple[str, ...]) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {"symbol": "NVDA", "last_price": 140.0, "net_percent_change": -0.5},
+                ]
+            )
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        timeframe="1d",
+        regime_mode="fixed",
+        regime_symbol="SPY",
+        watchlist=("NVDA",),
+        data_dir=tmp_path,
+        log_dir=tmp_path,
+        cooldown_path=tmp_path / "alert_cooldowns.json",
+        auto_fetch_missing_cache=False,
+        radar_live_quotes=True,
+        earnings_blackout_enabled=False,
+        news_guard_enabled=False,
+    )
+    cooldown = ss.AlertCooldownManager(
+        cooldown_hours=4.0,
+        state_path=tmp_path / "alert_cooldowns.json",
+    )
+    ref_utc = datetime(2026, 12, 21, 16, 30, tzinfo=timezone.utc)
+    cooldown.record_alert("NVDA", "BUY", now_utc=ref_utc - timedelta(minutes=30))
+
+    svc = db.QuantRadarService(
+        cfg,
+        loader_factory=lambda _store: _NoQuoteLoader(),
+        cooldown_manager=cooldown,
+    )
+    snap_cd = svc.build_radar_snapshot(timeframe="1d", now_utc=ref_utc)
+    nvda_cd = snap_cd.rows[0]
+    assert nvda_cd.gate_status in {"COOLDOWN", "BLOCKED_HMM", "BLOCKED_SHOCK"}
+
+    # Directly verify embed reason rendering for every gate status
+    sample_rows = (
+        db.RadarSymbolRow(
+            symbol="AAA",
+            status="OK",
+            close_price=100.0,
+            kalman_trend=102.0,
+            kalman_zscore=-1.70,
+            regime_symbol="XLK",
+            regime=1,
+            gate_status="BUY",
+        ),
+        db.RadarSymbolRow(
+            symbol="BBB",
+            status="OK",
+            close_price=100.0,
+            kalman_trend=102.0,
+            kalman_zscore=-1.80,
+            regime_symbol="SPY",
+            regime=2,
+            gate_status="BLOCKED_HMM",
+            gate_reason="hmm_crash",
+        ),
+        db.RadarSymbolRow(
+            symbol="CCC",
+            status="OK",
+            close_price=100.0,
+            kalman_trend=102.0,
+            kalman_zscore=-1.90,
+            regime_symbol="XLK",
+            regime=1,
+            gate_status="BLOCKED_EARNINGS",
+            gate_reason="earnings_blackout",
+            gate_detail="earnings_in_1d (2026-12-22)",
+        ),
+        db.RadarSymbolRow(
+            symbol="DDD",
+            status="OK",
+            close_price=100.0,
+            kalman_trend=102.0,
+            kalman_zscore=-1.60,
+            regime_symbol="XLK",
+            regime=1,
+            gate_status="BLOCKED_NEWS",
+            gate_reason="bad_news:DDD",
+            gate_detail="SEC investigation opened",
+        ),
+        db.RadarSymbolRow(
+            symbol="EEE",
+            status="OK",
+            close_price=100.0,
+            kalman_trend=102.0,
+            kalman_zscore=-1.55,
+            regime_symbol="XLK",
+            regime=1,
+            gate_status="COOLDOWN",
+            gate_reason="cooldown",
+            gate_detail="3600",
+        ),
+    )
+    fake_regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=pd.Timestamp("2026-12-21T15:30:00Z"),
+        regime=2,
+        label="State 2",
+        prob_calm=0.0,
+        prob_noisy=0.0,
+        prob_crash=1.0,
+    )
+    custom_snap = db.RadarSnapshot(
+        timeframe="1h",
+        generated_at_utc=ref_utc,
+        regime=fake_regime,
+        rows=sample_rows,
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        regimes=(fake_regime,),
+        regime_mode="auto",
+        live_quotes_used=True,
+    )
+    embed = db.build_radar_embed(custom_snap, lang="vi")
+    joined = "\n".join(f.value or "" for f in embed.fields)
+    for token in ("BUY", "BLK:HMM", "BLK:ERN", "BLK:NWS", "COOLDWN"):
+        assert token in joined
+    assert "SEC investigation opened" in joined
+    assert "earnings_in_1d" in joined
+    assert "1h" in joined
+
+    # Verify macro bad news parity (SPY headline blocks individual BUY candidate)
+    macro_news = {
+        "SPY": dl.NewsRiskAssessment(
+            symbol="SPY",
+            score=5,
+            is_high_risk=True,
+            is_critical=True,
+            top_headline="Emergency Fed rate hike shock",
+            matched_keywords=("fed", "shock"),
+            article_count=1,
+            published_at_utc=ref_utc,
+            source="mock",
+        )
+    }
+    macro_gate = svc._evaluate_radar_row_gate(
+        symbol="NVDA",
+        regime=ss.RegimeSnapshot(
+            symbol="XLK",
+            bar_timestamp=pd.Timestamp("2026-12-21T15:30:00Z"),
+            regime=1,
+            label="State 1",
+            prob_calm=0.0,
+            prob_noisy=0.99,
+            prob_crash=0.01,
+        ),
+        zscore=-1.75,
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        shock_cooldown_active=False,
+        shock_reason="",
+        daily_change_pct=-0.5,
+        ref_utc=ref_utc,
+        allow_network=False,
+        news_assessments=macro_news,
+        default_regime_symbol="SPY",
+    )
+    assert macro_gate == ("BLOCKED_NEWS", "bad_news:SPY", "Emergency Fed rate hike shock")
+
 
 
 
