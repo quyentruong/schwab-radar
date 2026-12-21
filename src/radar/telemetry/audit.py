@@ -83,6 +83,9 @@ class SymbolEvaluationRecord:
     event_type: str = "symbol_evaluation"
     schema_version: int = AUDIT_SCHEMA_VERSION
     param_source: str = "default"
+    guard_reason: str | None = None
+    bad_news_headline: str | None = None
+    earnings_date: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize record into a JSON-safe dictionary with UTC ISO timestamps."""

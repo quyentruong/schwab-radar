@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import signal
 import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
@@ -17,9 +18,13 @@ from radar.data import (
     TIMEZONE_ET,
     AuthenticationError,
     DataLoaderError,
+    EarningsBlackoutStatus,
+    EarningsCalendarStore,
     KalmanParamSet,
     MarketSession,
     NetworkConnectionError,
+    NewsRiskAssessment,
+    NewsRiskMonitor,
     RegimeMapStore,
     ResolvedSymbolParams,
     SymbolParamsStore,
@@ -35,8 +40,11 @@ from radar.i18n import (
 )
 from radar.quant import (
     REGIME_LABELS,
+    CrashGuardEvaluator,
     HMMRegimeFilter,
     KalmanSignalGenerator,
+    evaluate_crash_exit,
+    evaluate_entry_guard,
     resolve_hmm_min_train_bars,
 )
 from radar.scanner.cooldown import AlertCooldownManager
@@ -62,7 +70,10 @@ from radar.scanner.schedule import (
 )
 from radar.telemetry import (
     AUTO_INFO_WATCHLIST_THRESHOLD,
+    DECISION_BLOCKED_BAD_NEWS,
+    DECISION_BLOCKED_EARNINGS_BLACKOUT,
     DECISION_BLOCKED_HMM_CRASH,
+    DECISION_BLOCKED_SHOCK_GUARD,
     DECISION_BUY_DRY_RUN,
     DECISION_BUY_SENT,
     DECISION_DELIVERY_FAILED,
@@ -150,6 +161,8 @@ class SignalScanner:
         notifier: DiscordNotifier,
         cooldown_manager: AlertCooldownManager | None = None,
         paper_trader: AlpacaPaperTrader | None = None,
+        earnings_store: EarningsCalendarStore | None = None,
+        news_monitor: NewsRiskMonitor | None = None,
     ) -> None:
         if config.timeframe not in SUPPORTED_SCANNER_TIMEFRAMES:
             raise ValueError(
@@ -160,6 +173,33 @@ class SignalScanner:
         self.loader = loader
         self.notifier = notifier
         self.paper_trader = paper_trader
+        self.crash_guard_evaluator = CrashGuardEvaluator(config.crash_guard)
+        self.earnings_store: EarningsCalendarStore | None = (
+            earnings_store
+            if earnings_store is not None
+            else (
+                EarningsCalendarStore(state_path=config.earnings_cache_path)
+                if config.earnings_blackout_enabled
+                and config.earnings_cache_path is not None
+                else None
+            )
+        )
+        if news_monitor is not None:
+            self.news_monitor: NewsRiskMonitor | None = news_monitor
+        elif config.news_guard_enabled and config.news_cache_path is not None:
+            alpaca_key = (os.getenv("ALPACA_API_KEY") or "").strip() or None
+            alpaca_sec = (os.getenv("ALPACA_API_SECRET") or "").strip() or None
+            if alpaca_key == "your_alpaca_api_key_here":
+                alpaca_key = None
+            if alpaca_sec == "your_alpaca_api_secret_here":
+                alpaca_sec = None
+            self.news_monitor = NewsRiskMonitor(
+                alpaca_api_key=alpaca_key,
+                alpaca_api_secret=alpaca_sec,
+                cache_path=config.news_cache_path,
+            )
+        else:
+            self.news_monitor = None
         self.cooldown_manager = cooldown_manager or AlertCooldownManager(
             cooldown_hours=config.cooldown_hours,
             state_path=config.cooldown_state_path,
@@ -331,6 +371,10 @@ class SignalScanner:
         ref_utc: datetime | None = None,
         has_open_paper_position: bool = False,
         regime_stale: bool = False,
+        regime_df: pd.DataFrame | None = None,
+        earnings_status: EarningsBlackoutStatus | None = None,
+        news_assessment: NewsRiskAssessment | None = None,
+        macro_news_assessment: NewsRiskAssessment | None = None,
     ) -> _SymbolEvalDetail:
         """Compute Tier 2 Kalman metrics, bar freshness, and decision for ``symbol``."""
         resolved_k = self._resolve_symbol_kalman_params(symbol)
@@ -421,7 +465,194 @@ class SignalScanner:
                 param_source=resolved_k.source,
             )
 
-        if zscore <= kp.entry_zscore and regime.allows_long:
+        stock_shock = False
+        market_shock = False
+        shock_cooldown_active = False
+        shock_reason = ""
+        if self.config.crash_guard.enabled:
+            guard_df = self.crash_guard_evaluator.transform_causal(
+                target_df=symbol_df,
+                regime_df=regime_df,
+            )
+            if not guard_df.empty:
+                last_g = guard_df.iloc[-1]
+                stock_shock = bool(last_g["stock_shock"])
+                market_shock = bool(last_g["market_shock"])
+                shock_cooldown_active = bool(last_g["shock_cooldown_active"])
+                shock_reason = str(last_g["shock_reason"] or "")
+
+        earnings_date_str = (
+            earnings_status.earnings_date.isoformat()
+            if earnings_status is not None and earnings_status.earnings_date is not None
+            else None
+        )
+        bad_news_headline = (
+            news_assessment.top_headline
+            if news_assessment is not None and news_assessment.is_high_risk
+            else (
+                macro_news_assessment.top_headline
+                if macro_news_assessment is not None
+                and macro_news_assessment.is_high_risk
+                else None
+            )
+        )
+
+        def _make_detail(
+            decision: str,
+            *,
+            signal_event: SignalEvent | None = None,
+            guard_reason: str | None = None,
+            headline: str | None = None,
+        ) -> _SymbolEvalDetail:
+            return _SymbolEvalDetail(
+                decision=decision,
+                signal_event=signal_event,
+                bar_timestamp_utc=bar_ts,
+                bar_close_utc=bar_close_utc,
+                bar_lag_seconds=bar_lag_seconds,
+                bar_close=bar_close,
+                live_price=live_price,
+                kalman_trend=trend,
+                kalman_zscore=zscore,
+                trend_deviation_pct=deviation_pct,
+                entry_zscore=kp.entry_zscore,
+                exit_zscore=kp.exit_zscore,
+                param_source=resolved_k.source,
+                guard_reason=guard_reason,
+                bad_news_headline=headline,
+                earnings_date=earnings_date_str,
+            )
+
+        # Emergency exit checks:
+        # - Open paper positions (or alert_on_exit=True) check all emergency exits
+        #   (HMM crash, stock/market shock, critical bad news).
+        # - Alert-only / unheld symbols emit symbol-specific stock_shock/bad_news_exit when
+        #   alert_on_crash_exit=True, avoiding watchlist-wide spam during market-wide shocks.
+        if self.config.alert_on_crash_exit or has_open_paper_position:
+            check_hmm_exit = self.config.alert_on_exit
+            effective_market_shock = market_shock and (
+                has_open_paper_position or self.config.alert_on_exit
+            )
+            should_crash_exit, crash_exit_reason = evaluate_crash_exit(
+                config=self.config.crash_guard,
+                exit_on_crash_regime=check_hmm_exit,
+                regime=regime.regime,
+                prob_crash=regime.prob_crash,
+                stock_shock=stock_shock,
+                market_shock=effective_market_shock,
+            )
+            if (
+                not should_crash_exit
+                and news_assessment is not None
+                and news_assessment.is_critical
+            ):
+                price_drop_confirmed = (
+                    daily_change_pct is not None
+                    and math.isfinite(daily_change_pct)
+                    and daily_change_pct <= -self.config.news_exit_price_drop_pct
+                ) or stock_shock
+                if price_drop_confirmed:
+                    should_crash_exit = True
+                    crash_exit_reason = "bad_news_exit"
+
+            if should_crash_exit:
+                event = SignalEvent(
+                    symbol=symbol,
+                    signal_type="EXIT",
+                    timeframe=self.config.timeframe,
+                    bar_timestamp=bar_ts,
+                    current_price=resolved_price,
+                    bar_close_price=bar_close,
+                    daily_change_pct=daily_change_pct,
+                    kalman_trend=trend,
+                    kalman_zscore=zscore,
+                    trend_deviation_pct=deviation_pct,
+                    entry_threshold=kp.exit_zscore,
+                    regime=regime,
+                    param_source=resolved_k.source,
+                    exit_reason=crash_exit_reason or "hmm_crash_exit",
+                )
+                return _make_detail(
+                    DECISION_EXIT_SENT,
+                    signal_event=event,
+                    guard_reason=crash_exit_reason,
+                    headline=bad_news_headline,
+                )
+
+        if zscore <= kp.entry_zscore:
+            guard_allowed, guard_reason = evaluate_entry_guard(
+                config=self.config.crash_guard,
+                regime=regime.regime,
+                prob_crash=regime.prob_crash,
+                zscore=zscore,
+                shock_cooldown_active=shock_cooldown_active,
+                shock_reason=shock_reason,
+                live_daily_change_pct=daily_change_pct,
+            )
+            if not guard_allowed:
+                is_hmm_block = guard_reason in {"hmm_crash", "hmm_prob_crash"}
+                block_decision = (
+                    DECISION_BLOCKED_HMM_CRASH
+                    if is_hmm_block
+                    else DECISION_BLOCKED_SHOCK_GUARD
+                )
+                logger.info(
+                    "Blocked BUY on %s (Z=%.2f <= %.2f): %s (Regime=%d, prob_crash=%.1f%%).",
+                    symbol,
+                    zscore,
+                    kp.entry_zscore,
+                    guard_reason,
+                    regime.regime,
+                    regime.prob_crash * 100.0,
+                )
+                return _make_detail(
+                    block_decision,
+                    guard_reason=guard_reason,
+                    headline=bad_news_headline,
+                )
+
+            if earnings_status is not None and earnings_status.is_blocked:
+                logger.info(
+                    "Blocked BUY on %s (Z=%.2f <= %.2f): earnings blackout (%s).",
+                    symbol,
+                    zscore,
+                    kp.entry_zscore,
+                    earnings_status.reason,
+                )
+                return _make_detail(
+                    DECISION_BLOCKED_EARNINGS_BLACKOUT,
+                    guard_reason=earnings_status.reason,
+                    headline=bad_news_headline,
+                )
+
+            active_bad_news = (
+                news_assessment
+                if news_assessment is not None and news_assessment.is_high_risk
+                else (
+                    macro_news_assessment
+                    if macro_news_assessment is not None
+                    and macro_news_assessment.is_high_risk
+                    else None
+                )
+            )
+            if active_bad_news is not None:
+                news_reason = (
+                    f"bad_news:{active_bad_news.symbol} (score={active_bad_news.score})"
+                )
+                logger.info(
+                    "Blocked BUY on %s (Z=%.2f <= %.2f): %s — %s",
+                    symbol,
+                    zscore,
+                    kp.entry_zscore,
+                    news_reason,
+                    active_bad_news.top_headline,
+                )
+                return _make_detail(
+                    DECISION_BLOCKED_BAD_NEWS,
+                    guard_reason=news_reason,
+                    headline=active_bad_news.top_headline,
+                )
+
             event = SignalEvent(
                 symbol=symbol,
                 signal_type="BUY",
@@ -437,46 +668,7 @@ class SignalScanner:
                 regime=regime,
                 param_source=resolved_k.source,
             )
-            return _SymbolEvalDetail(
-                decision=DECISION_BUY_SENT,
-                signal_event=event,
-                bar_timestamp_utc=bar_ts,
-                bar_close_utc=bar_close_utc,
-                bar_lag_seconds=bar_lag_seconds,
-                bar_close=bar_close,
-                live_price=live_price,
-                kalman_trend=trend,
-                kalman_zscore=zscore,
-                trend_deviation_pct=deviation_pct,
-                entry_zscore=kp.entry_zscore,
-                exit_zscore=kp.exit_zscore,
-                param_source=resolved_k.source,
-            )
-
-        if zscore <= kp.entry_zscore and not regime.allows_long:
-            logger.info(
-                "Blocked BUY on %s (Z=%.2f <= %.2f): %s HMM in High-Vol Regime 2 (%.1f%%).",
-                symbol,
-                zscore,
-                kp.entry_zscore,
-                regime.symbol,
-                regime.prob_crash * 100.0,
-            )
-            return _SymbolEvalDetail(
-                decision=DECISION_BLOCKED_HMM_CRASH,
-                signal_event=None,
-                bar_timestamp_utc=bar_ts,
-                bar_close_utc=bar_close_utc,
-                bar_lag_seconds=bar_lag_seconds,
-                bar_close=bar_close,
-                live_price=live_price,
-                kalman_trend=trend,
-                kalman_zscore=zscore,
-                trend_deviation_pct=deviation_pct,
-                entry_zscore=kp.entry_zscore,
-                exit_zscore=kp.exit_zscore,
-                param_source=resolved_k.source,
-            )
+            return _make_detail(DECISION_BUY_SENT, signal_event=event)
 
         if (self.config.alert_on_exit or has_open_paper_position) and (
             zscore >= kp.exit_zscore
@@ -495,38 +687,15 @@ class SignalScanner:
                 entry_threshold=kp.exit_zscore,
                 regime=regime,
                 param_source=resolved_k.source,
+                exit_reason="kalman_exit",
             )
-            return _SymbolEvalDetail(
-                decision=DECISION_EXIT_SENT,
+            return _make_detail(
+                DECISION_EXIT_SENT,
                 signal_event=event,
-                bar_timestamp_utc=bar_ts,
-                bar_close_utc=bar_close_utc,
-                bar_lag_seconds=bar_lag_seconds,
-                bar_close=bar_close,
-                live_price=live_price,
-                kalman_trend=trend,
-                kalman_zscore=zscore,
-                trend_deviation_pct=deviation_pct,
-                entry_zscore=kp.entry_zscore,
-                exit_zscore=kp.exit_zscore,
-                param_source=resolved_k.source,
+                guard_reason="kalman_exit",
             )
 
-        return _SymbolEvalDetail(
-            decision=DECISION_NO_SIGNAL,
-            signal_event=None,
-            bar_timestamp_utc=bar_ts,
-            bar_close_utc=bar_close_utc,
-            bar_lag_seconds=bar_lag_seconds,
-            bar_close=bar_close,
-            live_price=live_price,
-            kalman_trend=trend,
-            kalman_zscore=zscore,
-            trend_deviation_pct=deviation_pct,
-            entry_zscore=kp.entry_zscore,
-            exit_zscore=kp.exit_zscore,
-            param_source=resolved_k.source,
-        )
+        return _make_detail(DECISION_NO_SIGNAL, headline=bad_news_headline)
 
     def evaluate_symbol_signal(
         self,
@@ -665,6 +834,9 @@ class SignalScanner:
             order_notional=trade_result.notional if trade_result else None,
             order_qty=trade_result.qty if trade_result else None,
             param_source=detail.param_source if detail is not None else "default",
+            guard_reason=detail.guard_reason if detail is not None else None,
+            bad_news_headline=detail.bad_news_headline if detail is not None else None,
+            earnings_date=detail.earnings_date if detail is not None else None,
         )
 
     def _log_symbol_evaluation(
@@ -795,6 +967,10 @@ class SignalScanner:
         paper_snapshot: PaperAccountSnapshot | None = None,
         trade_executions: list[TradeExecutionResult] | None = None,
         crash_exit_by_symbol: dict[str, TradeExecutionResult] | None = None,
+        regime_df: pd.DataFrame | None = None,
+        earnings_status: EarningsBlackoutStatus | None = None,
+        news_assessment: NewsRiskAssessment | None = None,
+        macro_news_assessment: NewsRiskAssessment | None = None,
     ) -> tuple[bool, PaperAccountSnapshot | None]:
         """Evaluate one symbol in a scan cycle."""
         if raw_df is None or raw_df.empty:
@@ -842,6 +1018,10 @@ class SignalScanner:
                 ref_utc=ref_utc,
                 has_open_paper_position=has_open_pos,
                 regime_stale=regime_stale,
+                regime_df=regime_df,
+                earnings_status=earnings_status,
+                news_assessment=news_assessment,
+                macro_news_assessment=macro_news_assessment,
             )
         except Exception as exc:
             err = f"Error evaluating {sym}: {exc}"
@@ -915,16 +1095,25 @@ class SignalScanner:
                     reference_price=signal_event.current_price,
                     snapshot=paper_snapshot,
                 )
-            elif signal_event.signal_type == "EXIT" and has_open_pos:
+            elif (
+                signal_event.signal_type == "EXIT"
+                and has_open_pos
+                and (signal_event.exit_reason or "kalman_exit") != "hmm_crash_exit"
+            ):
                 eff_exit_z = (
                     detail.exit_zscore
                     if detail.exit_zscore is not None
                     else self.config.exit_zscore
                 )
+                exit_reason_desc = (
+                    f"Kalman Z={signal_event.kalman_zscore:+.2f} >= {eff_exit_z:+.2f}"
+                    if (signal_event.exit_reason or "kalman_exit") == "kalman_exit"
+                    else f"Emergency exit: {signal_event.exit_reason}"
+                )
                 trade_result = self.paper_trader.execute_exit(
                     symbol=sym,
                     bar_timestamp=bar_ts_arg,
-                    reason=f"Kalman Z={signal_event.kalman_zscore:+.2f} >= {eff_exit_z:+.2f}",
+                    reason=exit_reason_desc,
                     snapshot=paper_snapshot,
                 )
             if trade_result is not None:
@@ -1183,6 +1372,61 @@ class SignalScanner:
                                     f"Paper crash exit failed for {res.symbol}: {res.reason}"
                                 )
 
+        earnings_map: dict[str, EarningsBlackoutStatus] = {}
+        if self.config.earnings_blackout_enabled and self.earnings_store is not None:
+            ref_date_et = ref_utc.astimezone(TIMEZONE_ET).date()
+            try:
+                earnings_map = self.earnings_store.check_many(
+                    watchlist,
+                    ref_date_et,
+                    days_before=self.config.earnings_blackout_days_before,
+                    days_after=self.config.earnings_blackout_days_after,
+                )
+            except Exception as exc:
+                logger.warning("Earnings blackout check failed (fail-open): %s", exc)
+
+        news_map: dict[str, NewsRiskAssessment] = {}
+        if self.config.news_guard_enabled and self.news_monitor is not None:
+            try:
+                news_map = self.news_monitor.assess_symbols(
+                    all_symbols,
+                    now_utc=ref_utc,
+                    lookback_hours=self.config.news_lookback_hours,
+                    severity_threshold=self.config.news_severity_threshold,
+                )
+            except Exception as exc:
+                logger.warning("News risk check failed (fail-open): %s", exc)
+
+        regime_closed_dfs: dict[str, pd.DataFrame] = {}
+        for rsym in regime_snapshots:
+            raw_r = (history.get(rsym) or {}).get(self.config.timeframe)
+            if raw_r is not None:
+                c_r = filter_closed_bars(raw_r, self.config.timeframe, now_utc=ref_utc)
+                if not c_r.empty:
+                    regime_closed_dfs[rsym] = c_r
+
+        # Emit bad-news alerts for macro/sector regime ETFs not already in the watchlist
+        # so operators know why downstream BUYs were blocked by macro_news.
+        watchlist_set = set(watchlist)
+        for rsym in unique_regime_symbols:
+            if rsym in watchlist_set:
+                continue
+            rsym_news = news_map.get(rsym)
+            if (
+                rsym_news is not None
+                and rsym_news.is_high_risk
+                and self.cooldown_manager.can_alert(rsym, "BAD_NEWS", now_utc=ref_utc)
+            ):
+                if self.notifier.send_bad_news_alert(
+                    rsym_news,
+                    triggered_exit=False,
+                    cooldown_hours=self.config.cooldown_hours,
+                ):
+                    if not self.config.dry_run:
+                        self.cooldown_manager.record_alert(
+                            rsym, "BAD_NEWS", now_utc=ref_utc
+                        )
+
         evaluated_count = 0
         watchlist_size = len(watchlist)
         for sym in watchlist:
@@ -1190,6 +1434,29 @@ class SignalScanner:
             sym_regime_snapshot = regime_snapshots[eff_rsym]
             sym_regime_stale = regime_stale_map.get(eff_rsym, False)
             raw_df = (history.get(sym) or {}).get(self.config.timeframe)
+            sym_news = news_map.get(sym)
+            macro_news = news_map.get(eff_rsym) or news_map.get(default_regime_sym)
+            if (
+                sym_news is not None
+                and sym_news.is_high_risk
+                and self.cooldown_manager.can_alert(sym, "BAD_NEWS", now_utc=ref_utc)
+            ):
+                live_pct = quotes_map.get(sym, (None, None))[1]
+                news_triggers_exit = bool(
+                    sym_news.is_critical
+                    and live_pct is not None
+                    and math.isfinite(live_pct)
+                    and live_pct <= -self.config.news_exit_price_drop_pct
+                )
+                if self.notifier.send_bad_news_alert(
+                    sym_news,
+                    triggered_exit=news_triggers_exit,
+                    cooldown_hours=self.config.cooldown_hours,
+                ):
+                    if not self.config.dry_run:
+                        self.cooldown_manager.record_alert(
+                            sym, "BAD_NEWS", now_utc=ref_utc
+                        )
             ok, paper_snapshot = self._scan_single_symbol(
                 sym=sym,
                 raw_df=raw_df,
@@ -1206,6 +1473,14 @@ class SignalScanner:
                 paper_snapshot=paper_snapshot,
                 trade_executions=trade_executions,
                 crash_exit_by_symbol=crash_exit_by_symbol,
+                regime_df=regime_closed_dfs.get(eff_rsym),
+                earnings_status=earnings_map.get(sym),
+                news_assessment=sym_news,
+                macro_news_assessment=(
+                    macro_news
+                    if macro_news is not None and macro_news.symbol != sym
+                    else None
+                ),
             )
             if ok:
                 evaluated_count += 1

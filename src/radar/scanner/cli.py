@@ -42,6 +42,7 @@ from radar.i18n import (
     resolve_effective_language,
     t,
 )
+from radar.quant import CrashGuardConfig
 from radar.scanner.engine import SignalScanner
 from radar.scanner.models import (
     DEFAULT_MAX_BAR_LAG_SECONDS,
@@ -172,6 +173,44 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--alert-on-exit",
         action="store_true",
         help="Also send Discord alerts when Z-score >= --exit-z",
+    )
+    parser.add_argument(
+        "--no-crash-guard",
+        action="store_true",
+        help="Disable Layer 1 causal Crash Guard (soft prob_crash, shock cooldown, Z floor)",
+    )
+    parser.add_argument(
+        "--no-earnings-blackout",
+        action="store_true",
+        help="Disable Layer 2a per-symbol Earnings Blackout calendar check",
+    )
+    parser.add_argument(
+        "--no-news-guard",
+        action="store_true",
+        help="Disable Layer 2b live Bad-News Radar (Alpaca News / Yahoo RSS)",
+    )
+    parser.add_argument(
+        "--no-crash-exit-alerts",
+        action="store_true",
+        help="Disable emergency EXIT alerts on HMM crash, shock, or confirmed critical bad news",
+    )
+    parser.add_argument(
+        "--crash-prob-threshold",
+        type=float,
+        default=0.40,
+        help="Soft HMM prob_crash threshold to block BUY (default: 0.40)",
+    )
+    parser.add_argument(
+        "--min-entry-z",
+        type=float,
+        default=-3.5,
+        help="Falling-knife Z-score floor below which BUY is blocked (default: -3.5)",
+    )
+    parser.add_argument(
+        "--news-lookback-hours",
+        type=float,
+        default=12.0,
+        help="Lookback hours for live bad-news scanning (default: 12.0)",
     )
     parser.add_argument(
         "--enable-paper-trade",
@@ -492,6 +531,14 @@ def run_from_args(args: argparse.Namespace) -> int:
     else:
         use_symbol_params = True
 
+    crash_guard_cfg = CrashGuardConfig(
+        enabled=not args.no_crash_guard,
+        hmm_crash_prob_threshold=float(args.crash_prob_threshold),
+        min_entry_zscore=(float(args.min_entry_z) if args.min_entry_z is not None else None),
+    )
+    earnings_enabled = not args.no_earnings_blackout
+    news_enabled = not args.no_news_guard
+
     config = ScannerConfig(
         watchlist=initial_watchlist,
         watchlist_state_path=watchlist_state_path,
@@ -511,6 +558,13 @@ def run_from_args(args: argparse.Namespace) -> int:
         entry_zscore=entry_z,
         exit_zscore=exit_z,
         alert_on_exit=args.alert_on_exit,
+        alert_on_crash_exit=not args.no_crash_exit_alerts,
+        crash_guard=crash_guard_cfg,
+        earnings_blackout_enabled=earnings_enabled,
+        earnings_cache_path=(data_dir / "earnings_calendar.json" if earnings_enabled else None),
+        news_guard_enabled=news_enabled,
+        news_lookback_hours=float(args.news_lookback_hours),
+        news_cache_path=(data_dir / "news_cache.json" if news_enabled else None),
         provider=provider,
         discord_webhook_url=webhook_url,
         cooldown_hours=args.cooldown_hours,

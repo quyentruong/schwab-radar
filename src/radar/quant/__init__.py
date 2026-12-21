@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from radar.quant.alignment import AlignmentConfigLike, load_aligned_data
+from radar.quant.crash_guard import (
+    CrashGuardConfig,
+    CrashGuardEvaluator,
+    evaluate_crash_exit,
+    evaluate_entry_guard,
+)
 from radar.quant.hmm import (
     REGIME_COLORS,
     REGIME_LABELS,
@@ -16,6 +22,8 @@ from radar.quant.kalman import KalmanSignalGenerator
 
 __all__ = [
     "AlignmentConfigLike",
+    "CrashGuardConfig",
+    "CrashGuardEvaluator",
     "HMMRegimeFilter",
     "KalmanSignalGenerator",
     "REGIME_COLORS",
@@ -23,6 +31,8 @@ __all__ = [
     "_FittedHMMState",
     "_gaussian_emission_log_probs",
     "_logsumexp_1d",
+    "evaluate_crash_exit",
+    "evaluate_entry_guard",
     "load_aligned_data",
     "resolve_hmm_min_train_bars",
 ]

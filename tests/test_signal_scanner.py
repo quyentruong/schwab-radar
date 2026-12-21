@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 import radar.data as dl
+import radar.quant as rq
 import radar.scanner as ss
 import radar.scanner.notifier as ss_notifier
 
@@ -425,6 +426,8 @@ def test_scanner_blocks_buy_in_hmm_crash_regime(tmp_path: Path) -> None:
         hmm_vol_window=15,
         hmm_min_train_bars=120,
         hmm_retrain_interval=15,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier)
 
@@ -581,6 +584,8 @@ def test_scanner_writes_jsonl_audit_and_auto_switches_verbosity(
         hmm_min_train_bars=120,
         hmm_retrain_interval=15,
         audit_log_path=audit_path,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier)
 
@@ -725,6 +730,8 @@ def test_scanner_paper_trade_buy_and_crash_take_profit(tmp_path: Path) -> None:
         hmm_min_train_bars=120,
         hmm_retrain_interval=15,
         max_bar_lag_seconds=900.0,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
     summary = scanner.run_scan_cycle(now_utc=now_ok)
@@ -766,6 +773,8 @@ def test_scanner_paper_trade_buy_and_crash_take_profit(tmp_path: Path) -> None:
         hmm_vol_window=15,
         hmm_min_train_bars=120,
         hmm_retrain_interval=15,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner_crash = ss.SignalScanner(config=cfg_crash, loader=loader, notifier=notifier, paper_trader=trader)
     crash_summary = scanner_crash.run_scan_cycle(now_utc=now_crash)
@@ -891,6 +900,8 @@ def test_two_buys_in_same_cycle_respect_max_open_positions_and_cooldown_on_disco
         hmm_min_train_bars=120,
         hmm_retrain_interval=15,
         max_bar_lag_seconds=900.0,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
     summary = scanner.run_scan_cycle(now_utc=now_ok)
@@ -1116,6 +1127,8 @@ def test_scanner_multi_regime_dedup_fallback_and_paper_crash_isolation(
         cooldown_state_path=tmp_path / "alert_cooldowns.json",
         max_bar_lag_seconds=900.0,
         dry_run=True,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(config=cfg, loader=loader, notifier=notifier, paper_trader=trader)
 
@@ -1183,6 +1196,8 @@ def test_scanner_hot_reloads_symbol_params_and_badges_embed(tmp_path: Path) -> N
         use_symbol_params=True,
         entry_zscore=-1.5,
         dry_run=True,
+        crash_guard=rq.CrashGuardConfig(enabled=False),
+        alert_on_crash_exit=False,
     )
     scanner = ss.SignalScanner(
         config=cfg,
@@ -1266,6 +1281,221 @@ def test_scanner_cli_explicit_kalman_override_disables_symbol_params(
     assert captured_cfgs[1].entry_zscore == pytest.approx(-2.3)
     assert captured_cfgs[2].use_symbol_params is True
     assert captured_cfgs[2].entry_zscore == pytest.approx(-2.3)
+
+
+def test_scanner_crash_guard_blocks_falling_knife_and_emits_shock_exit(tmp_path: Path) -> None:
+    import radar.telemetry as sl
+
+    spy_df, dip_df = _make_regime_and_dip_bars(crash_tail=False)
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        alert_on_crash_exit=False,
+        crash_guard=rq.CrashGuardConfig(enabled=True, shock_cooldown_bars=3),
+    )
+    scanner = ss.SignalScanner(
+        config=cfg,
+        loader=MagicMock(),
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+    calm_regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=dip_df.index[-1],
+        regime=0,
+        label="State 0: Calm Growth",
+        prob_calm=0.95,
+        prob_noisy=0.04,
+        prob_crash=0.01,
+    )
+    detail_blocked = scanner._evaluate_symbol_detail(
+        "NVDA", dip_df, calm_regime, regime_df=spy_df
+    )
+    assert detail_blocked.signal_event is None
+    assert detail_blocked.decision == sl.DECISION_BLOCKED_SHOCK_GUARD
+    assert detail_blocked.guard_reason is not None
+    assert "shock_cooldown" in detail_blocked.guard_reason
+
+    # When holding a position (or alert_on_crash_exit=True), emits shock_exit
+    detail_exit = scanner._evaluate_symbol_detail(
+        "NVDA", dip_df, calm_regime, has_open_paper_position=True, regime_df=spy_df
+    )
+    assert detail_exit.signal_event is not None
+    assert detail_exit.signal_event.signal_type == "EXIT"
+    assert detail_exit.signal_event.exit_reason == "shock_exit"
+
+
+def test_scanner_earnings_blackout_and_bad_news_shields(tmp_path: Path) -> None:
+    import radar.telemetry as sl
+
+    # Gentle dip bar (no OHLCV shock) so event guards are the deciding gate.
+    rng = np.random.default_rng(123)
+    closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.002, size=80)))
+    closes[-1] = closes[-2] * 0.992
+    gentle_df = _make_intraday_ohlcv(closes)
+    regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=gentle_df.index[-1],
+        regime=0,
+        label="State 0: Calm Growth",
+        prob_calm=0.95,
+        prob_noisy=0.04,
+        prob_crash=0.01,
+    )
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA", "AAPL"),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        entry_zscore=-0.5,
+        alert_on_crash_exit=True,
+    )
+    scanner = ss.SignalScanner(
+        config=cfg,
+        loader=MagicMock(),
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+
+    nvda_blackout = dl.EarningsBlackoutStatus(
+        symbol="NVDA",
+        is_blocked=True,
+        earnings_date=gentle_df.index[-1].date() + timedelta(days=1),
+        days_delta=1,
+        source="yahoo",
+        reason="earnings_in_1d",
+    )
+    aapl_clear = dl.EarningsBlackoutStatus(
+        symbol="AAPL",
+        is_blocked=False,
+        source="yahoo",
+    )
+    nvda_res = scanner._evaluate_symbol_detail(
+        "NVDA", gentle_df, regime, earnings_status=nvda_blackout
+    )
+    aapl_res = scanner._evaluate_symbol_detail(
+        "AAPL", gentle_df, regime, earnings_status=aapl_clear
+    )
+    assert nvda_res.decision == sl.DECISION_BLOCKED_EARNINGS_BLACKOUT
+    assert nvda_res.signal_event is None
+    assert aapl_res.decision == sl.DECISION_BUY_SENT
+    assert aapl_res.signal_event is not None
+
+    # Critical bad news: blocks BUY immediately, and emits bad_news_exit when price drops >= 2%
+    crit_news = dl.NewsRiskAssessment(
+        symbol="NVDA",
+        is_high_risk=True,
+        is_critical=True,
+        score=8,
+        matched_keywords=("sec investigation", "fraud"),
+        top_headline="SEC investigation launched over accounting fraud",
+        top_url="https://example.com/sec",
+        source="alpaca_news",
+        published_at_utc=datetime.now(timezone.utc),
+        article_count=1,
+    )
+    blocked_news = scanner._evaluate_symbol_detail(
+        "NVDA", gentle_df, regime, daily_change_pct=-0.5, news_assessment=crit_news
+    )
+    assert blocked_news.decision == sl.DECISION_BLOCKED_BAD_NEWS
+    assert blocked_news.signal_event is None
+
+    exit_news = scanner._evaluate_symbol_detail(
+        "NVDA", gentle_df, regime, daily_change_pct=-3.5, news_assessment=crit_news
+    )
+    assert exit_news.signal_event is not None
+    assert exit_news.signal_event.signal_type == "EXIT"
+    assert exit_news.signal_event.exit_reason == "bad_news_exit"
+    embed = ss_notifier.build_bad_news_embed(crit_news, triggered_exit=True, lang="vi")
+    assert "TIN XẤU NGHIÊM TRỌNG" in embed["title"]
+
+    # Unheld symbol with alert_on_exit=False must NOT emit EXIT solely due to market_shock
+    shock_regime_df = gentle_df.copy()
+    shock_closes = shock_regime_df["close"].to_numpy(dtype=float).copy()
+    shock_closes[-1] = shock_closes[-2] * 0.96
+    shock_regime_df["close"] = shock_closes
+    unheld_mkt_shock = scanner._evaluate_symbol_detail(
+        "AAPL", gentle_df, regime, regime_df=shock_regime_df, has_open_paper_position=False
+    )
+    assert unheld_mkt_shock.signal_event is None
+
+    # Held position STILL emits market-shock emergency EXIT
+    held_mkt_shock = scanner._evaluate_symbol_detail(
+        "AAPL", gentle_df, regime, regime_df=shock_regime_df, has_open_paper_position=True
+    )
+    assert held_mkt_shock.signal_event is not None
+    assert held_mkt_shock.signal_event.signal_type == "EXIT"
+    assert held_mkt_shock.signal_event.exit_reason == "shock_exit"
+
+
+def test_scanner_emits_macro_regime_etf_bad_news_alert(tmp_path: Path) -> None:
+    """Macro/sector ETF bad news sends a Discord alert even when ETF is not in watchlist."""
+    spy_df, _ = _make_regime_and_dip_bars(crash_tail=False)
+    # Build calm NVDA bars matching spy_df index
+    n = len(spy_df)
+    nvda_closes = np.linspace(100.0, 105.0, n)
+    nvda_df = pd.DataFrame(
+        {
+            "open": nvda_closes,
+            "high": nvda_closes * 1.002,
+            "low": nvda_closes * 0.998,
+            "close": nvda_closes,
+            "volume": np.full(n, 1_000_000.0),
+        },
+        index=spy_df.index,
+    )
+    now_ok = ss.get_bar_close_time_utc(spy_df.index[-1], "1h") + timedelta(seconds=10)
+
+    loader = MagicMock()
+    loader.update_watchlist_history.return_value = {
+        "SPY": {"1h": spy_df},
+        "NVDA": {"1h": nvda_df},
+    }
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [105.0], "net_percent_change": [0.1]},
+        index=pd.Index(["NVDA"], name="symbol"),
+    )
+    notifier = MagicMock()
+    notifier.send_bad_news_alert.return_value = True
+
+    macro_news = dl.NewsRiskAssessment(
+        symbol="SPY",
+        is_high_risk=True,
+        is_critical=True,
+        score=6,
+        matched_keywords=("tariffs", "recession"),
+        top_headline="Sudden tariff shock triggers broad recession warning",
+        top_url="https://example.com/macro",
+        source="alpaca_news",
+        published_at_utc=now_ok,
+        article_count=1,
+    )
+    fake_news_monitor = MagicMock(spec=dl.NewsRiskMonitor)
+    fake_news_monitor.assess_symbols.return_value = {"SPY": macro_news}
+
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        regime_symbol="SPY",
+        regime_mode="fixed",
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        news_guard_enabled=True,
+    )
+    scanner = ss.SignalScanner(
+        config=cfg,
+        loader=loader,
+        notifier=notifier,
+        news_monitor=fake_news_monitor,
+    )
+    scanner.run_scan_cycle(now_utc=now_ok)
+    notifier.send_bad_news_alert.assert_called_once()
+    called_assessment = notifier.send_bad_news_alert.call_args.args[0]
+    assert called_assessment.symbol == "SPY"
+
 
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -25,6 +25,8 @@ from radar.data import (
     validate_symbol_token,
 )
 from radar.quant import (
+    CrashGuardConfig,
+    CrashGuardEvaluator,
     HMMRegimeFilter,
     KalmanSignalGenerator,
     load_aligned_data,
@@ -63,6 +65,7 @@ class AutoTuneConfig:
     slippage_rate: float = 0.0005
     initial_capital: float = 100_000.0
     exit_on_crash_regime: bool = False
+    crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
 
     # Fixed Tier 1 HMM settings (aligned with BacktestConfig / ScannerConfig defaults)
     hmm_n_states: int = 3
@@ -313,6 +316,7 @@ def tune_symbol_params(
         slippage_rate=cfg.slippage_rate,
         initial_capital=cfg.initial_capital,
         exit_on_crash_regime=cfg.exit_on_crash_regime,
+        crash_guard=cfg.crash_guard,
     )
 
     if regime_df is None or target_df is None:
@@ -375,9 +379,17 @@ def tune_symbol_params(
     train_bars = split_idx - eval_start_idx
     val_bars = total_bars - split_idx
 
-    # Shared base DataFrame with regime column; swap kalman_zscore per (Q, R, window).
+    # Shared base DataFrame with regime + causal crash guard columns; swap kalman_zscore per (Q, R, window).
     base_market_df = target_df[["open", "close"]].copy()
     base_market_df["regime"] = active_hmm_out["regime"].fillna(-1).astype(int)
+    if "prob_crash" in active_hmm_out.columns:
+        base_market_df["prob_crash"] = active_hmm_out["prob_crash"].to_numpy(dtype=float)
+    guard_out = CrashGuardEvaluator(cfg.crash_guard).transform_causal(
+        target_df=target_df,
+        regime_df=regime_df,
+    )
+    for col in guard_out.columns:
+        base_market_df[col] = guard_out[col]
 
     # Evaluate Baseline Default on Holdout Validation (and cache its DataFrame).
     base_key = (

@@ -11,7 +11,7 @@ from typing import Any, Sequence
 import pandas as pd
 import requests
 
-from radar.data import TIMEZONE_ET, ConfigurationError
+from radar.data import TIMEZONE_ET, ConfigurationError, NewsRiskAssessment
 from radar.execution import TradeExecutionResult
 from radar.i18n import (
     DEFAULT_LANGUAGE,
@@ -106,6 +106,15 @@ def _to_et_str(bar_timestamp: object) -> str:
     return str(bar_timestamp)
 
 
+_EXIT_REASON_I18N_KEYS: dict[str, str] = {
+    "kalman_exit": "scanner.signal.exit_reason_kalman",
+    "hmm_crash_exit": "scanner.signal.exit_reason_hmm_crash",
+    "shock_exit": "scanner.signal.exit_reason_shock",
+    "bad_news_exit": "scanner.signal.exit_reason_bad_news",
+    "atr_stop_exit": "scanner.signal.exit_reason_atr_stop",
+}
+
+
 def build_signal_embed(
     signal_event: SignalEvent,
     cooldown_hours: float = 4.0,
@@ -120,7 +129,20 @@ def build_signal_embed(
     bar_et_str = _to_et_str(signal_event.bar_timestamp)
 
     if signal_event.signal_type == "EXIT":
-        title = t("scanner.signal.exit_title", lang=clean_lang, symbol=signal_event.symbol)
+        reason_code = signal_event.exit_reason or "kalman_exit"
+        reason_label = t(
+            _EXIT_REASON_I18N_KEYS.get(reason_code, "scanner.signal.exit_reason_kalman"),
+            lang=clean_lang,
+        )
+        if reason_code != "kalman_exit":
+            title = t(
+                "scanner.signal.exit_title_emergency",
+                lang=clean_lang,
+                symbol=signal_event.symbol,
+                reason=reason_label,
+            )
+        else:
+            title = t("scanner.signal.exit_title", lang=clean_lang, symbol=signal_event.symbol)
         color = DISCORD_COLOR_ALERT_RED
         threshold_desc = t(
             "scanner.signal.exit_threshold",
@@ -190,6 +212,21 @@ def build_signal_embed(
         {"name": t("scanner.signal.field_tier1", lang=clean_lang), "value": regime_val, "inline": False},
         {"name": t("scanner.signal.field_tier2", lang=clean_lang), "value": kalman_val, "inline": False},
     ]
+    if signal_event.signal_type == "EXIT" and signal_event.exit_reason and signal_event.exit_reason != "kalman_exit":
+        reason_text = t(
+            _EXIT_REASON_I18N_KEYS.get(
+                signal_event.exit_reason, "scanner.signal.exit_reason_kalman"
+            ),
+            lang=clean_lang,
+        )
+        fields.insert(
+            2,
+            {
+                "name": t("scanner.signal.exit_reason_field", lang=clean_lang),
+                "value": f"**{reason_text}**",
+                "inline": True,
+            },
+        )
     if trade_result is not None:
         fields.append(_format_trade_result_field(trade_result, lang=clean_lang))
         mode_tag = t("scanner.signal.mode_paper", lang=clean_lang)
@@ -400,6 +437,75 @@ def build_heartbeat_embed(
     }
 
 
+def build_bad_news_embed(
+    assessment: NewsRiskAssessment,
+    *,
+    triggered_exit: bool = False,
+    cooldown_hours: float = 4.0,
+    lang: str = DEFAULT_LANGUAGE,
+) -> dict[str, Any]:
+    """Build a Discord Embed alerting operators about high-risk/critical negative news."""
+    clean_lang = normalize_language(lang)
+    title_key = (
+        "scanner.news.title_critical"
+        if assessment.is_critical
+        else "scanner.news.title_high"
+    )
+    color = DISCORD_COLOR_ALERT_RED if assessment.is_critical else DISCORD_COLOR_NOISY
+    headline = assessment.top_headline or "-"
+    headline_val = (
+        f"[{headline[:300]}]({assessment.top_url})"
+        if assessment.top_url
+        else headline[:300]
+    )
+    keywords_str = ", ".join(f"`{k}`" for k in assessment.matched_keywords[:8]) or "-"
+    action_str = (
+        t("scanner.news.action_exit", lang=clean_lang)
+        if triggered_exit
+        else t(
+            "scanner.news.action_blocked",
+            lang=clean_lang,
+            cooldown=f"{cooldown_hours:g}",
+        )
+    )
+    return {
+        "title": t(title_key, lang=clean_lang, symbol=assessment.symbol),
+        "description": t(
+            "scanner.news.description",
+            lang=clean_lang,
+            symbol=assessment.symbol,
+            score=assessment.score,
+        ),
+        "color": color,
+        "fields": [
+            {
+                "name": t("scanner.news.field_headline", lang=clean_lang),
+                "value": headline_val[:1024],
+                "inline": False,
+            },
+            {
+                "name": t("scanner.news.field_keywords", lang=clean_lang),
+                "value": keywords_str[:1024],
+                "inline": True,
+            },
+            {
+                "name": t("scanner.news.field_source", lang=clean_lang),
+                "value": assessment.source,
+                "inline": True,
+            },
+            {
+                "name": t("scanner.news.field_action", lang=clean_lang),
+                "value": action_str,
+                "inline": False,
+            },
+        ],
+        "footer": {
+            "text": t("scanner.news.footer", lang=clean_lang, source=assessment.source)
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 class DiscordNotifier:
     """Sends rich Embed notifications to a Discord Webhook using ``requests``."""
 
@@ -553,6 +659,24 @@ class DiscordNotifier:
             build_trade_execution_embed(
                 trade_result,
                 regime,
+                lang=lang if lang is not None else self._language,
+            )
+        )
+
+    def send_bad_news_alert(
+        self,
+        assessment: NewsRiskAssessment,
+        *,
+        triggered_exit: bool = False,
+        cooldown_hours: float = 4.0,
+        lang: str | None = None,
+    ) -> bool:
+        """Format and send a high-risk/critical bad-news Discord Embed."""
+        return self.send_embed(
+            build_bad_news_embed(
+                assessment,
+                triggered_exit=triggered_exit,
+                cooldown_hours=cooldown_hours,
                 lang=lang if lang is not None else self._language,
             )
         )

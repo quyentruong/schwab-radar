@@ -20,7 +20,7 @@ from radar.backtest import (
 )
 from radar.backtest.tune_cli import main as tune_main
 from radar.data import KalmanParamSet, MarketDataStore, SymbolParamsStore
-from radar.quant import KalmanSignalGenerator
+from radar.quant import CrashGuardConfig, KalmanSignalGenerator
 
 
 def _make_ohlcv_df(closes: np.ndarray, start: str = "2025-01-02") -> pd.DataFrame:
@@ -159,6 +159,7 @@ def test_auto_tuner_accepts_strong_oos_candidate_and_formats_report() -> None:
         entry_zscores=(-1.5, -1.25),
         exit_zscores=(0.75, 1.0),
         baseline_params=weak_baseline,
+        crash_guard=CrashGuardConfig(enabled=False),
     )
     res = tune_symbol_params(
         "SYNTH",
@@ -264,6 +265,7 @@ def test_auto_tuner_train_scores_invariant_to_validation_perturbation() -> None:
         kalman_zscore_windows=(15, 20),
         entry_zscores=(-1.5, -1.25),
         exit_zscores=(0.75, 1.0),
+        crash_guard=CrashGuardConfig(enabled=False),
     )
     res_orig = tune_symbol_params(
         "LEAK",

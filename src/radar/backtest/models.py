@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
 from radar.data import DEFAULT_DATA_DIR
+from radar.quant import CrashGuardConfig
 
 DEFAULT_OUTPUT_DIR = Path("outputs")
 
@@ -49,6 +50,7 @@ class BacktestConfig:
     slippage_rate: float = 0.0005  # 0.05% per side
     initial_capital: float = 100_000.0
     exit_on_crash_regime: bool = False
+    crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
 
 
 @dataclass(frozen=True)

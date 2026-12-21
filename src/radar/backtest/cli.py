@@ -22,6 +22,7 @@ from radar.data import (
     normalize_symbols,
     parse_watchlist,
 )
+from radar.quant import CrashGuardConfig
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +138,19 @@ def _build_backtest_config(
             exit_zscore=float(exit_z) if exit_z is not None else default_kalman.exit_zscore,
         )
 
+    no_crash_guard = bool(getattr(args, "no_crash_guard", False))
+    crash_prob = getattr(args, "crash_prob_threshold", 0.40)
+    min_entry_z = getattr(args, "min_entry_z", -3.5)
+    stop_loss_atr = getattr(args, "stop_loss_atr", 3.0)
+    shock_cooldown = getattr(args, "shock_cooldown_bars", 3)
+    crash_guard_cfg = CrashGuardConfig(
+        enabled=not no_crash_guard,
+        hmm_crash_prob_threshold=float(crash_prob),
+        min_entry_zscore=(float(min_entry_z) if min_entry_z is not None else None),
+        stop_loss_atr_mult=(float(stop_loss_atr) if stop_loss_atr is not None and stop_loss_atr > 0 else None),
+        shock_cooldown_bars=int(shock_cooldown),
+    )
+
     return BacktestConfig(
         target_symbol=symbol,
         regime_symbol=resolved_regime,
@@ -154,6 +168,7 @@ def _build_backtest_config(
         exit_zscore=resolved_k.exit_zscore,
         slippage_rate=args.slippage_bps / 10_000.0,
         exit_on_crash_regime=args.exit_on_crash,
+        crash_guard=crash_guard_cfg,
     )
 
 
@@ -252,6 +267,35 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--exit-on-crash",
         action="store_true",
         help="Force exit open long in Scenario B if HMM hits State 2",
+    )
+    parser.add_argument(
+        "--no-crash-guard",
+        action="store_true",
+        help="Disable Layer 1 Crash Guard (soft prob_crash, shock cooldown, Z floor, ATR stop) in Scenario B",
+    )
+    parser.add_argument(
+        "--crash-prob-threshold",
+        type=float,
+        default=0.40,
+        help="Soft HMM prob_crash threshold to block BUY in Scenario B (default: 0.40)",
+    )
+    parser.add_argument(
+        "--min-entry-z",
+        type=float,
+        default=-3.5,
+        help="Falling-knife Z-score floor below which BUY is blocked (default: -3.5)",
+    )
+    parser.add_argument(
+        "--stop-loss-atr",
+        type=float,
+        default=3.0,
+        help="Causal ATR trailing stop multiplier; 0 disables (default: 3.0)",
+    )
+    parser.add_argument(
+        "--shock-cooldown-bars",
+        type=int,
+        default=3,
+        help="Bars to block BUY after a stock or market shock (default: 3)",
     )
     parser.add_argument(
         "--output",

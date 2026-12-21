@@ -21,6 +21,7 @@ from radar.data import (
 )
 from radar.execution import PaperAccountSnapshot, TradeExecutionResult
 from radar.i18n import DEFAULT_LANGUAGE_MODE
+from radar.quant import CrashGuardConfig
 from radar.telemetry import SymbolEvaluationRecord
 
 SUPPORTED_SCANNER_TIMEFRAMES: tuple[str, ...] = ("15m", "1h")
@@ -100,6 +101,19 @@ class ScannerConfig:
     entry_zscore: float = -1.5
     exit_zscore: float = 1.0
     alert_on_exit: bool = False
+    alert_on_crash_exit: bool = True
+
+    # Crash & Event Risk Shields (Layer 1, 2a, 2b)
+    crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    earnings_blackout_enabled: bool = True
+    earnings_blackout_days_before: int = 2
+    earnings_blackout_days_after: int = 1
+    earnings_cache_path: Path | None = None
+    news_guard_enabled: bool = True
+    news_lookback_hours: float = 12.0
+    news_severity_threshold: int = 3
+    news_exit_price_drop_pct: float = 2.0
+    news_cache_path: Path | None = None
 
     # Alerting, Anti-Spam & Schedule
     provider: str = "schwab"
@@ -168,6 +182,7 @@ class SignalEvent:
     entry_threshold: float
     regime: RegimeSnapshot
     param_source: str = "default"
+    exit_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -221,3 +236,6 @@ class _SymbolEvalDetail:
     entry_zscore: float | None = None
     exit_zscore: float | None = None
     param_source: str = "default"
+    guard_reason: str | None = None
+    bad_news_headline: str | None = None
+    earnings_date: str | None = None

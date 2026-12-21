@@ -8,9 +8,18 @@ from radar.backtest.models import ABComparisonResult
 
 
 def _count_blocked_buys(result: ABComparisonResult) -> int:
-    """Count Scenario B buy signals blocked by Tier 1 HMM Regime 2."""
+    """Count Scenario B buy signals blocked by Tier 1 HMM or Crash Guard."""
     signals = result.scenario_b.signals
     return int((signals["action"] == "BLOCKED_BUY").sum()) if not signals.empty else 0
+
+
+def _format_exit_breakdown(result: ABComparisonResult) -> str:
+    counts: dict[str, int] = {}
+    for trade in result.scenario_b.trades:
+        counts[trade.exit_reason] = counts.get(trade.exit_reason, 0) + 1
+    if not counts:
+        return "none"
+    return ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
 
 
 def format_ab_report(result: ABComparisonResult) -> str:
@@ -58,13 +67,16 @@ def format_ab_report(result: ABComparisonResult) -> str:
         )
 
     blocked_count = _count_blocked_buys(result)
+    guard_label = "ON" if cfg.crash_guard.enabled else "OFF"
     lines.append("-" * 94)
     lines.append(
         f"Initial Capital: ${cfg.initial_capital:,.2f} | "
         f"Final A: ${result.scenario_a.metrics['final_equity']:,.2f} | "
         f"Final B: ${result.scenario_b.metrics['final_equity']:,.2f} | "
-        f"Blocked Buys by HMM State 2: {blocked_count}"
+        f"Blocked Buys: {blocked_count} (CrashGuard={guard_label})"
     )
+    if cfg.crash_guard.enabled or result.scenario_b.trades:
+        lines.append(f"Scenario B Exits: {_format_exit_breakdown(result)}")
     lines.append("=" * 94)
     return "\n".join(lines)
 
