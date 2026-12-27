@@ -28,8 +28,12 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
      * Ánh xạ module → file test tương ứng:
        * `src/radar/data/regime_map.py` → `tests/test_regime_map.py`
        * `src/radar/data/symbol_params.py` → `tests/test_symbol_params.py`
-       * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_regime_map.py tests/test_symbol_params.py` nếu sửa `__init__.py`/interface dùng chung; + `tests/test_cli.py` nếu sửa `cli.py`)
-       * `src/radar/quant/*` → `tests/test_backtest_engine.py tests/test_signal_scanner.py`
+       * `src/radar/data/earnings.py`, `src/radar/data/news.py` → `tests/test_event_guards.py`
+       * `src/radar/data/holdings.py` → `tests/test_data_loader.py tests/test_signal_scanner.py tests/test_discord_bot.py`
+       * `src/radar/data/paths.py` → `tests/test_data_loader.py`
+       * `src/radar/data/*` → `tests/test_data_loader.py` (+ `tests/test_regime_map.py tests/test_symbol_params.py tests/test_event_guards.py` nếu sửa `__init__.py`/interface dùng chung; + `tests/test_cli.py` nếu sửa `cli.py`)
+       * `src/radar/quant/crash_guard.py` → `tests/test_crash_guard.py tests/test_backtest_engine.py tests/test_signal_scanner.py`
+       * `src/radar/quant/*` → `tests/test_backtest_engine.py tests/test_signal_scanner.py` (+ `tests/test_crash_guard.py` nếu sửa `__init__.py`/interface dùng chung)
        * `src/radar/backtest/optimizer.py` → `tests/test_auto_tuner.py`
        * `src/radar/backtest/tune_cli.py` → `tests/test_auto_tuner.py tests/test_cli.py`
        * `src/radar/backtest/*` → `tests/test_backtest_engine.py` (+ `tests/test_auto_tuner.py` nếu sửa `__init__.py`/engine/models; + `tests/test_cli.py` nếu sửa `cli.py`)
@@ -41,13 +45,13 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
        * `main.py`, `src/radar/cli.py`, `src/radar/__init__.py`, `src/radar/__main__.py` → `tests/test_cli.py`
        * `tests/test_*.py` → chạy đúng file `tests/test_*.py` đang chỉnh sửa.
 * **Phân Tầng Rõ Ràng**:
-  * Giao tiếp Schwab/Alpaca API, `WatchlistStore`, `RegimeMapStore`, `SymbolParamsStore` & lưu trữ cache OHLCV → `src/radar/data/`.
-  * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`) → `src/radar/quant/`.
+  * Giao tiếp Schwab/Alpaca API, `DataPaths` (`paths.py`), `WatchlistStore`, `HoldingsStore`, `RegimeMapStore`, `SymbolParamsStore`, `EarningsCalendarStore`, `NewsRiskMonitor` & lưu trữ cache OHLCV → `src/radar/data/`.
+  * Mô hình định lượng nhân quả dùng chung (`HMMRegimeFilter`, `KalmanSignalGenerator`, `CrashGuardEvaluator`, `BullExitEvaluator`) → `src/radar/quant/`.
   * Bản dịch `en`/`vi` zero-dependency (`locales/*.json`, `LanguageStore`) → `src/radar/i18n/`.
   * Mô phỏng danh mục, auto-tuner Kalman (`optimizer.py`, `tune_cli.py`), báo cáo & biểu đồ → `src/radar/backtest/`.
   * Thực thi Paper Trading (`paper-api.alpaca.markets`) → `src/radar/execution/`.
   * Lập lịch giờ thị trường ET, cooldown, thông báo Discord & vòng lặp quét → `src/radar/scanner/`.
-  * Discord Gateway Bot (`RadarCommandTranslator`, `AutoDeleteManager`, `AutoTuneScheduler`, Slash Commands) → `src/radar/bot/`.
+  * Discord Gateway Bot (`QuantRadarService`, `HoldingsService`, `RadarCommandTranslator`, `AutoDeleteManager`, `AutoTuneSchedulerManager`, Slash Commands) → `src/radar/bot/`.
   * Logging & JSONL audit/analysis → `src/radar/telemetry/`.
 * **Single Responsibility**: Tách hàm lớn (> 60–80 dòng) hoặc logic lồng nhiều tầng thành các helper thuần, dễ kiểm thử đơn vị bằng dữ liệu tổng hợp (synthetic DataFrame) mà không cần mạng thật.
 
@@ -63,12 +67,12 @@ Khi thực hiện **planning**, **thiết kế giải pháp**, **viết code** h
   * Dùng `_logsumexp_1d` khi cập nhật xác suất ẩn (`alpha`) để tránh underflow.
 * **Hiệu Năng & Cache**:
   * Dùng incremental update (`merge_ohlcv`) thay vì tải lại toàn bộ lịch sử 5 năm / 6 tháng ở mỗi chu kỳ quét.
-  * Ghi file cache/state nguyên tử (`data/*.parquet|csv`, `alert_cooldowns.json`, `watchlist.json`, `autodelete.json`, `language.json`, `regime_map.json`, `symbol_params.json`, `autotune_schedules.json`) qua file tạm `.tmp.<pid>*` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
+  * Ghi file cache/state nguyên tử (`data/cache/ohlcv/{tf}/*.parquet|csv`, `data/cache/{earnings_calendar,news_cache}.json`, và 8 file `data/state/*.json`: `watchlist.json`, `holdings.json`, `regime_map.json`, `symbol_params.json`, `language.json`, `alert_cooldowns.json`, `autodelete.json`, `autotune_schedules.json`) qua file tạm `.tmp.<pid>*` + `os.replace(...)` để không làm hỏng dữ liệu khi ngắt ngang tiến trình.
 
 ---
 
 ## 3. Duplicate Logic (DRY & Consistency)
-* **Train / Serve Parity**: `radar.scanner` và `radar.backtest` **bắt buộc** dùng lại `HMMRegimeFilter`, `KalmanSignalGenerator` từ `radar.quant` và `MarketDataStore`, `SchwabDataLoader`, `AlpacaDataLoader` từ `radar.data`. Tuyệt đối không sao chép hoặc viết lại công thức HMM/Kalman riêng trong scanner.
+* **Train / Serve Parity**: `radar.scanner`, `radar.bot` và `radar.backtest` **bắt buộc** dùng lại `HMMRegimeFilter`, `KalmanSignalGenerator`, `CrashGuardEvaluator`, `BullExitEvaluator` từ `radar.quant` và `DataPaths`, `MarketDataStore`, `SchwabDataLoader`, `AlpacaDataLoader`, `EarningsCalendarStore`, `NewsRiskMonitor`, `HoldingsStore` từ `radar.data`. Tuyệt đối không sao chép hoặc viết lại công thức HMM/Kalman/CrashGuard/BullExit riêng trong scanner hoặc bot.
 * **Dùng Chung Constants, Helpers & i18n**: Tái sử dụng `OHLCV_COLUMNS`, `SUPPORTED_TIMEFRAMES`, `TIMEZONE_ET`, `FALLBACK_WATCHLIST`, `_normalize_ohlcv_df`, `REGIME_LABELS` và dùng `radar.i18n` (`t()`, `get_regime_label()`, `LanguageStore`) với parity tuyệt đối giữa `en.json` và `vi.json` thay vì hardcode chuỗi thông báo rời rạc.
 
 ---

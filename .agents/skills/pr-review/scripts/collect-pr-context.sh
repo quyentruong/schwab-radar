@@ -134,15 +134,38 @@ while IFS= read -r file; do
       DATA_LOADER_CHANGED=1
       add_related_test "tests/test_symbol_params.py"
       ;;
+    src/radar/data/earnings.py|src/radar/data/news.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_event_guards.py"
+      ;;
+    src/radar/data/holdings.py)
+      DATA_LOADER_CHANGED=1
+      add_related_test "tests/test_data_loader.py"
+      add_related_test "tests/test_signal_scanner.py"
+      add_related_test "tests/test_discord_bot.py"
+      ;;
     src/radar/data/__init__.py)
       DATA_LOADER_CHANGED=1
       add_related_test "tests/test_data_loader.py"
       add_related_test "tests/test_regime_map.py"
       add_related_test "tests/test_symbol_params.py"
+      add_related_test "tests/test_event_guards.py"
       ;;
     src/radar/data/*)
       DATA_LOADER_CHANGED=1
       add_related_test "tests/test_data_loader.py"
+      ;;
+    src/radar/quant/crash_guard.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_crash_guard.py"
+      add_related_test "tests/test_backtest_engine.py"
+      add_related_test "tests/test_signal_scanner.py"
+      ;;
+    src/radar/quant/__init__.py)
+      BACKTEST_CHANGED=1
+      add_related_test "tests/test_backtest_engine.py"
+      add_related_test "tests/test_signal_scanner.py"
+      add_related_test "tests/test_crash_guard.py"
       ;;
     src/radar/quant/*)
       BACKTEST_CHANGED=1

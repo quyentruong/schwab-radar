@@ -24,7 +24,7 @@ Chạy script kiểm định tự động (sử dụng môi trường `.venv` c�
 .venv/bin/python .agents/skills/quant-backtest-audit/scripts/validate-data-cache.py data/
 ```
 
-* Có thể truyền đường dẫn từng file (ví dụ `data/SPY_1d.parquet data/NVDA_1d.parquet`) hoặc cả thư mục `data/`.
+* Có thể truyền đường dẫn từng file (ví dụ `data/cache/ohlcv/1d/SPY_1d.parquet data/cache/ohlcv/1d/NVDA_1d.parquet`) hoặc cả thư mục `data/` (script quét đệ quy).
 * Bắt buộc xử lý hết mọi `ERROR` (NaN/Inf, sai thứ tự thời gian, giá `<= 0`, `high < low`, thiếu timezone UTC) trước khi tin cậy kết quả backtest.
 * Xem xét mọi `WARN` (đặc biệt khi số bar `< 252` không đủ `hmm_min_train_bars` cho Walk-Forward HMM).
 
@@ -32,7 +32,7 @@ Chạy script kiểm định tự động (sử dụng môi trường `.venv` c�
 Chạy các test bất biến nhân quả và scanner parity:
 
 ```bash
-.venv/bin/python -m pytest -q tests/test_backtest_engine.py tests/test_signal_scanner.py tests/test_auto_tuner.py
+.venv/bin/python -m pytest -q tests/test_backtest_engine.py tests/test_signal_scanner.py tests/test_auto_tuner.py tests/test_crash_guard.py tests/test_event_guards.py
 ```
 
 Đảm bảo các test `test_truncation_invariance_zero_lookahead_bias`, `test_rolling_hmm_truncation_invariance`, `test_signal_uses_t_minus_1_and_executes_at_open_t`, và `test_filter_closed_bars_drops_in_progress_bar` đều **PASS**.
@@ -43,7 +43,7 @@ Chạy các test bất biến nhân quả và scanner parity:
    MPLCONFIGDIR=/tmp/matplotlib .venv/bin/python main.py backtest --symbol NVDA --timeframe 1d
    ```
    *(Biểu đồ kết quả được xuất ra `outputs/backtest_<SYMBOL>_<TIMEFRAME>.png`.)*
-2. **Kiểm Tra Auto-Tune Tham Số Kalman (Dry-Run)** *(tùy chọn khi kiểm toán `data/symbol_params.json`)*:
+2. **Kiểm Tra Auto-Tune Tham Số Kalman (Dry-Run)** *(tùy chọn khi kiểm toán `data/state/symbol_params.json`)*:
    ```bash
    .venv/bin/python main.py tune --timeframe 1h --dry-run
    ```
