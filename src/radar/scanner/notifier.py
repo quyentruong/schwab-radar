@@ -108,11 +108,25 @@ def _to_et_str(bar_timestamp: object) -> str:
 
 _EXIT_REASON_I18N_KEYS: dict[str, str] = {
     "kalman_exit": "scanner.signal.exit_reason_kalman",
+    "bull_climax_exit": "scanner.signal.exit_reason_bull_climax",
+    "bull_trend_lock_exit": "scanner.signal.exit_reason_bull_trend_lock",
+    "bull_atr_lock_exit": "scanner.signal.exit_reason_bull_atr_lock",
+    "bull_event_lock_exit": "scanner.signal.exit_reason_bull_event_lock",
     "hmm_crash_exit": "scanner.signal.exit_reason_hmm_crash",
     "shock_exit": "scanner.signal.exit_reason_shock",
     "bad_news_exit": "scanner.signal.exit_reason_bad_news",
     "atr_stop_exit": "scanner.signal.exit_reason_atr_stop",
 }
+
+_PROFIT_TAKE_EXIT_REASONS: frozenset[str] = frozenset(
+    {
+        "kalman_exit",
+        "bull_climax_exit",
+        "bull_trend_lock_exit",
+        "bull_atr_lock_exit",
+        "bull_event_lock_exit",
+    }
+)
 
 
 def build_signal_embed(
@@ -134,7 +148,7 @@ def build_signal_embed(
             _EXIT_REASON_I18N_KEYS.get(reason_code, "scanner.signal.exit_reason_kalman"),
             lang=clean_lang,
         )
-        if reason_code != "kalman_exit":
+        if reason_code not in _PROFIT_TAKE_EXIT_REASONS:
             title = t(
                 "scanner.signal.exit_title_emergency",
                 lang=clean_lang,
@@ -144,12 +158,24 @@ def build_signal_embed(
         else:
             title = t("scanner.signal.exit_title", lang=clean_lang, symbol=signal_event.symbol)
         color = DISCORD_COLOR_ALERT_RED
-        threshold_desc = t(
-            "scanner.signal.exit_threshold",
-            lang=clean_lang,
-            zscore=f"{signal_event.kalman_zscore:+.2f}",
-            threshold=f"{signal_event.entry_threshold:+.2f}",
-        )
+        if (
+            signal_event.base_exit_threshold is not None
+            and abs(signal_event.entry_threshold - signal_event.base_exit_threshold) > 1e-6
+        ):
+            threshold_desc = t(
+                "scanner.signal.exit_threshold_bull",
+                lang=clean_lang,
+                zscore=f"{signal_event.kalman_zscore:+.2f}",
+                threshold=f"{signal_event.entry_threshold:+.2f}",
+                base_threshold=f"{signal_event.base_exit_threshold:+.2f}",
+            )
+        else:
+            threshold_desc = t(
+                "scanner.signal.exit_threshold",
+                lang=clean_lang,
+                zscore=f"{signal_event.kalman_zscore:+.2f}",
+                threshold=f"{signal_event.entry_threshold:+.2f}",
+            )
     else:
         emoji = "🟢" if reg.regime == 0 else "🟠"
         title = t(

@@ -34,6 +34,8 @@ from radar.bot.embeds import (
     build_autodelete_status_embed,
     build_autodelete_sweep_embed,
     build_backtest_embed,
+    build_holdings_mutation_embed,
+    build_holdings_status_embed,
     build_language_embed,
     build_multi_backtest_embed,
     build_params_reset_embed,
@@ -66,6 +68,7 @@ from radar.bot.scheduler import (
 )
 from radar.bot.services import (
     DryRunScanService,
+    HoldingsService,
     ParamsService,
     PortfolioService,
     QuantRadarService,
@@ -181,6 +184,7 @@ class SchwabRadarBot(discord.Client):
         )
         self.quant_service = QuantRadarService(config=config)
         self.watchlist_service = WatchlistService(config=config, secrets=self.secrets)
+        self.holdings_service = HoldingsService(config=config, secrets=self.secrets)
         self.params_service = ParamsService(config=config, secrets=self.secrets)
         self.portfolio_service = PortfolioService()
         self.dry_scan_service = DryRunScanService(
@@ -555,6 +559,8 @@ class SchwabRadarBot(discord.Client):
             kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
             kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
             kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+            bull_exit=_ls("bot.cmd.backtest.param.bull_exit"),
+            bull_exit_boost=_ls("bot.cmd.backtest.param.bull_exit_boost"),
         )
         @app_commands.choices(
             timeframe=[
@@ -580,6 +586,8 @@ class SchwabRadarBot(discord.Client):
             kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_window: app_commands.Range[int, 5, 500] | None = None,
+            bull_exit: bool | None = None,
+            bull_exit_boost: app_commands.Range[float, 0.0, 5.0] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
                 return
@@ -619,6 +627,8 @@ class SchwabRadarBot(discord.Client):
                         timeframe,
                         exit_on_crash,
                         slippage_bps=slippage_bps,
+                        bull_exit=bull_exit,
+                        bull_exit_boost=bull_exit_boost,
                         overrides=overrides,
                         lang=lang,
                     )
@@ -639,6 +649,8 @@ class SchwabRadarBot(discord.Client):
                     timeframe,
                     exit_on_crash,
                     slippage_bps=slippage_bps,
+                    bull_exit=bull_exit,
+                    bull_exit_boost=bull_exit_boost,
                     overrides=overrides,
                     lang=lang,
                 )
@@ -741,6 +753,8 @@ class SchwabRadarBot(discord.Client):
             kalman_q=_ls("bot.cmd.quant.param.kalman_q"),
             kalman_r=_ls("bot.cmd.quant.param.kalman_r"),
             kalman_window=_ls("bot.cmd.quant.param.kalman_window"),
+            bull_exit=_ls("bot.cmd.backtest.param.bull_exit"),
+            bull_exit_boost=_ls("bot.cmd.backtest.param.bull_exit_boost"),
             max_bar_lag=_ls("bot.cmd.scan_now.param.max_bar_lag"),
         )
         @app_commands.choices(
@@ -767,6 +781,8 @@ class SchwabRadarBot(discord.Client):
             kalman_q: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_r: app_commands.Range[float, 1e-7, 1.0] | None = None,
             kalman_window: app_commands.Range[int, 5, 500] | None = None,
+            bull_exit: bool | None = None,
+            bull_exit_boost: app_commands.Range[float, 0.0, 5.0] | None = None,
             max_bar_lag: app_commands.Range[float, 0.0, 86400.0] | None = None,
         ) -> None:
             if not await self._authorize(interaction):
@@ -797,6 +813,8 @@ class SchwabRadarBot(discord.Client):
                     provider=provider,
                     overrides=overrides,
                     alert_on_exit=alert_on_exit,
+                    bull_exit=bull_exit,
+                    bull_exit_boost=bull_exit_boost,
                     max_bar_lag=max_bar_lag,
                     lang=lang,
                 )
@@ -1085,9 +1103,122 @@ class SchwabRadarBot(discord.Client):
             )
 
         self.tree.add_command(watchlist_group)
+        self._register_holdings_commands()
         self._register_params_commands()
         self._register_schedule_commands()
         self._register_autodelete_commands()
+
+    def _register_holdings_commands(self) -> None:
+        holdings_group = app_commands.Group(
+            name="holdings",
+            description=_ls("bot.cmd.holdings.desc"),
+        )
+
+        @holdings_group.command(
+            name="list",
+            description=_ls("bot.cmd.holdings.list.desc"),
+        )
+        async def holdings_list_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            snapshot = await asyncio.to_thread(self.holdings_service.get_status)
+            await interaction.followup.send(
+                embed=build_holdings_status_embed(snapshot, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @holdings_group.command(
+            name="add",
+            description=_ls("bot.cmd.holdings.add.desc"),
+        )
+        @app_commands.describe(
+            symbols=_ls("bot.cmd.holdings.add.param.symbols"),
+            entry_price=_ls("bot.cmd.holdings.add.param.entry_price"),
+            note=_ls("bot.cmd.holdings.add.param.note"),
+            validate=_ls("bot.cmd.holdings.add.param.validate"),
+        )
+        async def holdings_add_cmd(
+            interaction: discord.Interaction,
+            symbols: str,
+            entry_price: app_commands.Range[float, 0.01, 1_000_000.0] | None = None,
+            note: str | None = None,
+            validate: bool = True,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            updated_by = f"discord:{interaction.user.id}"
+            if validate:
+                async with self.heavy_semaphore:
+                    result = await asyncio.to_thread(
+                        self.holdings_service.add_symbols,
+                        symbols,
+                        entry_price=entry_price,
+                        note=note,
+                        validate=True,
+                        updated_by=updated_by,
+                        lang=lang,
+                    )
+            else:
+                result = await asyncio.to_thread(
+                    self.holdings_service.add_symbols,
+                    symbols,
+                    entry_price=entry_price,
+                    note=note,
+                    validate=False,
+                    updated_by=updated_by,
+                    lang=lang,
+                )
+            await interaction.followup.send(
+                embed=build_holdings_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @holdings_group.command(
+            name="remove",
+            description=_ls("bot.cmd.holdings.remove.desc"),
+        )
+        @app_commands.describe(symbols=_ls("bot.cmd.holdings.remove.param.symbols"))
+        async def holdings_remove_cmd(
+            interaction: discord.Interaction,
+            symbols: str,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await asyncio.to_thread(
+                self.holdings_service.remove_symbols,
+                symbols,
+            )
+            await interaction.followup.send(
+                embed=build_holdings_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        @holdings_group.command(
+            name="clear",
+            description=_ls("bot.cmd.holdings.clear.desc"),
+        )
+        async def holdings_clear_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            result = await asyncio.to_thread(self.holdings_service.clear)
+            await interaction.followup.send(
+                embed=build_holdings_mutation_embed(result, lang=lang),
+                ephemeral=ephemeral,
+            )
+
+        self.tree.add_command(holdings_group)
 
     def _register_params_commands(self) -> None:
         params_group = app_commands.Group(

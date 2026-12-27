@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -2800,6 +2800,228 @@ def test_radar_gate_earnings_news_cooldown_and_buy_ready(tmp_path: Path) -> None
         default_regime_symbol="SPY",
     )
     assert macro_gate == ("BLOCKED_NEWS", "bad_news:SPY", "Emergency Fed rate hike shock")
+
+
+def test_holdings_service_commands_and_radar_bull_ride_embed(tmp_path: Path) -> None:
+    """Verify /holdings list|add|remove|clear and /radar BULL_RIDE rendering."""
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({42}),
+        data_dir=tmp_path,
+        timeframe="1h",
+        holdings_path=tmp_path / "holdings.json",
+    )
+    svc = db.HoldingsService(config=cfg)
+
+    # Add single symbol with entry_price and note (validate=False for offline speed)
+    res_add = svc.add_symbols(
+        "nvda",
+        entry_price=125.5,
+        note="core long",
+        validate=False,
+        updated_by="discord:42",
+        lang="vi",
+    )
+    assert res_add.changed == ("NVDA",)
+    assert len(res_add.holdings) == 1
+    assert res_add.holdings[0].avg_entry_price == pytest.approx(125.5)
+
+    # Multi-symbol with entry_price raises localized error
+    with pytest.raises(ValueError):
+        svc.add_symbols("AAPL, MSFT", entry_price=200.0, validate=False, lang="en")
+
+    # Status snapshot & embed
+    snap = svc.get_status()
+    assert len(snap.holdings) == 1
+    status_embed = db.build_holdings_status_embed(snap, lang="vi")
+    assert "NVDA" in "\n".join(f.value or "" for f in status_embed.fields)
+
+    # Remove & Clear
+    res_rem = svc.remove_symbols("NVDA, UNKNOWN")
+    assert res_rem.changed == ("NVDA",)
+    assert res_rem.skipped == ("UNKNOWN",)
+    svc.add_symbols("AAPL, AMD", validate=False)
+    res_clr = svc.clear()
+    assert res_clr.cleared_count == 2
+    assert not (tmp_path / "holdings.json").exists()
+
+    # Verify /holdings command group registration on SchwabRadarBot
+    async def _check_tree() -> None:
+        bot = db.SchwabRadarBot(config=cfg)
+        try:
+            grp = bot.tree.get_command("holdings")
+            assert isinstance(grp, app_commands.Group)
+            assert {c.name for c in grp.commands} == {"list", "add", "remove", "clear"}
+        finally:
+            await bot.close()
+
+    asyncio.run(_check_tree())
+
+    # Verify /radar embed renders RIDE note and localized Bull Profit-Ride explanation
+    fake_regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=pd.Timestamp("2026-12-21T15:30:00Z"),
+        regime=0,
+        label="State 0",
+        prob_calm=0.92,
+        prob_noisy=0.06,
+        prob_crash=0.02,
+    )
+    ride_row = db.RadarSymbolRow(
+        symbol="NVDA",
+        status="OK",
+        close_price=140.0,
+        kalman_trend=136.0,
+        kalman_zscore=1.35,
+        deviation_pct=2.94,
+        bar_timestamp=pd.Timestamp("2026-12-21T15:30:00Z"),
+        regime_symbol="XLK",
+        regime=0,
+        regime_allows_long=True,
+        entry_zscore=-1.5,
+        exit_zscore=1.75,
+        base_exit_zscore=1.0,
+        bull_exit_active=True,
+        is_owned=True,
+        gate_status="BULL_RIDE",
+    )
+    radar_snap = db.RadarSnapshot(
+        timeframe="1h",
+        generated_at_utc=datetime(2026, 12, 21, 15, 31, tzinfo=timezone.utc),
+        regime=fake_regime,
+        rows=(ride_row,),
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        regimes=(fake_regime,),
+        regime_mode="auto",
+    )
+    ride_embed_vi = db.build_radar_embed(radar_snap, lang="vi")
+    joined_vi = "\n".join(f.value or "" for f in ride_embed_vi.fields)
+    assert "RIDE" in joined_vi
+    assert "+1.75" in joined_vi
+    assert "gồng lời" in joined_vi
+
+
+def test_dry_scan_bull_exit_cli_flags_and_radar_sector_news_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DryRunScanService forwards bull-exit CLI flags; /radar queries sector ETF news."""
+    captured_cmds: list[tuple[str, ...]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return (b"ok", b"")
+
+        def kill(self) -> None:
+            pass
+
+    async def _fake_exec(*cmd: str, **kwargs: object) -> _FakeProc:
+        captured_cmds.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    dry_svc = db.DryRunScanService(secrets=())
+    code, out = asyncio.run(
+        dry_svc.run_dry_scan(
+            timeframe="1h",
+            bull_exit=False,
+            bull_exit_boost=1.25,
+        )
+    )
+    assert code == 0 and out == "ok"
+    assert "--no-bull-exit" in captured_cmds[0]
+    boost_idx = captured_cmds[0].index("--bull-exit-boost")
+    assert captured_cmds[0][boost_idx + 1] == "1.25"
+
+    # /radar queries sector ETF (XLK) alongside SPY when an owned symbol is in exit/ride zone
+    rng = np.random.default_rng(77)
+    base_closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0006, 0.0018, size=100)))
+    base_closes[-1] = base_closes[-2] * 1.005
+    idx = pd.date_range("2026-01-02 14:30", periods=100, freq="h", tz="UTC")
+
+    def _ohlcv(closes: np.ndarray) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "open": closes,
+                "high": closes * 1.002,
+                "low": closes * 0.998,
+                "close": closes,
+                "volume": np.full(len(closes), 1_000_000.0),
+            },
+            index=idx,
+        )
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
+    spy_df = _ohlcv(np.linspace(500.0, 520.0, 100))
+    store.save("SPY", "1h", spy_df)
+    store.save("XLK", "1h", spy_df)
+    store.save("NVDA", "1h", _ohlcv(base_closes))
+
+    queried_news_syms: list[list[str]] = []
+
+    class _FakeNewsMonitor(dl.NewsRiskMonitor):
+        def assess_symbols(
+            self,
+            symbols: Sequence[str],
+            *,
+            now_utc: datetime | None = None,
+            lookback_hours: float = 12.0,
+            severity_threshold: int = 3,
+        ) -> dict[str, dl.NewsRiskAssessment]:
+            queried_news_syms.append(list(symbols))
+            return {}
+
+    class _FakeQuoteLoader:
+        def get_realtime_quotes(self, symbols: Sequence[str]) -> pd.DataFrame:
+            return pd.DataFrame(
+                {"last_price": [float(base_closes[-1])], "net_percent_change": [0.5]},
+                index=pd.Index(["NVDA"], name="symbol"),
+            )
+
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            return spy_df
+
+        def close(self) -> None:
+            pass
+
+    holdings_path = tmp_path / "holdings.json"
+    dl.HoldingsStore(state_path=holdings_path).add_symbols(["NVDA"], avg_entry_price=98.0)
+
+    cfg = db.BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        data_dir=tmp_path,
+        timeframe="1h",
+        regime_mode="auto",
+        hmm_vol_window=15,
+        hmm_min_train_bars=50,
+        hmm_retrain_interval=10,
+        holdings_path=holdings_path,
+        radar_live_quotes=True,
+    )
+    q_svc = db.QuantRadarService(
+        config=cfg,
+        loader_factory=lambda _s: _FakeQuoteLoader(),
+        news_monitor=_FakeNewsMonitor(cache_path=tmp_path / "news.json"),
+    )
+    ref_utc = ss.get_bar_close_time_utc(idx[-1], "1h") + timedelta(seconds=10)
+    snap = q_svc.build_radar_snapshot(timeframe="1h", now_utc=ref_utc, symbols="NVDA")
+    assert queried_news_syms
+    assert "NVDA" in queried_news_syms[0]
+    assert "XLK" in queried_news_syms[0]
+    assert "SPY" in queried_news_syms[0]
+    assert snap.rows[0].symbol == "NVDA"
+
+
 
 
 

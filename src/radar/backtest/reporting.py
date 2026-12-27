@@ -68,12 +68,17 @@ def format_ab_report(result: ABComparisonResult) -> str:
 
     blocked_count = _count_blocked_buys(result)
     guard_label = "ON" if cfg.crash_guard.enabled else "OFF"
+    bull_label = (
+        f"ON(+{cfg.bull_exit.exit_z_boost:.2f})"
+        if cfg.bull_exit.enabled
+        else "OFF"
+    )
     lines.append("-" * 94)
     lines.append(
         f"Initial Capital: ${cfg.initial_capital:,.2f} | "
         f"Final A: ${result.scenario_a.metrics['final_equity']:,.2f} | "
         f"Final B: ${result.scenario_b.metrics['final_equity']:,.2f} | "
-        f"Blocked Buys: {blocked_count} (CrashGuard={guard_label})"
+        f"Blocked Buys: {blocked_count} (CrashGuard={guard_label}, BullExit={bull_label})"
     )
     if cfg.crash_guard.enabled or result.scenario_b.trades:
         lines.append(f"Scenario B Exits: {_format_exit_breakdown(result)}")

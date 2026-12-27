@@ -1497,5 +1497,208 @@ def test_scanner_emits_macro_regime_etf_bad_news_alert(tmp_path: Path) -> None:
     assert called_assessment.symbol == "SPY"
 
 
+def test_scanner_bull_dynamic_exit_holds_owned_winner_and_vetoes_on_news(
+    tmp_path: Path,
+) -> None:
+    """Owned positions ride Z=+1.3 in clean Bull market, exit on bad news or climax Z>=1.75."""
+    import radar.telemetry as sl
+
+    rng = np.random.default_rng(77)
+    base_closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0006, 0.0018, size=80)))
+    # Create a moderate bullish pop so Z lands between +1.05 and +1.65 (below boosted +1.75)
+    moderate_closes = base_closes.copy()
+    moderate_closes[-1] = moderate_closes[-2] * 1.0042
+    mod_df = _make_intraday_ohlcv(moderate_closes)
+
+    spy_closes = np.linspace(500.0, 520.0, len(mod_df))
+    spy_df = _make_intraday_ohlcv(spy_closes)
+
+    bull_regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=mod_df.index[-1],
+        regime=0,
+        label="State 0: Calm Growth",
+        prob_calm=0.92,
+        prob_noisy=0.06,
+        prob_crash=0.02,
+    )
+
+    holdings_path = tmp_path / "holdings.json"
+    h_store = dl.HoldingsStore(state_path=holdings_path)
+    h_store.add_symbols(["NVDA"], avg_entry_price=98.0, updated_by="pytest")
+
+    cfg = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        holdings_state_path=holdings_path,
+        exit_zscore=1.0,
+    )
+    scanner = ss.SignalScanner(
+        config=cfg,
+        loader=MagicMock(),
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+
+    # 1. Clean news + Bull Regime -> holds through base exit_zscore (+1.0) with HOLD_BULL_RIDE
+    hold_detail = scanner._evaluate_symbol_detail(
+        "NVDA",
+        mod_df,
+        bull_regime,
+        is_manual_holding=True,
+        position_entry_price=98.0,
+        regime_df=spy_df,
+    )
+    assert hold_detail.kalman_zscore is not None
+    assert 1.0 <= hold_detail.kalman_zscore < 1.75
+    assert hold_detail.signal_event is None
+    assert hold_detail.decision == sl.DECISION_HOLD_BULL_RIDE
+    assert hold_detail.exit_zscore == pytest.approx(1.75)
+    assert hold_detail.bull_exit_active is True
+
+    # 2. Mild bad news (score=2 > bull_max_news_score=1) vetoes Bull boost -> immediate EXIT
+    mild_bad_news = dl.NewsRiskAssessment(
+        symbol="NVDA",
+        is_high_risk=False,
+        is_critical=False,
+        score=2,
+        matched_keywords=("downgrade",),
+        top_headline="Analyst downgrade cites valuation",
+        top_url="https://example.com/downgrade",
+        source="yahoo_rss",
+        published_at_utc=datetime.now(timezone.utc),
+        article_count=1,
+    )
+    veto_detail = scanner._evaluate_symbol_detail(
+        "NVDA",
+        mod_df,
+        bull_regime,
+        is_manual_holding=True,
+        position_entry_price=98.0,
+        regime_df=spy_df,
+        news_assessment=mild_bad_news,
+    )
+    assert veto_detail.signal_event is not None
+    assert veto_detail.signal_event.signal_type == "EXIT"
+    assert veto_detail.exit_zscore == pytest.approx(1.0)
+    assert veto_detail.bull_exit_active is False
+
+    # 3. Strong climax spike (Z >= 1.75) -> bull_climax_exit with localized embed
+    climax_closes = base_closes.copy()
+    climax_closes[-1] = climax_closes[-2] * 1.012
+    climax_df = _make_intraday_ohlcv(climax_closes)
+    climax_detail = scanner._evaluate_symbol_detail(
+        "NVDA",
+        climax_df,
+        bull_regime,
+        is_manual_holding=True,
+        position_entry_price=98.0,
+        regime_df=spy_df,
+    )
+    assert climax_detail.signal_event is not None
+    assert climax_detail.signal_event.signal_type == "EXIT"
+    assert climax_detail.signal_event.exit_reason == "bull_climax_exit"
+    embed_vi = ss.build_signal_embed(climax_detail.signal_event, lang="vi")
+    embed_en = ss.build_signal_embed(climax_detail.signal_event, lang="en")
+    assert "TÍN HIỆU THOÁT" in embed_vi["title"]
+    assert any("cao trào Bull" in str(f["value"]) for f in embed_vi["fields"])
+    assert any("Bull Climax" in str(f["value"]) for f in embed_en["fields"])
+
+
+def test_scanner_profit_ride_state_pruning_and_dry_run_isolation(
+    tmp_path: Path,
+) -> None:
+    """Dry-run never mutates _profit_ride_armed_symbols; live scan prunes removed holdings."""
+    rng = np.random.default_rng(77)
+    base_closes = 100.0 * np.exp(np.cumsum(rng.normal(0.0006, 0.0018, size=80)))
+    moderate_closes = base_closes.copy()
+    moderate_closes[-1] = moderate_closes[-2] * 1.0042
+    mod_df = _make_intraday_ohlcv(moderate_closes)
+    spy_df = _make_intraday_ohlcv(np.linspace(500.0, 520.0, len(mod_df)))
+    bull_regime = ss.RegimeSnapshot(
+        symbol="SPY",
+        bar_timestamp=mod_df.index[-1],
+        regime=0,
+        label="State 0: Calm Growth",
+        prob_calm=0.92,
+        prob_noisy=0.06,
+        prob_crash=0.02,
+    )
+
+    holdings_path = tmp_path / "holdings.json"
+    cfg_dry = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        holdings_state_path=holdings_path,
+        exit_zscore=1.0,
+        dry_run=True,
+    )
+    scanner_dry = ss.SignalScanner(
+        config=cfg_dry,
+        loader=MagicMock(),
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+    scanner_dry._evaluate_symbol_detail(
+        "NVDA",
+        mod_df,
+        bull_regime,
+        is_manual_holding=True,
+        position_entry_price=98.0,
+        regime_df=spy_df,
+    )
+    assert "NVDA" not in scanner_dry._profit_ride_armed_symbols
+
+    # Live scan prunes symbols removed from manual holdings outside the scanner
+    long_spy_df, _ = _make_regime_and_dip_bars(crash_tail=False)
+    n = len(long_spy_df)
+    nvda_closes = np.linspace(100.0, 105.0, n)
+    nvda_df = pd.DataFrame(
+        {
+            "open": nvda_closes,
+            "high": nvda_closes * 1.002,
+            "low": nvda_closes * 0.998,
+            "close": nvda_closes,
+            "volume": np.full(n, 1_000_000.0),
+        },
+        index=long_spy_df.index,
+    )
+    now_ok = ss.get_bar_close_time_utc(long_spy_df.index[-1], "1h") + timedelta(seconds=10)
+    loader = MagicMock()
+    loader.update_watchlist_history.return_value = {
+        "SPY": {"1h": long_spy_df},
+        "NVDA": {"1h": nvda_df},
+    }
+    loader.get_realtime_quotes.return_value = pd.DataFrame(
+        {"last_price": [105.0], "net_percent_change": [0.1]},
+        index=pd.Index(["NVDA"], name="symbol"),
+    )
+    cfg_live = ss.ScannerConfig(
+        watchlist=("NVDA",),
+        regime_symbol="SPY",
+        regime_mode="fixed",
+        timeframe="1h",
+        data_dir=tmp_path,
+        cooldown_state_path=tmp_path / "cd.json",
+        holdings_state_path=holdings_path,
+        hmm_vol_window=15,
+        hmm_min_train_bars=120,
+        hmm_retrain_interval=15,
+        dry_run=False,
+    )
+    scanner_live = ss.SignalScanner(
+        config=cfg_live,
+        loader=loader,
+        notifier=ss.DiscordNotifier(webhook_url="", dry_run=True),
+    )
+    scanner_live._profit_ride_armed_symbols.update({"NVDA", "REMOVED_SYM"})
+    scanner_live.run_scan_cycle(now_utc=now_ok)
+    assert scanner_live._profit_ride_armed_symbols == set()
+
+
+
+
 
 

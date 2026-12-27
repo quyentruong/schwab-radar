@@ -21,7 +21,7 @@ from radar.data import (
 )
 from radar.execution import PaperAccountSnapshot, TradeExecutionResult
 from radar.i18n import DEFAULT_LANGUAGE_MODE
-from radar.quant import CrashGuardConfig
+from radar.quant import BullExitConfig, CrashGuardConfig
 from radar.telemetry import SymbolEvaluationRecord
 
 SUPPORTED_SCANNER_TIMEFRAMES: tuple[str, ...] = ("15m", "1h")
@@ -103,8 +103,12 @@ class ScannerConfig:
     alert_on_exit: bool = False
     alert_on_crash_exit: bool = True
 
-    # Crash & Event Risk Shields (Layer 1, 2a, 2b)
+    # Crash & Event Risk Shields (Layer 1, 2a, 2b) + Bull Dynamic Exit
     crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    bull_exit: BullExitConfig = field(default_factory=BullExitConfig)
+    bull_max_news_score: int = 1
+    holdings_state_path: Path | None = None
+    held_symbols: tuple[str, ...] = ()
     earnings_blackout_enabled: bool = True
     earnings_blackout_days_before: int = 2
     earnings_blackout_days_after: int = 1
@@ -183,6 +187,8 @@ class SignalEvent:
     regime: RegimeSnapshot
     param_source: str = "default"
     exit_reason: str | None = None
+    base_exit_threshold: float | None = None
+    bull_exit_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +241,9 @@ class _SymbolEvalDetail:
     error_message: str | None = None
     entry_zscore: float | None = None
     exit_zscore: float | None = None
+    base_exit_zscore: float | None = None
+    bull_exit_active: bool = False
+    is_owned_position: bool = False
     param_source: str = "default"
     guard_reason: str | None = None
     bad_news_headline: str | None = None

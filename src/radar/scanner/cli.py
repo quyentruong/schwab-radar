@@ -42,7 +42,7 @@ from radar.i18n import (
     resolve_effective_language,
     t,
 )
-from radar.quant import CrashGuardConfig
+from radar.quant import BullExitConfig, CrashGuardConfig
 from radar.scanner.engine import SignalScanner
 from radar.scanner.models import (
     DEFAULT_MAX_BAR_LAG_SECONDS,
@@ -211,6 +211,23 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=float,
         default=12.0,
         help="Lookback hours for live bad-news scanning (default: 12.0)",
+    )
+    parser.add_argument(
+        "--no-bull-exit",
+        action="store_true",
+        help="Disable Bull-Regime Dynamic Exit Z-score expansion & Profit-Ride lock for owned stocks",
+    )
+    parser.add_argument(
+        "--bull-exit-boost",
+        type=float,
+        default=0.75,
+        help="Exit Z-score boost added for owned stocks during confirmed Bull Regime with clean news (default: 0.75)",
+    )
+    parser.add_argument(
+        "--held-symbols",
+        nargs="+",
+        default=None,
+        help="Optional manually held ticker symbols to monitor for EXIT & Bull Profit-Ride (merged with data/holdings.json)",
     )
     parser.add_argument(
         "--enable-paper-trade",
@@ -536,6 +553,15 @@ def run_from_args(args: argparse.Namespace) -> int:
         hmm_crash_prob_threshold=float(args.crash_prob_threshold),
         min_entry_zscore=(float(args.min_entry_z) if args.min_entry_z is not None else None),
     )
+    bull_exit_cfg = BullExitConfig(
+        enabled=not bool(getattr(args, "no_bull_exit", False)),
+        exit_z_boost=float(getattr(args, "bull_exit_boost", 0.75)),
+    )
+    held_cli_symbols = (
+        normalize_symbols(args.held_symbols)
+        if getattr(args, "held_symbols", None)
+        else ()
+    )
     earnings_enabled = not args.no_earnings_blackout
     news_enabled = not args.no_news_guard
 
@@ -560,6 +586,9 @@ def run_from_args(args: argparse.Namespace) -> int:
         alert_on_exit=args.alert_on_exit,
         alert_on_crash_exit=not args.no_crash_exit_alerts,
         crash_guard=crash_guard_cfg,
+        bull_exit=bull_exit_cfg,
+        holdings_state_path=data_dir / "holdings.json",
+        held_symbols=held_cli_symbols,
         earnings_blackout_enabled=earnings_enabled,
         earnings_cache_path=(data_dir / "earnings_calendar.json" if earnings_enabled else None),
         news_guard_enabled=news_enabled,

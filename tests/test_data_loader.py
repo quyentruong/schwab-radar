@@ -665,3 +665,48 @@ def test_watchlist_store_hides_stale_removed_and_data_cli_uses_overlay(
     )
     assert data_cli.run_from_args(args) == 0
     assert captured_symbols == [("SPY", "NVDA", "TSLA")]
+
+
+def test_holdings_store_atomic_persistence_and_hot_reload(tmp_path: Path) -> None:
+    """HoldingsStore persists atomically, hot-reloads across instances, and validates input."""
+    path = tmp_path / "holdings.json"
+    writer = dl.HoldingsStore(state_path=path)
+    reader = dl.HoldingsStore(state_path=path)
+
+    assert reader.load_symbols() == ()
+    changed, skipped, all_syms = writer.add_symbols(
+        ["nvda"], avg_entry_price=120.25, updated_by="pytest", note="swing"
+    )
+    assert changed == ("NVDA",)
+    assert skipped == ()
+    assert all_syms == ("NVDA",)
+
+    # Second instance hot-reloads from disk automatically
+    rec = reader.get_holding("NVDA")
+    assert rec is not None
+    assert rec.avg_entry_price == pytest.approx(120.25)
+    assert rec.note == "swing"
+
+    # Re-adding without changes is skipped; updating price persists
+    changed2, skipped2, _ = writer.add_symbols(["NVDA"])
+    assert changed2 == ()
+    assert skipped2 == ("NVDA",)
+
+    changed3, _, _ = writer.add_symbols(["NVDA"], avg_entry_price=125.0)
+    assert changed3 == ("NVDA",)
+    rec_updated = reader.get_holding("NVDA")
+    assert rec_updated is not None
+    assert rec_updated.avg_entry_price == pytest.approx(125.0)
+
+    with pytest.raises(ValueError, match="single symbol"):
+        writer.add_symbols(["AAPL", "MSFT"], avg_entry_price=150.0)
+    with pytest.raises(ValueError, match="> 0"):
+        writer.add_symbols(["AAPL"], avg_entry_price=-5.0)
+
+    removed, not_found, remaining = writer.remove_symbols(["NVDA", "MISSING"])
+    assert removed == ("NVDA",)
+    assert not_found == ("MISSING",)
+    assert remaining == ()
+    assert not path.exists()
+    assert reader.load_symbols() == ()
+

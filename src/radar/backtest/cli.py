@@ -22,7 +22,7 @@ from radar.data import (
     normalize_symbols,
     parse_watchlist,
 )
-from radar.quant import CrashGuardConfig
+from radar.quant import BullExitConfig, CrashGuardConfig
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +150,12 @@ def _build_backtest_config(
         stop_loss_atr_mult=(float(stop_loss_atr) if stop_loss_atr is not None and stop_loss_atr > 0 else None),
         shock_cooldown_bars=int(shock_cooldown),
     )
+    no_bull_exit = bool(getattr(args, "no_bull_exit", False))
+    bull_exit_boost = float(getattr(args, "bull_exit_boost", 0.75))
+    bull_exit_cfg = BullExitConfig(
+        enabled=not no_bull_exit,
+        exit_z_boost=bull_exit_boost,
+    )
 
     return BacktestConfig(
         target_symbol=symbol,
@@ -169,6 +175,7 @@ def _build_backtest_config(
         slippage_rate=args.slippage_bps / 10_000.0,
         exit_on_crash_regime=args.exit_on_crash,
         crash_guard=crash_guard_cfg,
+        bull_exit=bull_exit_cfg,
     )
 
 
@@ -296,6 +303,17 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=int,
         default=3,
         help="Bars to block BUY after a stock or market shock (default: 3)",
+    )
+    parser.add_argument(
+        "--no-bull-exit",
+        action="store_true",
+        help="Disable Bull-Regime Dynamic Exit Z-score expansion & Profit-Ride lock in Scenario B",
+    )
+    parser.add_argument(
+        "--bull-exit-boost",
+        type=float,
+        default=0.75,
+        help="Exit Z-score boost added during confirmed Bull Regime in Scenario B (default: 0.75)",
     )
     parser.add_argument(
         "--output",

@@ -41,7 +41,7 @@ from radar.i18n import (
     normalize_language_mode,
     t,
 )
-from radar.quant import CrashGuardConfig
+from radar.quant import BullExitConfig, CrashGuardConfig
 from radar.scanner import (
     DEFAULT_COOLDOWN_PATH,
     DISCORD_COLOR_ALERT_RED,
@@ -166,6 +166,9 @@ class BotConfig:
     auto_fetch_missing_cache: bool = True
     radar_live_quotes: bool = True
     crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    bull_exit: BullExitConfig = field(default_factory=BullExitConfig)
+    bull_max_news_score: int = 1
+    holdings_path: Path | None = None
     earnings_blackout_enabled: bool = True
     earnings_blackout_days_before: int = 2
     earnings_blackout_days_after: int = 1

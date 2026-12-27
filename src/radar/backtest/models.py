@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from radar.data import DEFAULT_DATA_DIR
-from radar.quant import CrashGuardConfig
+from radar.quant import BullExitConfig, CrashGuardConfig
 
 DEFAULT_OUTPUT_DIR = Path("outputs")
 
@@ -51,6 +51,7 @@ class BacktestConfig:
     initial_capital: float = 100_000.0
     exit_on_crash_regime: bool = False
     crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    bull_exit: BullExitConfig = field(default_factory=BullExitConfig)
 
 
 @dataclass(frozen=True)

@@ -29,6 +29,8 @@ from radar.bot.inspectors import (
 )
 from radar.bot.services import (
     BacktestCommandResult,
+    HoldingsMutationResult,
+    HoldingsStatusSnapshot,
     MultiBacktestCommandResult,
     ParamsTuneCommandResult,
     RadarSnapshot,
@@ -204,6 +206,8 @@ def _radar_row_note(
         return t("bot.embed.radar.note_buy", lang=lang)
     if status == "EXIT":
         return t("bot.embed.radar.note_exit", lang=lang)
+    if status == "BULL_RIDE":
+        return t("bot.embed.radar.note_bull_ride", lang=lang)
     if status == "BLOCKED_HMM":
         return t("bot.embed.radar.note_blocked_hmm", lang=lang)
     if status == "BLOCKED_SHOCK":
@@ -349,7 +353,35 @@ def _format_radar_signal_reason(
             entry_z=entry_str,
             remaining=rem_str,
         )
+    if status == "BULL_RIDE":
+        base_z = (
+            row.base_exit_zscore
+            if row.base_exit_zscore is not None
+            else snapshot.exit_zscore
+        )
+        return t(
+            "bot.embed.radar.reason_bull_ride",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            base_exit_z=f"{base_z:+.2f}",
+            exit_z=exit_str,
+            trend=trend_str,
+        )
     if status == "EXIT":
+        if (
+            row.base_exit_zscore is not None
+            and abs(exit_z - row.base_exit_zscore) > 1e-6
+        ):
+            return t(
+                "bot.embed.radar.reason_exit_bull",
+                lang=lang,
+                symbol=row.symbol,
+                z=z_str,
+                exit_z=exit_str,
+                base_exit_z=f"{row.base_exit_zscore:+.2f}",
+                trend=trend_str,
+            )
         return t(
             "bot.embed.radar.reason_exit",
             lang=lang,
@@ -2188,3 +2220,165 @@ class RestartConfirmView(discord.ui.View):
             content=t("bot.view.restart.cancelled", lang=self.lang), view=self
         )
         self.stop()
+
+
+def build_holdings_status_embed(
+    snapshot: HoldingsStatusSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/holdings list``."""
+    clean_lang = normalize_language(lang)
+    count = len(snapshot.holdings)
+    embed = discord.Embed(
+        title=t(
+            "bot.embed.holdings.title_status",
+            lang=clean_lang,
+            count=count,
+            max_size=snapshot.max_size,
+        ),
+        color=DISCORD_COLOR_CALM if count > 0 else DISCORD_COLOR_NOISY,
+        timestamp=datetime.now(timezone.utc),
+    )
+    bull_status = (
+        t("bot.embed.holdings.bull_on", lang=clean_lang)
+        if snapshot.bull_exit_enabled
+        else t("bot.embed.holdings.bull_off", lang=clean_lang)
+    )
+    header_desc = t(
+        "bot.embed.holdings.status_desc",
+        lang=clean_lang,
+        bull_status=bull_status,
+        boost=f"{snapshot.bull_exit_boost:.2f}",
+        timeframe=snapshot.timeframe,
+    )
+    if not snapshot.holdings:
+        embed.description = (
+            header_desc
+            + "\n\n"
+            + t("bot.embed.holdings.status_empty", lang=clean_lang)
+        )
+        embed.set_footer(text=t("bot.embed.holdings.footer", lang=clean_lang))
+        return embed
+
+    embed.description = header_desc
+    cached_set = set(snapshot.cached_symbols)
+    lines: list[str] = []
+    for rec in snapshot.holdings[:30]:
+        badge = (
+            t("bot.embed.holdings.cache_ok", lang=clean_lang)
+            if rec.symbol in cached_set
+            else t("bot.embed.holdings.cache_missing", lang=clean_lang)
+        )
+        note_suffix = f" • _{rec.note}_" if rec.note else ""
+        if rec.avg_entry_price is not None:
+            lines.append(
+                t(
+                    "bot.embed.holdings.item_with_price",
+                    lang=clean_lang,
+                    symbol=rec.symbol,
+                    price=f"{rec.avg_entry_price:,.2f}",
+                    note_suffix=note_suffix,
+                    cache_badge=badge,
+                )
+            )
+        else:
+            lines.append(
+                t(
+                    "bot.embed.holdings.item_no_price",
+                    lang=clean_lang,
+                    symbol=rec.symbol,
+                    note_suffix=note_suffix,
+                    cache_badge=badge,
+                )
+            )
+    embed.add_field(
+        name=t("bot.embed.holdings.field_positions", lang=clean_lang),
+        value="\n".join(lines)[:1024],
+        inline=False,
+    )
+    embed.set_footer(text=t("bot.embed.holdings.footer", lang=clean_lang))
+    return embed
+
+
+def build_holdings_mutation_embed(
+    result: HoldingsMutationResult,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/holdings add|remove|clear``."""
+    clean_lang = normalize_language(lang)
+    has_errors = bool(result.invalid or result.failed_validation)
+    color = (
+        DISCORD_COLOR_NOISY
+        if has_errors and not result.changed
+        else DISCORD_COLOR_CALM
+    )
+    count = len(result.holdings)
+
+    if result.action == "clear":
+        embed = discord.Embed(
+            title=t("bot.embed.holdings.title_clear", lang=clean_lang),
+            description=t(
+                "bot.embed.holdings.clear_desc",
+                lang=clean_lang,
+                removed=result.cleared_count,
+            ),
+            color=DISCORD_COLOR_CALM,
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_footer(text=t("bot.embed.holdings.footer", lang=clean_lang))
+        return embed
+
+    title_key = (
+        "bot.embed.holdings.title_add"
+        if result.action == "add"
+        else "bot.embed.holdings.title_remove"
+    )
+    embed = discord.Embed(
+        title=t(title_key, lang=clean_lang, count=count),
+        color=color,
+        timestamp=datetime.now(timezone.utc),
+    )
+    if result.changed:
+        field_key = (
+            "bot.embed.holdings.field_changed"
+            if result.action == "add"
+            else "bot.embed.holdings.field_removed"
+        )
+        embed.add_field(
+            name=t(field_key, lang=clean_lang),
+            value=", ".join(f"`{s}`" for s in result.changed)[:1024],
+            inline=False,
+        )
+    if result.skipped:
+        embed.add_field(
+            name=t("bot.embed.holdings.field_skipped", lang=clean_lang),
+            value=", ".join(f"`{s}`" for s in result.skipped)[:1024],
+            inline=False,
+        )
+    if result.invalid or result.failed_validation:
+        bad_lines: list[str] = [f"`{tok}`" for tok in result.invalid]
+        for sym, err in result.failed_validation:
+            bad_lines.append(f"`{sym}`: {err[:160]}")
+        embed.add_field(
+            name=t("bot.embed.holdings.field_invalid", lang=clean_lang),
+            value="\n".join(bad_lines)[:1024],
+            inline=False,
+        )
+    if result.holdings:
+        active_str = ", ".join(
+            (
+                f"`{r.symbol}` (`${r.avg_entry_price:,.2f}`)"
+                if r.avg_entry_price is not None
+                else f"`{r.symbol}`"
+            )
+            for r in result.holdings
+        )
+        embed.add_field(
+            name=t("bot.embed.holdings.field_positions", lang=clean_lang),
+            value=active_str[:1024],
+            inline=False,
+        )
+    embed.set_footer(text=t("bot.embed.holdings.footer", lang=clean_lang))
+    return embed

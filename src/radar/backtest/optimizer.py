@@ -25,6 +25,8 @@ from radar.data import (
     validate_symbol_token,
 )
 from radar.quant import (
+    BullExitConfig,
+    BullExitEvaluator,
     CrashGuardConfig,
     CrashGuardEvaluator,
     HMMRegimeFilter,
@@ -66,6 +68,7 @@ class AutoTuneConfig:
     initial_capital: float = 100_000.0
     exit_on_crash_regime: bool = False
     crash_guard: CrashGuardConfig = field(default_factory=CrashGuardConfig)
+    bull_exit: BullExitConfig = field(default_factory=BullExitConfig)
 
     # Fixed Tier 1 HMM settings (aligned with BacktestConfig / ScannerConfig defaults)
     hmm_n_states: int = 3
@@ -317,6 +320,7 @@ def tune_symbol_params(
         initial_capital=cfg.initial_capital,
         exit_on_crash_regime=cfg.exit_on_crash_regime,
         crash_guard=cfg.crash_guard,
+        bull_exit=cfg.bull_exit,
     )
 
     if regime_df is None or target_df is None:
@@ -382,6 +386,8 @@ def tune_symbol_params(
     # Shared base DataFrame with regime + causal crash guard columns; swap kalman_zscore per (Q, R, window).
     base_market_df = target_df[["open", "close"]].copy()
     base_market_df["regime"] = active_hmm_out["regime"].fillna(-1).astype(int)
+    if "prob_calm" in active_hmm_out.columns:
+        base_market_df["prob_calm"] = active_hmm_out["prob_calm"].to_numpy(dtype=float)
     if "prob_crash" in active_hmm_out.columns:
         base_market_df["prob_crash"] = active_hmm_out["prob_crash"].to_numpy(dtype=float)
     guard_out = CrashGuardEvaluator(cfg.crash_guard).transform_causal(
@@ -391,13 +397,31 @@ def tune_symbol_params(
     for col in guard_out.columns:
         base_market_df[col] = guard_out[col]
 
+    bull_eval = BullExitEvaluator(cfg.bull_exit)
+    bull_cache: dict[tuple[float, float, int], pd.DataFrame] = {
+        key: bull_eval.transform_causal(
+            target_df=target_df,
+            kalman_trend=k_df["kalman_trend"],
+            regime_df=regime_df,
+        )
+        for key, k_df in kalman_cache.items()
+    }
+
+    def _apply_kalman_key(key: tuple[float, float, int]) -> None:
+        k_df = kalman_cache[key]
+        b_df = bull_cache[key]
+        base_market_df["kalman_zscore"] = k_df["kalman_zscore"]
+        base_market_df["kalman_trend"] = k_df["kalman_trend"]
+        base_market_df["regime_above_sma"] = b_df["regime_above_sma"]
+        base_market_df["kalman_trend_rising"] = b_df["kalman_trend_rising"]
+
     # Evaluate Baseline Default on Holdout Validation (and cache its DataFrame).
     base_key = (
         cfg.baseline_params.kalman_process_var,
         cfg.baseline_params.kalman_measurement_var,
         cfg.baseline_params.kalman_zscore_window,
     )
-    base_market_df["kalman_zscore"] = kalman_cache[base_key]["kalman_zscore"]
+    _apply_kalman_key(base_key)
     baseline_val_metrics = _evaluate_params_slice(
         base_market_df,
         eval_start_idx=split_idx,
@@ -416,9 +440,7 @@ def tune_symbol_params(
     grid_size = 0
     for qi, q_val in enumerate(cfg.kalman_process_vars):
         for wi, win in enumerate(cfg.kalman_zscore_windows):
-            base_market_df["kalman_zscore"] = kalman_cache[
-                (q_val, cfg.kalman_measurement_var, win)
-            ]["kalman_zscore"]
+            _apply_kalman_key((q_val, cfg.kalman_measurement_var, win))
             for ei, ez in enumerate(cfg.entry_zscores):
                 for xi, xz in enumerate(cfg.exit_zscores):
                     if ez >= xz:
@@ -508,7 +530,7 @@ def tune_symbol_params(
             cand.params.kalman_measurement_var,
             cand.params.kalman_zscore_window,
         )
-        base_market_df["kalman_zscore"] = kalman_cache[key]["kalman_zscore"]
+        _apply_kalman_key(key)
         val_metrics = _evaluate_params_slice(
             base_market_df,
             eval_start_idx=split_idx,

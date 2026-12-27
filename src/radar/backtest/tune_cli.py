@@ -23,6 +23,7 @@ from radar.data import (
     WatchlistStore,
     load_default_watchlist,
 )
+from radar.quant import BullExitConfig
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,17 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--exit-on-crash",
         action="store_true",
         help="Force exit open long during tuning if HMM enters State 2",
+    )
+    parser.add_argument(
+        "--no-bull-exit",
+        action="store_true",
+        help="Disable Bull-Regime Dynamic Exit Z-score expansion during auto-tuning",
+    )
+    parser.add_argument(
+        "--bull-exit-boost",
+        type=float,
+        default=0.75,
+        help="Exit Z-score boost added during confirmed Bull Regime (default: 0.75)",
     )
     parser.add_argument(
         "--data-dir",
@@ -216,6 +228,10 @@ def run_from_args(args: argparse.Namespace) -> int:
         target_symbols = wl_store.load()
 
     apply_changes = not bool(args.dry_run)
+    bull_cfg = BullExitConfig(
+        enabled=not bool(getattr(args, "no_bull_exit", False)),
+        exit_z_boost=float(getattr(args, "bull_exit_boost", 0.75)),
+    )
     cfg = AutoTuneConfig(
         timeframe=args.timeframe,
         data_dir=data_dir,
@@ -230,6 +246,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         max_val_drawdown_pct=args.max_val_dd,
         slippage_rate=args.slippage_bps / 10_000.0,
         exit_on_crash_regime=args.exit_on_crash,
+        bull_exit=bull_cfg,
     )
     regime_store = RegimeMapStore(state_path=data_dir / "regime_map.json")
     results, failed = tune_watchlist_params(

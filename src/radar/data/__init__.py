@@ -59,6 +59,13 @@ from radar.data.news import (
     score_headline,
 )
 from radar.data.factory import create_data_loader
+from radar.data.holdings import (
+    DEFAULT_HOLDINGS_PATH,
+    HOLDINGS_SCHEMA_VERSION,
+    MAX_HOLDINGS_SIZE,
+    HoldingRecord,
+    HoldingsStore,
+)
 from radar.data.resampling import (
     QUOTE_COLUMNS,
     QUOTE_NUMERIC_COLUMNS,
@@ -125,6 +132,7 @@ __all__ = [
     "DEFAULT_DAILY_LOOKBACK",
     "DEFAULT_DATA_DIR",
     "DEFAULT_EARNINGS_CACHE_PATH",
+    "DEFAULT_HOLDINGS_PATH",
     "DEFAULT_HOURLY_LOOKBACK",
     "DEFAULT_NEWS_CACHE_PATH",
     "DEFAULT_NEWS_CRITICAL_THRESHOLD",
@@ -141,7 +149,11 @@ __all__ = [
     "EarningsBlackoutStatus",
     "EarningsCalendarStore",
     "FALLBACK_WATCHLIST",
+    "HOLDINGS_SCHEMA_VERSION",
+    "HoldingRecord",
+    "HoldingsStore",
     "INTRADAY_CHUNK_SIZE",
+    "MAX_HOLDINGS_SIZE",
     "MAX_WATCHLIST_SIZE",
     "KalmanParamSet",
     "MarketDataStore",

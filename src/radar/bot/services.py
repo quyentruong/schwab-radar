@@ -42,6 +42,8 @@ from radar.data import (
     AuthenticationError,
     DataLoaderError,
     EarningsCalendarStore,
+    HoldingRecord,
+    HoldingsStore,
     KalmanParamSet,
     MarketDataStore,
     NewsRiskMonitor,
@@ -60,9 +62,13 @@ from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradin
 from radar.i18n import DEFAULT_LANGUAGE, get_regime_label, normalize_language, t
 from radar.quant import (
     REGIME_COLORS,
+    BullExitConfig,
+    BullExitEvaluator,
     CrashGuardEvaluator,
     KalmanSignalGenerator,
+    evaluate_bull_exit,
     evaluate_entry_guard,
+    infer_causal_position_context,
 )
 from radar.scanner import (
     SUPPORTED_SCANNER_TIMEFRAMES,
@@ -130,6 +136,13 @@ class _RadarCandidate:
     quote_time_utc: pd.Timestamp | None
     shock_active: bool
     shock_reason: str
+    is_owned: bool = False
+    holding_entry_price: float | None = None
+    reg_above_sma: bool = True
+    trend_rising: bool = True
+    wave_crossed_base: bool = False
+    peak_close: float | None = None
+    entry_atr: float | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +161,9 @@ class RadarSymbolRow:
     regime_allows_long: bool | None = None
     entry_zscore: float | None = None
     exit_zscore: float | None = None
+    base_exit_zscore: float | None = None
+    bull_exit_active: bool = False
+    is_owned: bool = False
     param_source: str = "default"
     live_price: float | None = None
     daily_change_pct: float | None = None
@@ -256,6 +272,33 @@ class WatchlistMutationResult:
     failed_validation: tuple[tuple[str, str], ...]
     watchlist: tuple[str, ...]
     prefetched_timeframe: str | None = None
+
+
+@dataclass(frozen=True)
+class HoldingsStatusSnapshot:
+    """Snapshot of manually tracked owned positions and cache readiness."""
+
+    holdings: tuple[HoldingRecord, ...]
+    timeframe: str
+    cached_symbols: tuple[str, ...]
+    missing_cache_symbols: tuple[str, ...]
+    max_size: int
+    bull_exit_enabled: bool
+    bull_exit_boost: float
+
+
+@dataclass(frozen=True)
+class HoldingsMutationResult:
+    """Outcome of a ``/holdings add|remove|clear`` operation."""
+
+    action: str  # "add" | "remove" | "clear"
+    changed: tuple[str, ...]
+    skipped: tuple[str, ...]
+    invalid: tuple[str, ...]
+    failed_validation: tuple[tuple[str, str], ...]
+    holdings: tuple[HoldingRecord, ...]
+    prefetched_timeframe: str | None = None
+    cleared_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -649,6 +692,214 @@ class WatchlistService:
         )
 
 
+class HoldingsService:
+    """Manages persistent manually owned holdings (`data/holdings.json`) and cache pre-warming."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
+        secrets: Sequence[str] = (),
+    ) -> None:
+        self.config = config
+        self.store = MarketDataStore(
+            data_dir=config.data_dir, file_format=config.file_format
+        )
+        holdings_path = config.holdings_path or (config.data_dir / "holdings.json")
+        self.holdings_store = HoldingsStore(state_path=holdings_path)
+        self._loader_factory = loader_factory or _default_loader_factory
+        self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
+        self._fetch_lock = threading.Lock()
+
+    def _validate_and_prefetch(
+        self,
+        symbols: Sequence[str],
+        timeframe: str,
+        *,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
+        if not symbols:
+            return (), ()
+        valid_symbols: list[str] = []
+        failed: list[tuple[str, str]] = []
+        loader: _HistoryDataLoader | None = None
+        with self._fetch_lock:
+            try:
+                loader = self._loader_factory(self.store)
+                for idx, sym in enumerate(symbols):
+                    try:
+                        df = loader.update_symbol_history(sym, timeframe=timeframe)
+                        if df is None or df.empty:
+                            failed.append(
+                                (
+                                    sym,
+                                    t(
+                                        "bot.err.no_data_returned",
+                                        lang=lang,
+                                        timeframe=timeframe,
+                                    ),
+                                )
+                            )
+                            continue
+                        valid_symbols.append(sym)
+                    except AuthenticationError as exc:
+                        safe_err = redact_secrets(str(exc), self.secrets)
+                        for remaining in symbols[idx:]:
+                            failed.append((remaining, safe_err))
+                        break
+                    except (DataLoaderError, ValueError, OSError) as exc:
+                        failed.append((sym, redact_secrets(str(exc), self.secrets)))
+            except (DataLoaderError, ValueError, OSError) as exc:
+                safe_err = redact_secrets(str(exc), self.secrets)
+                for sym in symbols:
+                    failed.append((sym, safe_err))
+            finally:
+                close_fn = getattr(loader, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        return tuple(valid_symbols), tuple(failed)
+
+    def get_status(self, timeframe: str | None = None) -> HoldingsStatusSnapshot:
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        records = tuple(self.holdings_store.list_holdings().values())
+        cached: list[str] = []
+        missing: list[str] = []
+        for rec in records:
+            if _is_symbol_cached(self.store, rec.symbol, tf):
+                cached.append(rec.symbol)
+            else:
+                missing.append(rec.symbol)
+        return HoldingsStatusSnapshot(
+            holdings=records,
+            timeframe=tf,
+            cached_symbols=tuple(cached),
+            missing_cache_symbols=tuple(missing),
+            max_size=self.holdings_store.max_size,
+            bull_exit_enabled=self.config.bull_exit.enabled,
+            bull_exit_boost=self.config.bull_exit.exit_z_boost,
+        )
+
+    def add_symbols(
+        self,
+        raw_symbols: str,
+        *,
+        entry_price: float | None = None,
+        note: str | None = None,
+        validate: bool = True,
+        timeframe: str | None = None,
+        updated_by: str | None = None,
+        lang: str = DEFAULT_LANGUAGE,
+    ) -> HoldingsMutationResult:
+        clean_lang = normalize_language(lang)
+        tf = (timeframe or self.config.timeframe).strip().lower()
+        if tf not in SUPPORTED_TIMEFRAMES:
+            raise ValueError(
+                f"Unsupported timeframe '{tf}'. Expected {SUPPORTED_TIMEFRAMES}."
+            )
+        valid_tokens, invalid_tokens = parse_symbol_tokens(raw_symbols)
+        if entry_price is not None and len(valid_tokens) > 1:
+            raise ValueError(t("bot.err.holdings_entry_price_multi", lang=clean_lang))
+
+        current_map = self.holdings_store.list_holdings()
+        if not valid_tokens:
+            return HoldingsMutationResult(
+                action="add",
+                changed=(),
+                skipped=(),
+                invalid=invalid_tokens,
+                failed_validation=(),
+                holdings=tuple(current_map.values()),
+            )
+
+        new_syms = [s for s in valid_tokens if s not in current_map]
+        projected = len(current_map) + len(new_syms)
+        if projected > self.holdings_store.max_size:
+            raise ValueError(
+                t(
+                    "bot.err.holdings_limit",
+                    lang=clean_lang,
+                    max_size=self.holdings_store.max_size,
+                    projected=projected,
+                )
+            )
+
+        failed_validation: tuple[tuple[str, str], ...] = ()
+        did_prefetch = False
+        to_save: Sequence[str] = valid_tokens
+        if validate:
+            uncached = tuple(
+                s for s in new_syms if not _is_symbol_cached(self.store, s, tf)
+            )
+            if uncached:
+                did_prefetch = True
+                _, failed_validation = self._validate_and_prefetch(
+                    uncached, tf, lang=clean_lang
+                )
+                failed_set = {sym for sym, _ in failed_validation}
+                to_save = tuple(s for s in valid_tokens if s not in failed_set)
+
+        if to_save:
+            changed_now, already_present, _ = self.holdings_store.add_symbols(
+                to_save,
+                avg_entry_price=entry_price,
+                updated_by=updated_by,
+                note=note,
+            )
+        else:
+            changed_now, already_present = (), ()
+
+        return HoldingsMutationResult(
+            action="add",
+            changed=changed_now,
+            skipped=already_present,
+            invalid=invalid_tokens,
+            failed_validation=failed_validation,
+            holdings=tuple(self.holdings_store.list_holdings().values()),
+            prefetched_timeframe=tf if did_prefetch else None,
+        )
+
+    def remove_symbols(
+        self,
+        raw_symbols: str,
+    ) -> HoldingsMutationResult:
+        valid_tokens, invalid_tokens = parse_symbol_tokens(raw_symbols)
+        if not valid_tokens:
+            return HoldingsMutationResult(
+                action="remove",
+                changed=(),
+                skipped=(),
+                invalid=invalid_tokens,
+                failed_validation=(),
+                holdings=tuple(self.holdings_store.list_holdings().values()),
+            )
+        removed_now, not_found, _ = self.holdings_store.remove_symbols(valid_tokens)
+        return HoldingsMutationResult(
+            action="remove",
+            changed=removed_now,
+            skipped=not_found,
+            invalid=invalid_tokens,
+            failed_validation=(),
+            holdings=tuple(self.holdings_store.list_holdings().values()),
+        )
+
+    def clear(self) -> HoldingsMutationResult:
+        cleared = self.holdings_store.clear()
+        return HoldingsMutationResult(
+            action="clear",
+            changed=(),
+            skipped=(),
+            invalid=(),
+            failed_validation=(),
+            holdings=(),
+            cleared_count=cleared,
+        )
+
+
 class QuantRadarService:
     """Causal quant inference and visualization over OHLCV cache (auto-hydrates on miss)."""
 
@@ -676,7 +927,10 @@ class QuantRadarService:
             config.data_dir / "symbol_params.json"
         )
         self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
+        holdings_path = config.holdings_path or (config.data_dir / "holdings.json")
+        self.holdings_store = HoldingsStore(state_path=holdings_path)
         self.crash_guard_evaluator = CrashGuardEvaluator(config.crash_guard)
+        self.bull_exit_evaluator = BullExitEvaluator(config.bull_exit)
         self.cooldown_manager = cooldown_manager or AlertCooldownManager(
             cooldown_hours=config.cooldown_hours,
             state_path=config.cooldown_path,
@@ -941,23 +1195,32 @@ class QuantRadarService:
                 if callable(close_fn):
                     close_fn()
 
+    def _compute_crash_guard_context(
+        self,
+        sym_df: pd.DataFrame,
+        regime_df: pd.DataFrame | None,
+    ) -> tuple[bool, str, pd.Series | None]:
+        """Compute causal OHLCV shock cooldown status and ATR series matching SignalScanner."""
+        try:
+            cg_out = self.crash_guard_evaluator.transform_causal(sym_df, regime_df)
+            if cg_out.empty:
+                return False, "", None
+            last = cg_out.iloc[-1]
+            active = bool(last["shock_cooldown_active"])
+            reason = str(last["shock_reason"] or "")
+            return active, reason, cg_out["atr"]
+        except Exception as exc:
+            logger.warning("CrashGuard evaluation failed in /radar: %s", exc)
+            return False, "", None
+
     def _compute_shock_flags(
         self,
         sym_df: pd.DataFrame,
         regime_df: pd.DataFrame | None,
     ) -> tuple[bool, str]:
         """Compute latest causal OHLCV shock cooldown status matching SignalScanner."""
-        try:
-            cg_out = self.crash_guard_evaluator.transform_causal(sym_df, regime_df)
-            if cg_out.empty:
-                return False, ""
-            last = cg_out.iloc[-1]
-            active = bool(last["shock_cooldown_active"])
-            reason = str(last["shock_reason"] or "")
-            return active, reason
-        except Exception as exc:
-            logger.warning("CrashGuard evaluation failed in /radar: %s", exc)
-            return False, ""
+        active, reason, _ = self._compute_crash_guard_context(sym_df, regime_df)
+        return active, reason
 
     def _evaluate_radar_row_gate(
         self,
@@ -1064,6 +1327,7 @@ class QuantRadarService:
             )
 
         params = ResolvedQuantParams.from_config(self.config, overrides)
+        manual_holdings = self.holdings_store.list_holdings()
         if symbols is not None and symbols.strip():
             valid_syms, invalid_syms = parse_symbol_tokens(symbols)
             if invalid_syms:
@@ -1075,7 +1339,12 @@ class QuantRadarService:
                 raise ValueError(t("bot.err.invalid_symbol", lang=clean_lang))
             active_watchlist = valid_syms
         else:
-            active_watchlist = self._get_active_watchlist()
+            base_wl = self._get_active_watchlist()
+            active_watchlist = (
+                normalize_symbols((*base_wl, *manual_holdings.keys()))
+                if manual_holdings
+                else base_wl
+            )
 
         has_explicit_regime = (
             overrides is not None and overrides.regime_symbol is not None
@@ -1324,9 +1593,46 @@ class QuantRadarService:
                 )
                 continue
 
-            shock_active, shock_reason = self._compute_shock_flags(
+            shock_active, shock_reason, atr_series = self._compute_crash_guard_context(
                 sym_df, sym_regime_df
             )
+            holding_rec = manual_holdings.get(sym)
+            is_owned = holding_rec is not None
+            reg_above_sma = True
+            trend_rising = True
+            wave_crossed = False
+            peak_close: float | None = None
+            entry_atr: float | None = None
+            if is_owned:
+                bull_df = self.bull_exit_evaluator.transform_causal(
+                    target_df=sym_df,
+                    kalman_trend=k_out["kalman_trend"],
+                    regime_df=sym_regime_df,
+                )
+                if not bull_df.empty:
+                    last_b = bull_df.iloc[-1]
+                    reg_above_sma = bool(last_b["regime_above_sma"])
+                    trend_rising = bool(last_b["kalman_trend_rising"])
+                resolved_px = (
+                    q_live_px
+                    if q_live_px is not None
+                    and math.isfinite(q_live_px)
+                    and q_live_px > 0.0
+                    else close_px
+                )
+                peak_close, entry_atr, wave_crossed = infer_causal_position_context(
+                    symbol_df=sym_df,
+                    kalman_out=k_out,
+                    atr_series=atr_series,
+                    entry_zscore=kp.entry_zscore,
+                    base_exit_zscore=kp.exit_zscore,
+                    position_entry_price=(
+                        holding_rec.avg_entry_price if holding_rec is not None else None
+                    ),
+                    resolved_price=resolved_px,
+                )
+                if zscore >= kp.exit_zscore or wave_crossed:
+                    news_candidates.append(sym)
             if zscore <= kp.entry_zscore:
                 prelim_allowed, _ = evaluate_entry_guard(
                     config=self.config.crash_guard,
@@ -1355,13 +1661,28 @@ class QuantRadarService:
                     quote_time_utc=q_ts,
                     shock_active=shock_active,
                     shock_reason=shock_reason,
+                    is_owned=is_owned,
+                    holding_entry_price=(
+                        holding_rec.avg_entry_price if holding_rec is not None else None
+                    ),
+                    reg_above_sma=reg_above_sma,
+                    trend_rising=trend_rising,
+                    wave_crossed_base=wave_crossed,
+                    peak_close=peak_close,
+                    entry_atr=entry_atr,
                 )
             )
 
         news_assessments: dict[str, Any] = {}
         if use_live_quotes and self.news_monitor is not None and news_candidates:
+            candidate_set = set(news_candidates)
+            candidate_regimes = [
+                item.regime.symbol
+                for item in prelim_rows
+                if item.symbol in candidate_set
+            ]
             news_query_symbols = list(
-                dict.fromkeys([*news_candidates, params.regime_symbol])
+                dict.fromkeys([*news_candidates, *candidate_regimes, params.regime_symbol])
             )
             try:
                 news_assessments = self.news_monitor.assess_symbols(
@@ -1377,12 +1698,80 @@ class QuantRadarService:
         for item in prelim_rows:
             sym_regime = item.regime
             kp = item.kp
+            eff_exit_z = kp.exit_zscore
+            bull_active = False
+            bull_ride_holding = False
+            bull_should_exit = False
+            if item.is_owned:
+                e_blocked = False
+                if self.earnings_store is not None:
+                    try:
+                        ref_date = ref_utc.astimezone(TIMEZONE_ET).date()
+                        e_blocked = self.earnings_store.check_blackout(
+                            item.symbol,
+                            ref_date,
+                            days_before=self.config.earnings_blackout_days_before,
+                            days_after=self.config.earnings_blackout_days_after,
+                            allow_network=use_live_quotes,
+                        ).is_blocked
+                    except Exception:
+                        e_blocked = False
+                sym_n = news_assessments.get(item.symbol)
+                mac_n = news_assessments.get(sym_regime.symbol) or news_assessments.get(
+                    params.regime_symbol
+                )
+                sym_bad = bool(
+                    sym_n is not None
+                    and (sym_n.is_high_risk or sym_n.score > self.config.bull_max_news_score)
+                )
+                mac_bad = bool(
+                    mac_n is not None
+                    and mac_n.symbol != item.symbol
+                    and mac_n.is_high_risk
+                )
+                px_for_gain = (
+                    item.live_price
+                    if item.live_price is not None and math.isfinite(item.live_price)
+                    else item.close_px
+                )
+                gain_pct = (
+                    (px_for_gain / item.holding_entry_price - 1.0) * 100.0
+                    if item.holding_entry_price is not None
+                    and item.holding_entry_price > 0
+                    else None
+                )
+                bull_dec = evaluate_bull_exit(
+                    config=self.config.bull_exit,
+                    base_exit_zscore=kp.exit_zscore,
+                    zscore=item.zscore,
+                    regime=sym_regime.regime,
+                    prob_calm=sym_regime.prob_calm,
+                    prob_crash=sym_regime.prob_crash,
+                    shock_cooldown_active=item.shock_active,
+                    regime_above_sma=item.reg_above_sma,
+                    kalman_trend_rising=item.trend_rising,
+                    current_close=item.close_px,
+                    kalman_trend=item.trend,
+                    peak_close=item.peak_close,
+                    entry_atr=item.entry_atr,
+                    profit_ride_armed=item.wave_crossed_base,
+                    unrealized_gain_pct=gain_pct,
+                    news_clean=not (sym_bad or mac_bad),
+                    earnings_blocked=e_blocked,
+                )
+                eff_exit_z = bull_dec.effective_exit_zscore
+                bull_active = bull_dec.bull_active
+                bull_should_exit = bull_dec.should_exit
+                bull_ride_holding = bool(
+                    bull_dec.holding_ride_active and item.zscore >= kp.exit_zscore
+                )
+
             gate_status, gate_reason, gate_detail = self._evaluate_radar_row_gate(
                 symbol=item.symbol,
                 regime=sym_regime,
                 zscore=item.zscore,
                 entry_zscore=kp.entry_zscore,
-                exit_zscore=kp.exit_zscore,
+                exit_zscore=eff_exit_z,
                 shock_cooldown_active=item.shock_active,
                 shock_reason=item.shock_reason,
                 daily_change_pct=item.daily_change_pct,
@@ -1391,6 +1780,11 @@ class QuantRadarService:
                 news_assessments=news_assessments,
                 default_regime_symbol=params.regime_symbol,
             )
+            if item.is_owned and gate_status == "NONE":
+                if bull_should_exit:
+                    gate_status = "EXIT"
+                elif bull_ride_holding:
+                    gate_status = "BULL_RIDE"
             ok_rows.append(
                 RadarSymbolRow(
                     symbol=item.symbol,
@@ -1404,7 +1798,10 @@ class QuantRadarService:
                     regime=sym_regime.regime,
                     regime_allows_long=sym_regime.allows_long,
                     entry_zscore=kp.entry_zscore,
-                    exit_zscore=kp.exit_zscore,
+                    exit_zscore=eff_exit_z,
+                    base_exit_zscore=kp.exit_zscore,
+                    bull_exit_active=bull_active,
+                    is_owned=item.is_owned,
                     param_source=item.source,
                     live_price=item.live_price,
                     daily_change_pct=item.daily_change_pct,
@@ -1647,6 +2044,31 @@ class QuantRadarService:
             regime=regime_snap,
         )
 
+    def _resolve_bull_exit_config(
+        self,
+        *,
+        bull_exit: bool | None = None,
+        bull_exit_boost: float | None = None,
+    ) -> BullExitConfig:
+        base = self.config.bull_exit
+        enabled = base.enabled if bull_exit is None else bool(bull_exit)
+        boost = base.exit_z_boost if bull_exit_boost is None else float(bull_exit_boost)
+        return BullExitConfig(
+            enabled=enabled,
+            exit_z_boost=boost,
+            max_exit_zscore=base.max_exit_zscore,
+            min_prob_calm=base.min_prob_calm,
+            max_prob_crash=base.max_prob_crash,
+            regime_sma_window=base.regime_sma_window,
+            require_positive_kalman_slope=base.require_positive_kalman_slope,
+            profit_ride_lock_enabled=base.profit_ride_lock_enabled,
+            profit_ride_trailing_atr_mult=base.profit_ride_trailing_atr_mult,
+            profit_ride_trend_break_exit=base.profit_ride_trend_break_exit,
+            profit_ride_trend_break_max_zscore=base.profit_ride_trend_break_max_zscore,
+            profit_ride_min_unrealized_gain_pct=base.profit_ride_min_unrealized_gain_pct,
+            exit_armed_on_event_risk=base.exit_armed_on_event_risk,
+        )
+
     def run_cached_backtest(
         self,
         symbol: str,
@@ -1654,6 +2076,8 @@ class QuantRadarService:
         exit_on_crash: bool = False,
         *,
         slippage_bps: float | None = None,
+        bull_exit: bool | None = None,
+        bull_exit_boost: float | None = None,
         overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> BacktestCommandResult:
@@ -1706,6 +2130,9 @@ class QuantRadarService:
             exit_zscore=kp.exit_zscore,
             slippage_rate=effective_slippage_bps / 10_000.0,
             exit_on_crash_regime=exit_on_crash,
+            bull_exit=self._resolve_bull_exit_config(
+                bull_exit=bull_exit, bull_exit_boost=bull_exit_boost
+            ),
         )
         ab_result = run_ab_comparison(cfg)
         blocked_buys = _count_blocked_buys(ab_result)
@@ -1731,6 +2158,8 @@ class QuantRadarService:
         exit_on_crash: bool = False,
         *,
         slippage_bps: float | None = None,
+        bull_exit: bool | None = None,
+        bull_exit_boost: float | None = None,
         overrides: QuantOverrides | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> MultiBacktestCommandResult:
@@ -1833,6 +2262,9 @@ class QuantRadarService:
                 exit_zscore=kp.exit_zscore,
                 slippage_rate=effective_slippage_bps / 10_000.0,
                 exit_on_crash_regime=exit_on_crash,
+                bull_exit=self._resolve_bull_exit_config(
+                    bull_exit=bull_exit, bull_exit_boost=bull_exit_boost
+                ),
             )
             try:
                 ab_result = run_ab_comparison(cfg)
@@ -2240,6 +2672,8 @@ class DryRunScanService:
         provider: str | None = None,
         overrides: QuantOverrides | None = None,
         alert_on_exit: bool | None = None,
+        bull_exit: bool | None = None,
+        bull_exit_boost: float | None = None,
         max_bar_lag: float | None = None,
         lang: str = DEFAULT_LANGUAGE,
     ) -> tuple[int, str]:
@@ -2314,6 +2748,15 @@ class DryRunScanService:
                 cmd.append("--no-symbol-params")
         if alert_on_exit:
             cmd.append("--alert-on-exit")
+        if bull_exit is False:
+            cmd.append("--no-bull-exit")
+        if bull_exit_boost is not None:
+            boost_val = float(bull_exit_boost)
+            if not math.isfinite(boost_val) or boost_val < 0:
+                raise ValueError(
+                    f"bull_exit_boost ({boost_val}) must be finite and >= 0."
+                )
+            cmd.extend(["--bull-exit-boost", str(boost_val)])
         if max_bar_lag is not None:
             lag_val = float(max_bar_lag)
             if not math.isfinite(lag_val) or lag_val < 0:

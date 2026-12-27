@@ -508,3 +508,168 @@ def test_backtest_cli_auto_regime_mapping_and_summary_column(tmp_path: Path) -> 
     assert "Regime" in summary_text
     assert "XLF" in summary_text
 
+
+def test_bull_exit_truncation_invariance_and_profit_ride_backtest() -> None:
+    """BullExitEvaluator must be truncation-invariant and let Scenario B ride bull winners."""
+    spy_df, target_df = _generate_three_regime_prices(seed=17)
+    kalman_out = be.KalmanSignalGenerator(zscore_window=15).transform_causal(
+        target_df["close"]
+    )
+    evaluator = be.BullExitEvaluator(be.BullExitConfig())
+
+    cutoff = 250
+    full_bull = evaluator.transform_causal(
+        target_df=target_df,
+        kalman_trend=kalman_out["kalman_trend"],
+        regime_df=spy_df,
+    )
+    trunc_bull = evaluator.transform_causal(
+        target_df=target_df.iloc[:cutoff],
+        kalman_trend=kalman_out["kalman_trend"].iloc[:cutoff],
+        regime_df=spy_df.iloc[:cutoff],
+    )
+    np.testing.assert_array_equal(
+        full_bull["regime_above_sma"].iloc[:cutoff].to_numpy(),
+        trunc_bull["regime_above_sma"].to_numpy(),
+    )
+    np.testing.assert_array_equal(
+        full_bull["kalman_trend_rising"].iloc[:cutoff].to_numpy(),
+        trunc_bull["kalman_trend_rising"].to_numpy(),
+    )
+
+    bull_cfg = be.BullExitConfig(exit_z_boost=0.75, max_exit_zscore=2.5)
+    # 1. Bull active at Z=+1.30 (above base 1.0, below 1.75) -> hold & arm Profit-Ride
+    dec_hold = be.evaluate_bull_exit(
+        config=bull_cfg,
+        base_exit_zscore=1.0,
+        zscore=1.30,
+        regime=0,
+        prob_calm=0.90,
+        prob_crash=0.02,
+        regime_above_sma=True,
+        kalman_trend_rising=True,
+        current_close=105.0,
+        kalman_trend=102.0,
+    )
+    assert dec_hold.bull_active is True
+    assert dec_hold.effective_exit_zscore == pytest.approx(1.75)
+    assert dec_hold.should_exit is False
+    assert dec_hold.profit_ride_armed is True
+    assert dec_hold.holding_ride_active is True
+
+    # 2. Climax blow-off Z=+1.85 >= 1.75 -> bull_climax_exit
+    dec_climax = be.evaluate_bull_exit(
+        config=bull_cfg,
+        base_exit_zscore=1.0,
+        zscore=1.85,
+        regime=0,
+        prob_calm=0.90,
+        prob_crash=0.02,
+        regime_above_sma=True,
+        kalman_trend_rising=True,
+        profit_ride_armed=True,
+    )
+    assert dec_climax.should_exit is True
+    assert dec_climax.exit_reason == "bull_climax_exit"
+
+    # 3. Armed position breaks below Kalman trend with Z <= 0 -> bull_trend_lock_exit
+    dec_trend_lock = be.evaluate_bull_exit(
+        config=bull_cfg,
+        base_exit_zscore=1.0,
+        zscore=-0.10,
+        regime=0,
+        prob_calm=0.88,
+        prob_crash=0.03,
+        regime_above_sma=True,
+        kalman_trend_rising=True,
+        current_close=103.5,
+        kalman_trend=104.0,
+        profit_ride_armed=True,
+    )
+    assert dec_trend_lock.should_exit is True
+    assert dec_trend_lock.exit_reason == "bull_trend_lock_exit"
+
+    # 4. Bad news veto on armed position -> immediate bull_event_lock_exit
+    dec_news_veto = be.evaluate_bull_exit(
+        config=bull_cfg,
+        base_exit_zscore=1.0,
+        zscore=0.45,
+        regime=0,
+        prob_calm=0.90,
+        prob_crash=0.02,
+        profit_ride_armed=True,
+        news_clean=False,
+        news_veto_reason="bad_news:NVDA",
+    )
+    assert dec_news_veto.bull_active is False
+    assert dec_news_veto.effective_exit_zscore == pytest.approx(1.0)
+    assert dec_news_veto.should_exit is True
+    assert dec_news_veto.exit_reason == "bull_event_lock_exit"
+
+    # 4b. Armed position pulls back >= 2.0 * ATR from peak -> bull_atr_lock_exit
+    dec_atr_lock = be.evaluate_bull_exit(
+        config=be.BullExitConfig(exit_z_boost=0.75, profit_ride_trailing_atr_mult=2.0),
+        base_exit_zscore=1.0,
+        zscore=0.25,
+        regime=0,
+        prob_calm=0.90,
+        prob_crash=0.02,
+        regime_above_sma=True,
+        kalman_trend_rising=True,
+        current_close=114.0,
+        kalman_trend=110.0,
+        peak_close=120.0,
+        entry_atr=3.0,
+        profit_ride_armed=True,
+    )
+    assert dec_atr_lock.should_exit is True
+    assert dec_atr_lock.exit_reason == "bull_atr_lock_exit"
+
+    # 5. Synthetic backtest: Bull Exit holds through Z=+1.25 at bar 3 and captures rally to 120 at bar 5
+    idx = pd.date_range("2025-01-01", periods=7, freq="B", tz="UTC", name="timestamp")
+    market_df = pd.DataFrame(
+        {
+            "open": [100.0, 100.0, 100.0, 106.0, 108.0, 120.0, 120.0],
+            "high": [100.5, 100.5, 106.0, 108.5, 120.5, 121.0, 121.0],
+            "low": [99.5, 99.5, 99.5, 105.5, 107.5, 119.5, 119.5],
+            "close": [100.0, 100.0, 105.0, 108.0, 119.0, 120.0, 120.0],
+            "kalman_zscore": [0.0, -2.0, 0.4, 1.25, 1.90, 0.2, 0.0],
+            "kalman_trend": [100.0, 100.0, 101.0, 103.0, 107.0, 110.0, 112.0],
+            "regime": [0, 0, 0, 0, 0, 0, 0],
+            "prob_calm": [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+            "prob_crash": [0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01],
+            "regime_above_sma": [True] * 7,
+            "kalman_trend_rising": [True] * 7,
+        },
+        index=idx,
+    )
+    cfg_bull_on = be.BacktestConfig(
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        slippage_rate=0.0,
+        initial_capital=10_000.0,
+        bull_exit=be.BullExitConfig(enabled=True, exit_z_boost=0.75),
+    )
+    cfg_bull_off = be.BacktestConfig(
+        entry_zscore=-1.5,
+        exit_zscore=1.0,
+        slippage_rate=0.0,
+        initial_capital=10_000.0,
+        bull_exit=be.BullExitConfig(enabled=False),
+    )
+    res_on = be.run_backtest(
+        market_df, eval_start_idx=2, config=cfg_bull_on, use_hmm_filter=True, scenario_name="B-On"
+    )
+    res_off = be.run_backtest(
+        market_df, eval_start_idx=2, config=cfg_bull_off, use_hmm_filter=True, scenario_name="B-Off"
+    )
+    assert len(res_off.trades) == 1
+    assert res_off.trades[0].exit_price == pytest.approx(108.0)
+    assert res_off.trades[0].exit_reason == "kalman_exit"
+
+    assert len(res_on.trades) == 1
+    assert res_on.trades[0].exit_price == pytest.approx(120.0)
+    assert res_on.trades[0].exit_reason == "bull_climax_exit"
+    assert res_on.metrics["total_return_pct"] > res_off.metrics["total_return_pct"]
+
+

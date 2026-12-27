@@ -86,6 +86,9 @@ class SymbolEvaluationRecord:
     guard_reason: str | None = None
     bad_news_headline: str | None = None
     earnings_date: str | None = None
+    base_exit_zscore: float | None = None
+    bull_exit_active: bool = False
+    is_owned_position: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize record into a JSON-safe dictionary with UTC ISO timestamps."""
@@ -107,6 +110,7 @@ class SymbolEvaluationRecord:
             "trend_deviation_pct",
             "entry_zscore",
             "exit_zscore",
+            "base_exit_zscore",
             "cooldown_hours",
             "cooldown_remaining_seconds",
             "order_notional",

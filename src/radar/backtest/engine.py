@@ -17,9 +17,11 @@ from radar.backtest.models import (
     TradeRecord,
 )
 from radar.quant import (
+    BullExitEvaluator,
     CrashGuardEvaluator,
     HMMRegimeFilter,
     KalmanSignalGenerator,
+    evaluate_bull_exit,
     evaluate_crash_exit,
     evaluate_entry_guard,
     load_aligned_data,
@@ -100,10 +102,30 @@ def run_backtest(
     zscores = market_df["kalman_zscore"].to_numpy(dtype=float)
     regimes = market_df["regime"].to_numpy(dtype=int)
     n_bars = len(market_df)
+    probs_calm = (
+        market_df["prob_calm"].to_numpy(dtype=float)
+        if "prob_calm" in market_df.columns
+        else np.full(n_bars, np.nan, dtype=float)
+    )
     probs_crash = (
         market_df["prob_crash"].to_numpy(dtype=float)
         if "prob_crash" in market_df.columns
         else np.full(n_bars, np.nan, dtype=float)
+    )
+    kalman_trends = (
+        market_df["kalman_trend"].to_numpy(dtype=float)
+        if "kalman_trend" in market_df.columns
+        else np.full(n_bars, np.nan, dtype=float)
+    )
+    regime_above_smas = (
+        market_df["regime_above_sma"].to_numpy(dtype=bool)
+        if "regime_above_sma" in market_df.columns
+        else np.ones(n_bars, dtype=bool)
+    )
+    kalman_trend_risings = (
+        market_df["kalman_trend_rising"].to_numpy(dtype=bool)
+        if "kalman_trend_rising" in market_df.columns
+        else np.ones(n_bars, dtype=bool)
     )
     stock_shocks = (
         market_df["stock_shock"].to_numpy(dtype=bool)
@@ -142,6 +164,7 @@ def run_backtest(
     entry_reg = -1
     entry_atr: float | None = None
     peak_close: float | None = None
+    profit_ride_armed = False
     exposure_bars = 0
 
     equity_values: list[float] = []
@@ -152,7 +175,12 @@ def run_backtest(
     for t in range(eval_start_idx, end_idx):
         z_prev = zscores[t - 1]
         reg_prev = int(regimes[t - 1])
+        prob_calm_prev = float(probs_calm[t - 1])
         prob_crash_prev = float(probs_crash[t - 1])
+        trend_prev_raw = float(kalman_trends[t - 1])
+        trend_prev = trend_prev_raw if math.isfinite(trend_prev_raw) else None
+        reg_above_sma_prev = bool(regime_above_smas[t - 1])
+        trend_rising_prev = bool(kalman_trend_risings[t - 1])
         stock_shock_prev = bool(stock_shocks[t - 1])
         market_shock_prev = bool(market_shocks[t - 1])
         cooldown_prev = bool(shock_cooldowns[t - 1])
@@ -185,6 +213,7 @@ def run_backtest(
                 entry_reg = reg_prev
                 entry_atr = atr_prev if math.isfinite(atr_prev) and atr_prev > 0.0 else None
                 peak_close = float(closes[t])
+                profit_ride_armed = False
                 signal_rows.append(
                     {
                         "timestamp": ts_t,
@@ -209,32 +238,64 @@ def run_backtest(
                     }
                 )
         else:
-            z_exit = np.isfinite(z_prev) and (z_prev >= config.exit_zscore)
-            crash_exit = False
-            crash_exit_reason: str | None = None
-            if use_hmm_filter and not z_exit:
-                crash_exit, crash_exit_reason = evaluate_crash_exit(
-                    config=config.crash_guard,
-                    exit_on_crash_regime=config.exit_on_crash_regime,
+            should_exit = False
+            resolved_exit_reason = "kalman_exit"
+            if use_hmm_filter:
+                bull_dec = evaluate_bull_exit(
+                    config=config.bull_exit,
+                    base_exit_zscore=config.exit_zscore,
+                    zscore=float(z_prev),
                     regime=reg_prev,
+                    prob_calm=prob_calm_prev,
                     prob_crash=prob_crash_prev,
-                    stock_shock=stock_shock_prev,
-                    market_shock=market_shock_prev,
+                    shock_cooldown_active=cooldown_prev,
+                    regime_above_sma=reg_above_sma_prev,
+                    kalman_trend_rising=trend_rising_prev,
                     current_close=float(closes[t - 1]),
+                    kalman_trend=trend_prev,
                     peak_close=peak_close,
                     entry_atr=entry_atr,
+                    profit_ride_armed=profit_ride_armed,
                 )
-            if z_exit or crash_exit:
+                profit_ride_armed = bull_dec.profit_ride_armed
+                is_primary_z_exit = bull_dec.should_exit and (
+                    bull_dec.exit_reason in {"kalman_exit", "bull_climax_exit"}
+                )
+                if is_primary_z_exit:
+                    should_exit = True
+                    resolved_exit_reason = bull_dec.exit_reason or "kalman_exit"
+                else:
+                    crash_exit, crash_exit_reason = evaluate_crash_exit(
+                        config=config.crash_guard,
+                        exit_on_crash_regime=config.exit_on_crash_regime,
+                        regime=reg_prev,
+                        prob_crash=prob_crash_prev,
+                        stock_shock=stock_shock_prev,
+                        market_shock=market_shock_prev,
+                        current_close=float(closes[t - 1]),
+                        peak_close=peak_close,
+                        entry_atr=entry_atr,
+                    )
+                    if crash_exit:
+                        should_exit = True
+                        resolved_exit_reason = crash_exit_reason or "hmm_crash_exit"
+                    elif bull_dec.should_exit:
+                        should_exit = True
+                        resolved_exit_reason = (
+                            bull_dec.exit_reason or "bull_trend_lock_exit"
+                        )
+            else:
+                if np.isfinite(z_prev) and (z_prev >= config.exit_zscore):
+                    should_exit = True
+                    resolved_exit_reason = "kalman_exit"
+
+            if should_exit:
                 fill_price = opens[t] * (1.0 - config.slippage_rate)
                 proceeds = shares * fill_price
                 cost_basis = shares * entry_price
                 pnl = proceeds - cost_basis
                 ret_pct = (fill_price / entry_price - 1.0) * 100.0
-                exit_reason = (
-                    "kalman_exit"
-                    if z_exit
-                    else (crash_exit_reason or "hmm_crash_exit")
-                )
+                exit_reason = resolved_exit_reason
 
                 if entry_time is None:
                     raise RuntimeError(
@@ -259,6 +320,7 @@ def run_backtest(
                 in_position = False
                 entry_atr = None
                 peak_close = None
+                profit_ride_armed = False
                 signal_rows.append(
                     {
                         "timestamp": ts_t,
@@ -387,6 +449,11 @@ def run_ab_comparison(
         target_df=target_df,
         regime_df=regime_df,
     )
+    bull_out = BullExitEvaluator(config.bull_exit).transform_causal(
+        target_df=target_df,
+        kalman_trend=kalman_out["kalman_trend"],
+        regime_df=regime_df,
+    )
 
     aligned_df = target_df.copy()
     aligned_df["spy_close"] = regime_df["close"]
@@ -396,6 +463,8 @@ def run_ab_comparison(
         aligned_df[col] = kalman_out[col]
     for col in guard_out.columns:
         aligned_df[col] = guard_out[col]
+    for col in bull_out.columns:
+        aligned_df[col] = bull_out[col]
 
     # First bar t >= 1 where both regime[t-1] and kalman_zscore[t-1] are valid.
     prev_valid = (aligned_df["regime"].shift(1) >= 0) & aligned_df["kalman_zscore"].shift(
