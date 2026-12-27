@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Sequence
 
 from radar.data.config import DEFAULT_DATA_DIR, load_default_watchlist, normalize_symbols
+from radar.data.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_WATCHLIST_PATH = DEFAULT_DATA_DIR / "watchlist.json"
+DEFAULT_WATCHLIST_PATH = DataPaths.from_root(DEFAULT_DATA_DIR).watchlist
 MAX_WATCHLIST_SIZE = 50
 _VALID_TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 

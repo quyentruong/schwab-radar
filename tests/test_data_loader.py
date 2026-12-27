@@ -433,12 +433,13 @@ def test_get_equity_market_hours(tmp_path: Path) -> None:
 def test_corrupt_parquet_quarantined_and_returns_none(tmp_path: Path) -> None:
     store = dl.MarketDataStore(data_dir=tmp_path, file_format="parquet")
     bad_path = store.get_file_path("SPY", "1h")
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
     bad_path.write_bytes(b"not-a-valid-parquet-file")
 
     loaded = store.load("SPY", "1h")
     assert loaded is None
     assert not bad_path.exists()
-    corrupt_files = list(tmp_path.glob("SPY_1h.parquet.corrupt.*"))
+    corrupt_files = list(bad_path.parent.glob("SPY_1h.parquet.corrupt.*"))
     assert len(corrupt_files) == 1
 
 
@@ -709,4 +710,156 @@ def test_holdings_store_atomic_persistence_and_hot_reload(tmp_path: Path) -> Non
     assert remaining == ()
     assert not path.exists()
     assert reader.load_symbols() == ()
+
+
+def test_data_paths_and_store_nested_layout(tmp_path: Path) -> None:
+    """MarketDataStore persists OHLCV under cache/ohlcv/{tf}/{SYMBOL}_{tf}.{ext}."""
+    paths = dl.DataPaths.from_root(tmp_path)
+    assert paths.watchlist == tmp_path / "state" / "watchlist.json"
+    assert paths.holdings == tmp_path / "state" / "holdings.json"
+    assert paths.earnings_calendar == tmp_path / "cache" / "earnings_calendar.json"
+    assert paths.news_cache == tmp_path / "cache" / "news_cache.json"
+    assert paths.ohlcv_path("nvda", "1h", "parquet") == (
+        tmp_path / "cache" / "ohlcv" / "1h" / "NVDA_1h.parquet"
+    )
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="csv")
+    df = pd.DataFrame(
+        {
+            "open": [100.0, 101.0],
+            "high": [101.0, 102.0],
+            "low": [99.0, 100.0],
+            "close": [100.5, 101.5],
+            "volume": [1000.0, 1200.0],
+        },
+        index=pd.DatetimeIndex(
+            ["2026-01-02T14:30:00Z", "2026-01-02T15:30:00Z"],
+            name="timestamp",
+        ),
+    )
+    saved = store.save("NVDA", "1h", df)
+    assert saved == tmp_path / "cache" / "ohlcv" / "1h" / "NVDA_1h.csv"
+    assert saved.exists()
+    assert store.list_cached_files("1h") == [saved]
+    assert store.list_cached_files("1d") == []
+
+
+def test_migrate_legacy_data_layout_idempotent_and_safe(tmp_path: Path) -> None:
+    """migrate_legacy_data_layout moves flat files safely without overwriting destinations."""
+    # Create legacy flat files
+    (tmp_path / "watchlist.json").write_text('{"added": ["NVDA"]}', encoding="utf-8")
+    (tmp_path / "news_cache.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "NVDA_1h.parquet").write_bytes(b"legacy-nvda")
+    (tmp_path / "SPY_1d.csv").write_text("timestamp,open,high,low,close,volume\n", encoding="utf-8")
+    # Pre-existing destination must NOT be overwritten
+    existing_wl = tmp_path / "state" / "holdings.json"
+    existing_wl.parent.mkdir(parents=True, exist_ok=True)
+    existing_wl.write_text('{"new": true}', encoding="utf-8")
+    (tmp_path / "holdings.json").write_text('{"old": true}', encoding="utf-8")
+
+    # Dry-run leaves disk untouched
+    dry = dl.migrate_legacy_data_layout(tmp_path, dry_run=True)
+    assert dry.dry_run is True
+    assert len(dry.moved) == 4
+    assert len(dry.skipped) == 1
+    assert dry.errors == ()
+    assert (tmp_path / "watchlist.json").exists()
+
+    # Real run moves files and preserves existing destination
+    real = dl.migrate_legacy_data_layout(tmp_path, dry_run=False)
+    assert real.dry_run is False
+    assert len(real.moved) == 4
+    assert len(real.skipped) == 1
+    assert real.errors == ()
+    assert (tmp_path / "state" / "watchlist.json").exists()
+    assert (tmp_path / "cache" / "news_cache.json").exists()
+    assert (tmp_path / "cache" / "ohlcv" / "1h" / "NVDA_1h.parquet").read_bytes() == b"legacy-nvda"
+    assert (tmp_path / "cache" / "ohlcv" / "1d" / "SPY_1d.csv").exists()
+    assert existing_wl.read_text(encoding="utf-8") == '{"new": true}'
+    assert (tmp_path / "holdings.json").exists()
+
+    # Second run only skips the conflicting holdings.json
+    second = dl.migrate_legacy_data_layout(tmp_path, dry_run=False)
+    assert second.moved == ()
+    assert len(second.skipped) == 1
+
+
+def test_market_data_store_prune_unused(tmp_path: Path) -> None:
+    """prune_unused deletes only stale unprotected OHLCV files and orphaned temp/corrupt artifacts."""
+    import os
+
+    store = dl.MarketDataStore(data_dir=tmp_path, file_format="csv")
+    df = pd.DataFrame(
+        {
+            "open": [100.0],
+            "high": [101.0],
+            "low": [99.0],
+            "close": [100.5],
+            "volume": [1000.0],
+        },
+        index=pd.DatetimeIndex(["2026-01-02T14:30:00Z"], name="timestamp"),
+    )
+
+    p_keep = store.save("NVDA", "1h", df)
+    p_recent_unused = store.save("AAPL", "1h", df)
+    p_old_unused = store.save("OLD", "1h", df)
+    p_old_corrupt = p_old_unused.with_name("OLD_1h.csv.corrupt.12345")
+    p_old_corrupt.write_text("bad", encoding="utf-8")
+    p_fresh_tmp = p_old_unused.with_name(".OLD_1h.csv.tmp.999")
+    p_fresh_tmp.write_text("tmp", encoding="utf-8")
+
+    now_ts = 1_800_000_000.0
+    old_ts = now_ts - 45 * 86400.0
+    recent_ts = now_ts - 2 * 86400.0
+    very_fresh_ts = now_ts - 3600.0
+
+    for p in (p_keep, p_old_unused, p_old_corrupt):
+        os.utime(p, (old_ts, old_ts))
+    os.utime(p_recent_unused, (recent_ts, recent_ts))
+    os.utime(p_fresh_tmp, (very_fresh_ts, very_fresh_ts))
+
+    dry = store.prune_unused({"NVDA"}, max_age_days=30, dry_run=True, now_ts=now_ts)
+    assert dry.dry_run is True
+    assert set(dry.removed) == {p_old_unused, p_old_corrupt}
+    assert p_old_unused.exists()
+
+    real = store.prune_unused({"NVDA"}, max_age_days=30, dry_run=False, now_ts=now_ts)
+    assert set(real.removed) == {p_old_unused, p_old_corrupt}
+    assert not p_old_unused.exists()
+    assert not p_old_corrupt.exists()
+    assert p_keep.exists()
+    assert p_recent_unused.exists()
+    assert p_fresh_tmp.exists()
+
+
+def test_data_cli_migrate_and_prune_dry_run_flags(tmp_path: Path) -> None:
+    """CLI --prune --dry-run must not mutate disk; --prune-days < 0 exits cleanly with code 2."""
+    from radar.data import cli as data_cli
+
+    legacy_wl = tmp_path / "watchlist.json"
+    legacy_wl.write_text('{"added": ["NVDA"]}', encoding="utf-8")
+
+    # --prune --dry-run must NOT auto-migrate legacy files
+    prune_dry_args = data_cli.build_parser().parse_args(
+        ["--data-dir", str(tmp_path), "--prune", "--dry-run"]
+    )
+    assert data_cli.run_from_args(prune_dry_args) == 0
+    assert legacy_wl.exists()
+    assert not (tmp_path / "state" / "watchlist.json").exists()
+
+    # --prune-days < 0 exits with code 2
+    bad_args = data_cli.build_parser().parse_args(
+        ["--data-dir", str(tmp_path), "--prune", "--prune-days", "-1"]
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        data_cli.run_from_args(bad_args)
+    assert exc_info.value.code == 2
+
+    # --migrate moves legacy file cleanly
+    migrate_args = data_cli.build_parser().parse_args(
+        ["--data-dir", str(tmp_path), "--migrate"]
+    )
+    assert data_cli.run_from_args(migrate_args) == 0
+    assert not legacy_wl.exists()
+    assert (tmp_path / "state" / "watchlist.json").exists()
 

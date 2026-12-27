@@ -24,6 +24,7 @@ from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_TIMEFRAMES,
     TIMEZONE_ET,
+    DataPaths,
     validate_symbol_token,
 )
 from radar.i18n import DEFAULT_LANGUAGE, normalize_language
@@ -34,7 +35,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AUTOTUNE_SCHEDULE_PATH: Path = DEFAULT_DATA_DIR / "autotune_schedules.json"
+DEFAULT_AUTOTUNE_SCHEDULE_PATH: Path = DataPaths.from_root(
+    DEFAULT_DATA_DIR
+).autotune_schedules
 SCHEDULE_SCHEMA_VERSION = 1
 
 SUPPORTED_SCHEDULE_FREQUENCIES: tuple[str, ...] = (

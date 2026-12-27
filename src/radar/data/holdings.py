@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from radar.data.config import DEFAULT_DATA_DIR, normalize_symbols
+from radar.data.paths import DataPaths
 from radar.data.watchlist import validate_symbol_token
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_HOLDINGS_PATH: Path = DEFAULT_DATA_DIR / "holdings.json"
+DEFAULT_HOLDINGS_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).holdings
 MAX_HOLDINGS_SIZE = 50
 HOLDINGS_SCHEMA_VERSION = 1
 

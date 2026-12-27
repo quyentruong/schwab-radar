@@ -15,11 +15,12 @@ from typing import Any, Callable, Sequence
 import requests
 
 from radar.data.config import DEFAULT_DATA_DIR
+from radar.data.paths import DataPaths
 from radar.data.regime_map import BUILTIN_SYMBOL_REGIME_MAP
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_EARNINGS_CACHE_PATH: Path = DEFAULT_DATA_DIR / "earnings_calendar.json"
+DEFAULT_EARNINGS_CACHE_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).earnings_calendar
 DEFAULT_EARNINGS_POSITIVE_TTL_SECONDS: float = 24 * 3600.0
 DEFAULT_EARNINGS_NEGATIVE_TTL_SECONDS: float = 12 * 3600.0
 DEFAULT_EARNINGS_LOOKUP_TIMEOUT: float = 5.0

@@ -24,6 +24,7 @@ from radar.bot.scheduler import (
 from radar.data import (
     DEFAULT_DATA_DIR,
     DEFAULT_REGIME_MODE,
+    DataPaths,
     SUPPORTED_FORMATS,
     SUPPORTED_REGIME_MODES,
     SUPPORTED_TIMEFRAMES,
@@ -485,13 +486,14 @@ def load_bot_config_from_env(
     )
     ephemeral_mode = _normalize_ephemeral_mode(get_val("DISCORD_BOT_EPHEMERAL"))
     resolved_data_dir = Path(data_dir)
+    data_paths = DataPaths.from_root(resolved_data_dir)
     resolved_log_dir = Path(log_dir)
     resolved_lang_mode = (
         normalize_language_mode(language_mode)
         if language_mode is not None
         else load_language_mode_from_env(env_path=env_path)
     )
-    resolved_lang_path = None if language_mode is not None else resolved_data_dir / "language.json"
+    resolved_lang_path = None if language_mode is not None else data_paths.language
 
     resolved_regime = _validate_single_symbol(regime_symbol, "regime_symbol")
     resolved_regime_mode = (
@@ -513,13 +515,13 @@ def load_bot_config_from_env(
         timeframe=timeframe,
         regime_symbol=resolved_regime,
         regime_mode=resolved_regime_mode,
-        regime_map_path=resolved_data_dir / "regime_map.json",
+        regime_map_path=data_paths.regime_map,
         watchlist=load_default_watchlist(env_path=env_path),
         data_dir=resolved_data_dir,
         file_format=file_format,
         log_dir=resolved_log_dir,
-        cooldown_path=resolved_data_dir / "alert_cooldowns.json",
-        watchlist_path=resolved_data_dir / "watchlist.json",
+        cooldown_path=data_paths.alert_cooldowns,
+        watchlist_path=data_paths.watchlist,
         cooldown_hours=cooldown_hours,
         hmm_min_train_bars=hmm_min_train_bars,
         hmm_retrain_interval=hmm_retrain_interval,
@@ -532,10 +534,10 @@ def load_bot_config_from_env(
         exit_zscore=exit_zscore,
         language_mode=resolved_lang_mode,
         language_path=resolved_lang_path,
-        symbol_params_path=resolved_data_dir / "symbol_params.json",
+        symbol_params_path=data_paths.symbol_params,
         use_symbol_params=True,
-        autodelete_path=resolved_data_dir / "autodelete.json",
-        autotune_schedule_path=resolved_data_dir / "autotune_schedules.json",
+        autodelete_path=data_paths.autodelete,
+        autotune_schedule_path=data_paths.autotune_schedules,
     )
     ResolvedQuantParams.from_config(config)
     return config

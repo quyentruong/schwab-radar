@@ -16,12 +16,12 @@ from typing import Any
 
 import discord
 
-from radar.data import DEFAULT_DATA_DIR
+from radar.data import DEFAULT_DATA_DIR, DataPaths
 from radar.telemetry import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AUTODELETE_PATH: Path = DEFAULT_DATA_DIR / "autodelete.json"
+DEFAULT_AUTODELETE_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).autodelete
 MIN_AUTODELETE_SECONDS = 60
 MAX_AUTODELETE_SECONDS = 365 * 86400
 AUTODELETE_SWEEP_INTERVAL_SECONDS = 300

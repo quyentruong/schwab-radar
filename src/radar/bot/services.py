@@ -41,6 +41,7 @@ from radar.data import (
     TIMEZONE_ET,
     AuthenticationError,
     DataLoaderError,
+    DataPaths,
     EarningsCalendarStore,
     HoldingRecord,
     HoldingsStore,
@@ -337,12 +338,13 @@ class WatchlistService:
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
         )
-        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        data_paths = DataPaths.from_root(config.data_dir)
+        watchlist_path = config.watchlist_path or data_paths.watchlist
         self.watchlist_store = WatchlistStore(
             state_path=watchlist_path,
             base_watchlist=config.watchlist,
         )
-        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        regime_map_path = config.regime_map_path or data_paths.regime_map
         self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
@@ -693,7 +695,7 @@ class WatchlistService:
 
 
 class HoldingsService:
-    """Manages persistent manually owned holdings (`data/holdings.json`) and cache pre-warming."""
+    """Manages persistent manually owned holdings (`data/state/holdings.json`) and cache pre-warming."""
 
     def __init__(
         self,
@@ -706,7 +708,7 @@ class HoldingsService:
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
         )
-        holdings_path = config.holdings_path or (config.data_dir / "holdings.json")
+        holdings_path = config.holdings_path or DataPaths.from_root(config.data_dir).holdings
         self.holdings_store = HoldingsStore(state_path=holdings_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))
@@ -916,18 +918,17 @@ class QuantRadarService:
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
         )
-        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        data_paths = DataPaths.from_root(config.data_dir)
+        watchlist_path = config.watchlist_path or data_paths.watchlist
         self.watchlist_store = WatchlistStore(
             state_path=watchlist_path,
             base_watchlist=config.watchlist,
         )
-        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        regime_map_path = config.regime_map_path or data_paths.regime_map
         self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
-        symbol_params_path = config.symbol_params_path or (
-            config.data_dir / "symbol_params.json"
-        )
+        symbol_params_path = config.symbol_params_path or DataPaths.from_root(config.data_dir).symbol_params
         self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
-        holdings_path = config.holdings_path or (config.data_dir / "holdings.json")
+        holdings_path = config.holdings_path or DataPaths.from_root(config.data_dir).holdings
         self.holdings_store = HoldingsStore(state_path=holdings_path)
         self.crash_guard_evaluator = CrashGuardEvaluator(config.crash_guard)
         self.bull_exit_evaluator = BullExitEvaluator(config.bull_exit)
@@ -939,7 +940,7 @@ class QuantRadarService:
             self.earnings_store: EarningsCalendarStore | None = earnings_store
         elif config.earnings_blackout_enabled:
             earnings_path = config.earnings_cache_path or (
-                config.data_dir / "earnings_calendar.json"
+                DataPaths.from_root(config.data_dir).earnings_calendar
             )
             self.earnings_store = EarningsCalendarStore(state_path=earnings_path)
         else:
@@ -948,7 +949,7 @@ class QuantRadarService:
         if news_monitor is not None:
             self.news_monitor: NewsRiskMonitor | None = news_monitor
         elif config.news_guard_enabled:
-            news_path = config.news_cache_path or (config.data_dir / "news_cache.json")
+            news_path = config.news_cache_path or DataPaths.from_root(config.data_dir).news_cache
             alpaca_key = (os.getenv("ALPACA_API_KEY") or "").strip() or None
             alpaca_sec = (os.getenv("ALPACA_API_SECRET") or "").strip() or None
             if alpaca_key == "your_alpaca_api_key_here":
@@ -2305,16 +2306,15 @@ class ParamsService:
         self.store = MarketDataStore(
             data_dir=config.data_dir, file_format=config.file_format
         )
-        watchlist_path = config.watchlist_path or (config.data_dir / "watchlist.json")
+        data_paths = DataPaths.from_root(config.data_dir)
+        watchlist_path = config.watchlist_path or data_paths.watchlist
         self.watchlist_store = WatchlistStore(
             state_path=watchlist_path,
             base_watchlist=config.watchlist,
         )
-        regime_map_path = config.regime_map_path or (config.data_dir / "regime_map.json")
+        regime_map_path = config.regime_map_path or data_paths.regime_map
         self.regime_map_store = RegimeMapStore(state_path=regime_map_path)
-        symbol_params_path = config.symbol_params_path or (
-            config.data_dir / "symbol_params.json"
-        )
+        symbol_params_path = config.symbol_params_path or DataPaths.from_root(config.data_dir).symbol_params
         self.symbol_params_store = SymbolParamsStore(state_path=symbol_params_path)
         self._loader_factory = loader_factory or _default_loader_factory
         self.secrets = tuple(dict.fromkeys([config.bot_token, *secrets]))

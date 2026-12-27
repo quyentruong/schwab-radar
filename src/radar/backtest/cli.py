@@ -14,11 +14,13 @@ from radar.backtest.reporting import format_ab_report, format_watchlist_summary
 from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_TIMEFRAMES,
+    DataPaths,
     KalmanParamSet,
     RegimeMapStore,
     SymbolParamsStore,
     load_default_watchlist,
     load_regime_mode_from_env,
+    migrate_legacy_data_layout,
     normalize_symbols,
     parse_watchlist,
 )
@@ -262,7 +264,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--no-saved-params",
         action="store_true",
-        help="Ignore saved per-symbol profiles in data/symbol_params.json",
+        help="Ignore saved per-symbol profiles in data/state/symbol_params.json",
     )
     parser.add_argument(
         "--slippage-bps",
@@ -343,12 +345,12 @@ def run_from_args(args: argparse.Namespace) -> int:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
+    migrate_legacy_data_layout(args.data_dir, dry_run=False)
+    data_paths = DataPaths.from_root(args.data_dir)
     target_symbols = resolve_target_symbols(symbol=args.symbol, symbols=args.symbols)
     multi_symbol = len(target_symbols) > 1
-    regime_store = RegimeMapStore(state_path=Path(args.data_dir) / "regime_map.json")
-    params_store = SymbolParamsStore(
-        state_path=Path(args.data_dir) / "symbol_params.json"
-    )
+    regime_store = RegimeMapStore(state_path=data_paths.regime_map)
+    params_store = SymbolParamsStore(state_path=data_paths.symbol_params)
 
     results: list[ABComparisonResult] = []
     failed_symbols: list[tuple[str, Exception]] = []

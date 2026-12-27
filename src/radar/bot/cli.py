@@ -24,6 +24,7 @@ from radar.data import (
     SUPPORTED_REGIME_MODES,
     SUPPORTED_TIMEFRAMES,
     ConfigurationError,
+    migrate_legacy_data_layout,
 )
 from radar.i18n import SUPPORTED_LANGUAGE_MODES
 from radar.scanner import _collect_env_secrets
@@ -168,7 +169,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--lang",
         default=None,
         choices=SUPPORTED_LANGUAGE_MODES,
-        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/language.json / RADAR_LANG)",
+        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/state/language.json / RADAR_LANG)",
     )
     return parser
 
@@ -226,6 +227,7 @@ def run_from_args(args: argparse.Namespace) -> int:
     configure_bot_logging(log_level=args.log_level, extra_secrets=initial_secrets)
 
     try:
+        migrate_legacy_data_layout(args.data_dir, dry_run=False)
         explicit_regime_symbol = args.regime_symbol
         resolved_regime_symbol = explicit_regime_symbol or "SPY"
         resolved_regime_mode = (

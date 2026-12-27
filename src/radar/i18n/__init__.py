@@ -18,7 +18,7 @@ DEFAULT_LANGUAGE: str = "en"
 DEFAULT_LANGUAGE_MODE: str = "auto"
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("en", "vi")
 SUPPORTED_LANGUAGE_MODES: tuple[str, ...] = ("auto", "en", "vi")
-DEFAULT_LANGUAGE_STATE_PATH: Path = Path("data/language.json")
+DEFAULT_LANGUAGE_STATE_PATH: Path = Path("data/state/language.json")
 
 _LOCALES_DIR = Path(__file__).resolve().parent / "locales"
 

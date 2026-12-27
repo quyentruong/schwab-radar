@@ -17,6 +17,7 @@ from dotenv import dotenv_values, find_dotenv
 
 from radar.data.config import DEFAULT_DATA_DIR
 from radar.data.exceptions import ConfigurationError
+from radar.data.paths import DataPaths
 from radar.data.watchlist import validate_symbol_token
 
 logger = logging.getLogger(__name__)
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_REGIME_MODES: tuple[str, ...] = ("auto", "fixed")
 DEFAULT_REGIME_MODE: str = "auto"
 DEFAULT_REGIME_SYMBOL: str = "SPY"
-DEFAULT_REGIME_MAP_PATH: Path = DEFAULT_DATA_DIR / "regime_map.json"
+DEFAULT_REGIME_MAP_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).regime_map
 DEFAULT_SECTOR_LOOKUP_TIMEOUT: float = 5.0
 NEGATIVE_LOOKUP_TTL_SECONDS: float = 6 * 3600.0
 
@@ -486,9 +487,9 @@ class RegimeMapStore:
     """Atomic JSON store for per-symbol regime overrides and auto-discovered sector mappings.
 
     Resolution precedence (in ``auto`` mode):
-      1. User override in ``data/regime_map.json`` (``overrides``)
+      1. User override in ``data/state/regime_map.json`` (``overrides``)
       2. Curated built-in sector/ETF table (``BUILTIN_SYMBOL_REGIME_MAP``)
-      3. Cached online discovery in ``data/regime_map.json`` (``discovered``)
+      3. Cached online discovery in ``data/state/regime_map.json`` (``discovered``)
       4. Optional online lookup via Yahoo Finance (persisted atomically when matched)
       5. ``default_regime`` fallback (typically ``SPY``)
     """

@@ -18,10 +18,11 @@ from typing import Any, Callable, Sequence
 import requests
 
 from radar.data.config import ALPACA_DATA_BASE_URL, DEFAULT_DATA_DIR
+from radar.data.paths import DataPaths
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_NEWS_CACHE_PATH: Path = DEFAULT_DATA_DIR / "news_cache.json"
+DEFAULT_NEWS_CACHE_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).news_cache
 DEFAULT_NEWS_CACHE_TTL_SECONDS: float = 10 * 60.0
 DEFAULT_NEWS_TIMEOUT: float = 5.0
 DEFAULT_NEWS_LOOKBACK_HOURS: float = 12.0

@@ -16,6 +16,7 @@ from radar.data import (
     DEFAULT_DATA_DIR,
     DEFAULT_REGIME_MODE,
     ConfigurationError,
+    DataPaths,
     load_default_watchlist,
     normalize_regime_mode,
 )
@@ -25,7 +26,7 @@ from radar.quant import BullExitConfig, CrashGuardConfig
 from radar.telemetry import SymbolEvaluationRecord
 
 SUPPORTED_SCANNER_TIMEFRAMES: tuple[str, ...] = ("15m", "1h")
-DEFAULT_COOLDOWN_PATH = Path("data/alert_cooldowns.json")
+DEFAULT_COOLDOWN_PATH = DataPaths.from_root(DEFAULT_DATA_DIR).alert_cooldowns
 
 MARKET_OPEN_ET = time(9, 30)
 MARKET_CLOSE_ET = time(16, 0)

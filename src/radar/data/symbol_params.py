@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Mapping
 
 from radar.data.config import DEFAULT_DATA_DIR, SUPPORTED_TIMEFRAMES
+from radar.data.paths import DataPaths
 from radar.data.watchlist import validate_symbol_token
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SYMBOL_PARAMS_PATH: Path = DEFAULT_DATA_DIR / "symbol_params.json"
+DEFAULT_SYMBOL_PARAMS_PATH: Path = DataPaths.from_root(DEFAULT_DATA_DIR).symbol_params
 DEFAULT_PARAMS_STALE_DAYS: float = 30.0
 SUPPORTED_PARAM_SOURCES: tuple[str, ...] = ("auto_tuned", "manual", "fallback_default")
 SCHEMA_VERSION = 1

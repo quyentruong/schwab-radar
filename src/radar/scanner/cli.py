@@ -17,6 +17,7 @@ from radar.data import (
     SUPPORTED_REGIME_MODES,
     AuthenticationError,
     ConfigurationError,
+    DataPaths,
     MarketDataStore,
     NetworkConnectionError,
     _parse_env_bool,
@@ -24,6 +25,7 @@ from radar.data import (
     load_alpaca_config_from_env,
     load_default_watchlist,
     load_regime_mode_from_env,
+    migrate_legacy_data_layout,
     normalize_symbols,
     resolve_data_provider,
 )
@@ -90,7 +92,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         default=None,
         help=(
             "Watchlist ticker symbols override "
-            f"(default: data/watchlist.json overlay over DEFAULT_WATCHLIST: {' '.join(default_watchlist)})"
+            f"(default: data/state/watchlist.json overlay over DEFAULT_WATCHLIST: {' '.join(default_watchlist)})"
         ),
     )
     parser.add_argument(
@@ -162,12 +164,12 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     params_group.add_argument(
         "--no-symbol-params",
         action="store_true",
-        help="Disable hot-reloading per-symbol tuned parameters from data/symbol_params.json",
+        help="Disable hot-reloading per-symbol tuned parameters from data/state/symbol_params.json",
     )
     params_group.add_argument(
         "--symbol-params",
         action="store_true",
-        help="Keep loading data/symbol_params.json even when baseline Kalman flags are supplied",
+        help="Keep loading data/state/symbol_params.json even when baseline Kalman flags are supplied",
     )
     parser.add_argument(
         "--alert-on-exit",
@@ -227,7 +229,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--held-symbols",
         nargs="+",
         default=None,
-        help="Optional manually held ticker symbols to monitor for EXIT & Bull Profit-Ride (merged with data/holdings.json)",
+        help="Optional manually held ticker symbols to monitor for EXIT & Bull Profit-Ride (merged with data/state/holdings.json)",
     )
     parser.add_argument(
         "--enable-paper-trade",
@@ -368,7 +370,7 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--lang",
         default=None,
         choices=SUPPORTED_LANGUAGE_MODES,
-        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/language.json / RADAR_LANG)",
+        help="Discord message language mode override ('auto', 'en', or 'vi'; default: data/state/language.json / RADAR_LANG)",
     )
     return parser
 
@@ -401,6 +403,8 @@ def run_from_args(args: argparse.Namespace) -> int:
     )
 
     data_dir = Path(args.data_dir)
+    migrate_legacy_data_layout(data_dir, dry_run=False)
+    data_paths = DataPaths.from_root(data_dir)
     store = MarketDataStore(data_dir=data_dir, file_format=args.format)
     webhook_url = ""
     provider = "schwab"
@@ -414,7 +418,7 @@ def run_from_args(args: argparse.Namespace) -> int:
             args.lang
             if args.lang is not None
             else LanguageStore(
-                state_path=data_dir / "language.json",
+                state_path=data_paths.language,
                 base_mode=load_language_mode_from_env(),
             ).get_mode()
         )
@@ -501,7 +505,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         initial_watchlist = normalize_symbols(args.symbols)
         watchlist_state_path: Path | None = None
     else:
-        watchlist_state_path = data_dir / "watchlist.json"
+        watchlist_state_path = data_paths.watchlist
         initial_watchlist = load_default_watchlist()
 
     if args.lang is not None:
@@ -509,7 +513,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         language_state_path: Path | None = None
     else:
         language_mode = load_language_mode_from_env()
-        language_state_path = data_dir / "language.json"
+        language_state_path = data_paths.language
 
     explicit_regime_symbol = args.regime_symbol
     resolved_regime_symbol = (explicit_regime_symbol or "SPY").strip().upper()
@@ -519,7 +523,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         regime_mode = "fixed"
     else:
         regime_mode = load_regime_mode_from_env()
-    regime_map_path = data_dir / "regime_map.json" if regime_mode == "auto" else None
+    regime_map_path = data_paths.regime_map if regime_mode == "auto" else None
 
     kalman_q = 1e-4 if args.kalman_q is None else float(args.kalman_q)
     kalman_r = 1e-3 if args.kalman_r is None else float(args.kalman_r)
@@ -543,7 +547,7 @@ def run_from_args(args: argparse.Namespace) -> int:
     elif has_explicit_kalman_override:
         use_symbol_params = False
         logger.info(
-            "Explicit CLI Kalman override detected; ignoring data/symbol_params.json for this run."
+            "Explicit CLI Kalman override detected; ignoring data/state/symbol_params.json for this run."
         )
     else:
         use_symbol_params = True
@@ -587,17 +591,17 @@ def run_from_args(args: argparse.Namespace) -> int:
         alert_on_crash_exit=not args.no_crash_exit_alerts,
         crash_guard=crash_guard_cfg,
         bull_exit=bull_exit_cfg,
-        holdings_state_path=data_dir / "holdings.json",
+        holdings_state_path=data_paths.holdings,
         held_symbols=held_cli_symbols,
         earnings_blackout_enabled=earnings_enabled,
-        earnings_cache_path=(data_dir / "earnings_calendar.json" if earnings_enabled else None),
+        earnings_cache_path=(data_paths.earnings_calendar if earnings_enabled else None),
         news_guard_enabled=news_enabled,
         news_lookback_hours=float(args.news_lookback_hours),
-        news_cache_path=(data_dir / "news_cache.json" if news_enabled else None),
+        news_cache_path=(data_paths.news_cache if news_enabled else None),
         provider=provider,
         discord_webhook_url=webhook_url,
         cooldown_hours=args.cooldown_hours,
-        cooldown_state_path=data_dir / "alert_cooldowns.json",
+        cooldown_state_path=data_paths.alert_cooldowns,
         settle_delay_seconds=args.settle_seconds,
         dry_run=args.dry_run,
         max_bar_lag_seconds=max_bar_lag,
@@ -608,7 +612,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         language_mode=language_mode,
         language_state_path=language_state_path,
         symbol_params_path=(
-            data_dir / "symbol_params.json" if use_symbol_params else None
+            data_paths.symbol_params if use_symbol_params else None
         ),
         use_symbol_params=use_symbol_params,
     )

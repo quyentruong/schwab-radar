@@ -16,6 +16,7 @@ from radar.backtest.engine import run_backtest
 from radar.backtest.models import BacktestConfig
 from radar.data import (
     DEFAULT_DATA_DIR,
+    DataPaths,
     KalmanParamSet,
     MarketDataStore,
     RegimeMapStore,
@@ -653,13 +654,10 @@ def tune_watchlist_params(
     cfg = config or AutoTuneConfig()
     filter_intraday = exclude_open_bars and cfg.timeframe in SUPPORTED_SCANNER_TIMEFRAMES
     ref_utc = now_utc or datetime.now(timezone.utc)
+    data_paths = DataPaths.from_root(cfg.data_dir)
     data_store = MarketDataStore(data_dir=cfg.data_dir, file_format=cfg.file_format)
-    reg_store = regime_store or RegimeMapStore(
-        state_path=Path(cfg.data_dir) / "regime_map.json"
-    )
-    target_store = params_store or SymbolParamsStore(
-        state_path=Path(cfg.data_dir) / "symbol_params.json"
-    )
+    reg_store = regime_store or RegimeMapStore(state_path=data_paths.regime_map)
+    target_store = params_store or SymbolParamsStore(state_path=data_paths.symbol_params)
     clean_default_regime = validate_symbol_token(default_regime)
     is_auto_regime = regime_override is None or not regime_override.strip() or (
         regime_override.strip().lower() == "auto"

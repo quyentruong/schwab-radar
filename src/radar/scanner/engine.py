@@ -18,6 +18,7 @@ from radar.data import (
     TIMEZONE_ET,
     AuthenticationError,
     DataLoaderError,
+    DataPaths,
     EarningsBlackoutStatus,
     EarningsCalendarStore,
     HoldingRecord,
@@ -238,7 +239,7 @@ class SignalScanner:
                 state_path=(
                     config.regime_map_path
                     if config.regime_map_path is not None
-                    else Path(config.data_dir) / "regime_map.json"
+                    else DataPaths.from_root(config.data_dir).regime_map
                 )
             )
             if config.regime_mode == "auto"
@@ -285,7 +286,7 @@ class SignalScanner:
         return current
 
     def _resolve_holdings(self, *, log_changes: bool = False) -> dict[str, HoldingRecord]:
-        """Return manually tracked owned positions, hot-reloading ``data/holdings.json``."""
+        """Return manually tracked owned positions, hot-reloading ``data/state/holdings.json``."""
         merged: dict[str, HoldingRecord] = {}
         if self.holdings_store is not None:
             merged.update(self.holdings_store.list_holdings())
@@ -313,7 +314,7 @@ class SignalScanner:
         return merged
 
     def _resolve_language(self, *, log_changes: bool = False) -> str:
-        """Resolve effective Discord webhook language, hot-reloading ``data/language.json``."""
+        """Resolve effective Discord webhook language, hot-reloading ``data/state/language.json``."""
         mode = (
             self.language_store.get_mode()
             if self.language_store is not None

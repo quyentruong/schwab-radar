@@ -36,7 +36,7 @@ class LanguageStore:
     """Atomic JSON state store for ``RADAR_LANG`` runtime switching via ``/language``.
 
     Mirrors :class:`radar.data.WatchlistStore`: both the Discord Gateway Bot and
-    the Live Scanner share ``data/language.json`` and hot-reload on ``mtime_ns``/``size``
+    the Live Scanner share ``data/state/language.json`` and hot-reload on ``mtime_ns``/``size``
     changes without restarting services.
     """
 
@@ -155,7 +155,7 @@ class LanguageStore:
         *,
         updated_by: str | None = None,
     ) -> LanguageState:
-        """Validate and atomically persist ``mode`` to ``data/language.json``."""
+        """Validate and atomically persist ``mode`` to ``data/state/language.json``."""
         clean_mode = normalize_language_mode(mode)
         if clean_mode not in SUPPORTED_LANGUAGE_MODES:
             raise ValueError(

@@ -32,8 +32,8 @@ def _collect_data_files(targets: Iterable[str]) -> list[Path]:
             if path.suffix.lower() in {".parquet", ".csv"}:
                 files.append(path)
         elif path.is_dir():
-            files.extend(sorted(path.glob("*.parquet")))
-            files.extend(sorted(path.glob("*.csv")))
+            files.extend(sorted(path.rglob("*.parquet")))
+            files.extend(sorted(path.rglob("*.csv")))
     return sorted(set(files))
 
 

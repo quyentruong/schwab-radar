@@ -18,10 +18,12 @@ from radar.backtest.optimizer import (
 from radar.data import (
     DEFAULT_DATA_DIR,
     SUPPORTED_TIMEFRAMES,
+    DataPaths,
     RegimeMapStore,
     SymbolParamsStore,
     WatchlistStore,
     load_default_watchlist,
+    migrate_legacy_data_layout,
 )
 from radar.quant import BullExitConfig
 
@@ -144,17 +146,17 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     action_group.add_argument(
         "--apply",
         action="store_true",
-        help="Persist tune outcomes to data/symbol_params.json (default when not --dry-run)",
+        help="Persist tune outcomes to data/state/symbol_params.json (default when not --dry-run)",
     )
     action_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Preview auto-tune results without modifying data/symbol_params.json",
+        help="Preview auto-tune results without modifying data/state/symbol_params.json",
     )
     action_group.add_argument(
         "--list",
         action="store_true",
-        help="Display all saved profiles currently stored in data/symbol_params.json",
+        help="Display all saved profiles currently stored in data/state/symbol_params.json",
     )
     action_group.add_argument(
         "--reset",
@@ -197,7 +199,9 @@ def run_from_args(args: argparse.Namespace) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
     data_dir = Path(args.data_dir)
-    params_store = SymbolParamsStore(state_path=data_dir / "symbol_params.json")
+    migrate_legacy_data_layout(data_dir, dry_run=False)
+    data_paths = DataPaths.from_root(data_dir)
+    params_store = SymbolParamsStore(state_path=data_paths.symbol_params)
 
     if args.list:
         _print_saved_profiles(params_store, timeframe=args.timeframe)
@@ -222,7 +226,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         target_symbols = resolve_target_symbols(symbol=args.symbol, symbols=args.symbols)
     else:
         wl_store = WatchlistStore(
-            state_path=data_dir / "watchlist.json",
+            state_path=data_paths.watchlist,
             base_watchlist=load_default_watchlist(),
         )
         target_symbols = wl_store.load()
@@ -248,7 +252,7 @@ def run_from_args(args: argparse.Namespace) -> int:
         exit_on_crash_regime=args.exit_on_crash,
         bull_exit=bull_cfg,
     )
-    regime_store = RegimeMapStore(state_path=data_dir / "regime_map.json")
+    regime_store = RegimeMapStore(state_path=data_paths.regime_map)
     results, failed = tune_watchlist_params(
         target_symbols,
         config=cfg,
