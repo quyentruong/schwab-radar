@@ -12,7 +12,7 @@ import pandas as pd
 import requests
 
 from radar.data import TIMEZONE_ET, ConfigurationError, NewsRiskAssessment
-from radar.execution import TradeExecutionResult
+from radar.execution import UNFILLED_TERMINAL_ORDER_STATUSES, TradeExecutionResult
 from radar.i18n import (
     DEFAULT_LANGUAGE,
     get_regime_label,
@@ -50,12 +50,86 @@ def _format_trade_result_field(
                 status=trade_result.status or "accepted",
             )
         )
-    if trade_result.notional is not None:
+    has_fill_price = (
+        trade_result.filled_avg_price is not None
+        and math.isfinite(trade_result.filled_avg_price)
+        and trade_result.filled_avg_price > 0
+    )
+    has_fill_qty = (
+        trade_result.filled_qty is not None
+        and math.isfinite(trade_result.filled_qty)
+        and trade_result.filled_qty > 0
+    )
+    showed_filled_qty_notional = False
+    if has_fill_price and trade_result.filled_avg_price is not None:
+        slip_suffix = ""
+        if (
+            trade_result.reference_price is not None
+            and math.isfinite(trade_result.reference_price)
+            and trade_result.reference_price > 0
+        ):
+            slip_pct = (
+                trade_result.filled_avg_price / trade_result.reference_price - 1.0
+            ) * 100.0
+            slip_suffix = t(
+                "scanner.trade.fill_slip_suffix",
+                lang=lang,
+                slip=f"{slip_pct:+.2f}",
+            )
         lines.append(
-            t("scanner.trade.notional", lang=lang, notional=f"{trade_result.notional:,.2f}")
+            t(
+                "scanner.trade.avg_fill_price",
+                lang=lang,
+                price=f"{trade_result.filled_avg_price:,.2f}",
+                slip_suffix=slip_suffix,
+            )
         )
-    if trade_result.qty is not None:
-        lines.append(t("scanner.trade.qty", lang=lang, qty=f"{trade_result.qty:g}"))
+        if has_fill_qty and trade_result.filled_qty is not None:
+            filled_notional = (
+                trade_result.notional
+                if trade_result.notional is not None
+                else trade_result.filled_qty * trade_result.filled_avg_price
+            )
+            lines.append(
+                t(
+                    "scanner.trade.filled_qty_notional",
+                    lang=lang,
+                    qty=f"{trade_result.filled_qty:g}",
+                    notional=f"{filled_notional:,.2f}",
+                )
+            )
+            showed_filled_qty_notional = True
+    elif (
+        trade_result.executed
+        and (trade_result.status or "").strip().lower()
+        not in UNFILLED_TERMINAL_ORDER_STATUSES
+    ):
+        if (
+            trade_result.reference_price is not None
+            and math.isfinite(trade_result.reference_price)
+            and trade_result.reference_price > 0
+        ):
+            lines.append(
+                t(
+                    "scanner.trade.avg_fill_pending_ref",
+                    lang=lang,
+                    ref_price=f"{trade_result.reference_price:,.2f}",
+                )
+            )
+        else:
+            lines.append(t("scanner.trade.avg_fill_pending", lang=lang))
+
+    if not showed_filled_qty_notional:
+        if trade_result.notional is not None:
+            lines.append(
+                t(
+                    "scanner.trade.notional",
+                    lang=lang,
+                    notional=f"{trade_result.notional:,.2f}",
+                )
+            )
+        if trade_result.qty is not None:
+            lines.append(t("scanner.trade.qty", lang=lang, qty=f"{trade_result.qty:g}"))
     if trade_result.unrealized_pl is not None:
         pct_str = (
             f" ({trade_result.unrealized_plpc * 100:+.2f}%)"
@@ -217,13 +291,56 @@ def build_signal_embed(
         )
     )
 
-    kalman_val = t(
-        "scanner.signal.kalman_value",
-        lang=clean_lang,
-        threshold_desc=threshold_desc,
-        trend=f"{signal_event.kalman_trend:,.2f}",
-        dev=f"{signal_event.trend_deviation_pct:+.2f}",
-    )
+    if (
+        signal_event.kalman_prior_trend is not None
+        and math.isfinite(signal_event.kalman_prior_trend)
+        and signal_event.kalman_prior_trend > 0
+    ):
+        close_vs_prior_pct = (
+            signal_event.bar_close_price / signal_event.kalman_prior_trend - 1.0
+        ) * 100.0
+        if signal_event.kalman_trend_slope_pct is not None and math.isfinite(
+            signal_event.kalman_trend_slope_pct
+        ):
+            slope_arrow = "↗" if signal_event.kalman_trend_slope_pct >= 0 else "↘"
+            slope_suffix = f" ({slope_arrow} {signal_event.kalman_trend_slope_pct:+.2f}%)"
+        else:
+            slope_suffix = ""
+        window_str = (
+            str(signal_event.kalman_zscore_window)
+            if signal_event.kalman_zscore_window is not None
+            else "20"
+        )
+        if signal_event.signal_type == "BUY":
+            hint_suffix = " — " + t(
+                "scanner.signal.kalman_buy_hint", lang=clean_lang, window=window_str
+            )
+        elif signal_event.exit_reason in (None, "kalman_exit", "bull_climax_exit"):
+            hint_suffix = " — " + t(
+                "scanner.signal.kalman_exit_hint", lang=clean_lang, window=window_str
+            )
+        else:
+            hint_suffix = ""
+        kalman_val = t(
+            "scanner.signal.kalman_value_detailed",
+            lang=clean_lang,
+            threshold_desc=threshold_desc,
+            hint_suffix=hint_suffix,
+            bar_close=f"{signal_event.bar_close_price:,.2f}",
+            prior=f"{signal_event.kalman_prior_trend:,.2f}",
+            close_vs_prior=f"{close_vs_prior_pct:+.2f}",
+            trend=f"{signal_event.kalman_trend:,.2f}",
+            slope_suffix=slope_suffix,
+            dev=f"{signal_event.trend_deviation_pct:+.2f}",
+        )
+    else:
+        kalman_val = t(
+            "scanner.signal.kalman_value",
+            lang=clean_lang,
+            threshold_desc=threshold_desc,
+            trend=f"{signal_event.kalman_trend:,.2f}",
+            dev=f"{signal_event.trend_deviation_pct:+.2f}",
+        )
     if signal_event.param_source in {"auto_tuned", "manual"}:
         src_key = (
             "params.source.auto_tuned"

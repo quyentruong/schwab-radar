@@ -190,6 +190,9 @@ class SignalEvent:
     exit_reason: str | None = None
     base_exit_threshold: float | None = None
     bull_exit_active: bool = False
+    kalman_prior_trend: float | None = None
+    kalman_trend_slope_pct: float | None = None
+    kalman_zscore_window: int | None = None
 
 
 @dataclass(frozen=True)

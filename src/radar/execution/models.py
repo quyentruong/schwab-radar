@@ -9,6 +9,11 @@ DEFAULT_FIXED_ORDER_NOTIONAL = 2000.0
 DEFAULT_POSITION_PCT = 0.10
 DEFAULT_MAX_OPEN_POSITIONS = 5
 DEFAULT_MIN_CASH_RESERVE_PCT = 0.05
+DEFAULT_FILL_POLL_TIMEOUT_SECONDS = 4.0
+DEFAULT_FILL_POLL_INTERVAL_SECONDS = 0.5
+UNFILLED_TERMINAL_ORDER_STATUSES: frozenset[str] = frozenset(
+    {"canceled", "expired", "rejected", "suspended"}
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +29,8 @@ class PaperTradingConfig:
     time_in_force: str = "day"
     crash_exit_policy: str = "profitable"  # "profitable", "all", or "none"
     dry_run: bool = False
+    fill_poll_timeout_seconds: float = DEFAULT_FILL_POLL_TIMEOUT_SECONDS
+    fill_poll_interval_seconds: float = DEFAULT_FILL_POLL_INTERVAL_SECONDS
 
     def __post_init__(self) -> None:
         if self.crash_exit_policy not in SUPPORTED_CRASH_EXIT_POLICIES:
@@ -39,6 +46,10 @@ class PaperTradingConfig:
             raise ValueError("max_open_positions must be >= 1.")
         if not (0.0 <= self.min_cash_reserve_pct < 1.0):
             raise ValueError("min_cash_reserve_pct must be in [0.0, 1.0).")
+        if self.fill_poll_timeout_seconds < 0:
+            raise ValueError("fill_poll_timeout_seconds must be >= 0.")
+        if self.fill_poll_interval_seconds <= 0:
+            raise ValueError("fill_poll_interval_seconds must be positive.")
 
 
 @dataclass(frozen=True)
@@ -81,6 +92,9 @@ class TradeExecutionResult:
     status: str | None = None
     notional: float | None = None
     qty: float | None = None
+    filled_avg_price: float | None = None
+    filled_qty: float | None = None
+    reference_price: float | None = None
     reason: str | None = None
     unrealized_pl: float | None = None
     unrealized_plpc: float | None = None

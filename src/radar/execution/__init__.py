@@ -19,6 +19,7 @@ from radar.execution.models import (
     PaperPosition,
     PaperTradingConfig,
     TradeExecutionResult,
+    UNFILLED_TERMINAL_ORDER_STATUSES,
 )
 
 __all__ = [
@@ -32,6 +33,7 @@ __all__ = [
     "PaperTradingConfig",
     "SUPPORTED_CRASH_EXIT_POLICIES",
     "TradeExecutionResult",
+    "UNFILLED_TERMINAL_ORDER_STATUSES",
     "_extract_alpaca_error",
     "_optional_float",
     "_safe_float",

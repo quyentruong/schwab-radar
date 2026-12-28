@@ -36,6 +36,7 @@ class KalmanSignalGenerator:
         log_prices = np.log(prices)
 
         x_hat_arr = np.empty(n_bars, dtype=float)
+        x_pred_arr = np.empty(n_bars, dtype=float)
         innov_arr = np.zeros(n_bars, dtype=float)
         innov_var_arr = np.empty(n_bars, dtype=float)
         zscore_arr = np.full(n_bars, np.nan, dtype=float)
@@ -44,6 +45,7 @@ class KalmanSignalGenerator:
         x_hat = log_prices[0]
         p_cov = 1.0
         x_hat_arr[0] = x_hat
+        x_pred_arr[0] = x_hat
         innov_var_arr[0] = self.measurement_var
 
         q_var = self.process_var
@@ -53,6 +55,7 @@ class KalmanSignalGenerator:
             # Predict step (strictly prior to observing bar i)
             x_pred = x_hat
             p_pred = p_cov + q_var
+            x_pred_arr[i] = x_pred
 
             # 1-step-ahead innovation (residual)
             innov = log_prices[i] - x_pred
@@ -79,9 +82,17 @@ class KalmanSignalGenerator:
             else:
                 zscore_arr[i] = innov / math.sqrt(s_var)
 
+        trend_arr = np.exp(x_hat_arr)
+        prior_trend_arr = np.exp(x_pred_arr)
+        slope_pct_arr = np.zeros(n_bars, dtype=float)
+        if n_bars > 1:
+            slope_pct_arr[1:] = (trend_arr[1:] / trend_arr[:-1] - 1.0) * 100.0
+
         return pd.DataFrame(
             {
-                "kalman_trend": np.exp(x_hat_arr),
+                "kalman_trend": trend_arr,
+                "kalman_prior_trend": prior_trend_arr,
+                "kalman_trend_slope_pct": slope_pct_arr,
                 "kalman_innovation": innov_arr,
                 "kalman_zscore": zscore_arr,
             },

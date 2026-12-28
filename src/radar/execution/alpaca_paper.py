@@ -24,6 +24,7 @@ from radar.data import (
 )
 from radar.execution.models import (
     DEFAULT_POSITION_PCT,
+    UNFILLED_TERMINAL_ORDER_STATUSES,
     PaperAccountSnapshot,
     PaperPosition,
     PaperTradingConfig,
@@ -31,6 +32,11 @@ from radar.execution.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_TERMINAL_ORDER_STATUSES: frozenset[str] = (
+    UNFILLED_TERMINAL_ORDER_STATUSES
+    | frozenset({"filled", "replaced", "done_for_day", "stopped"})
+)
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
@@ -211,6 +217,62 @@ class AlpacaPaperTrader:
                 f"expected {expected_type.__name__}, got {type(payload).__name__}."
             )
         return payload
+
+    def _wait_for_order_fill(self, order: dict[str, Any]) -> dict[str, Any]:
+        """Poll ``GET /v2/orders/{id}`` briefly so market orders report ``filled_avg_price``.
+
+        Fail-open: network/HTTP/JSON errors during polling return the latest known
+        order payload without marking an already-submitted order as FAILED.
+        """
+        latest = order
+        timeout_sec = self.trading_config.fill_poll_timeout_seconds
+        interval_sec = self.trading_config.fill_poll_interval_seconds
+        order_id = str(latest.get("id") or "").strip()
+        status = str(latest.get("status") or "").strip().lower()
+        if (
+            timeout_sec <= 0
+            or not order_id
+            or status in _TERMINAL_ORDER_STATUSES
+        ):
+            return latest
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            sleep_sec = min(interval_sec, max(0.0, remaining))
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
+            try:
+                resp = self._request("GET", f"/v2/orders/{order_id}")
+            except Exception as exc:
+                logger.warning(
+                    "Alpaca Paper fill poll failed for order %s (%s); keeping status '%s'.",
+                    order_id[:16],
+                    exc,
+                    latest.get("status"),
+                )
+                return latest
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Alpaca Paper fill poll returned HTTP %s for order %s; keeping status '%s'.",
+                    resp.status_code,
+                    order_id[:16],
+                    latest.get("status"),
+                )
+                return latest
+            try:
+                polled = self._parse_json_payload(
+                    resp, dict, f"GET /v2/orders/{order_id}"
+                )
+            except RuntimeError as exc:
+                logger.warning("%s", exc)
+                return latest
+            latest = polled
+            status = str(latest.get("status") or "").strip().lower()
+            if status in _TERMINAL_ORDER_STATUSES:
+                return latest
+
+        return latest
 
     def get_account_snapshot(
         self, *, include_open_orders: bool = True
@@ -492,18 +554,66 @@ class AlpacaPaperTrader:
                 executed=False,
                 client_order_id=client_order_id,
                 notional=target_notional,
+                reference_price=reference_price,
                 reason=str(exc),
                 account_equity=snap.equity,
                 account_cash=snap.cash,
                 open_positions_count=effective_open_count,
             )
 
+        order = self._wait_for_order_fill(order)
+        order_status = str(order.get("status") or "accepted")
+        filled_avg_price = _optional_float(order.get("filled_avg_price"))
+        filled_qty = _optional_float(order.get("filled_qty"))
         submitted_notional = _optional_float(order.get("notional"))
         submitted_qty = _optional_float(order.get("qty"))
-        if submitted_notional is None and submitted_qty is not None and reference_price:
-            submitted_notional = round(submitted_qty * reference_price, 2)
-        if submitted_notional is None:
-            submitted_notional = target_notional
+
+        valid_fill_price = (
+            filled_avg_price
+            if (filled_avg_price is not None and filled_avg_price > 0)
+            else None
+        )
+        valid_fill_qty = (
+            filled_qty if (filled_qty is not None and filled_qty > 0) else None
+        )
+        if (
+            order_status.strip().lower() in UNFILLED_TERMINAL_ORDER_STATUSES
+            and valid_fill_qty is None
+        ):
+            return TradeExecutionResult(
+                action="FAILED",
+                symbol=clean_sym,
+                side="BUY",
+                executed=False,
+                order_id=str(order.get("id") or ""),
+                client_order_id=str(order.get("client_order_id") or client_order_id),
+                status=order_status,
+                notional=submitted_notional or target_notional,
+                qty=submitted_qty,
+                reference_price=reference_price,
+                reason=f"Order {order_status}",
+                account_equity=snap.equity,
+                account_cash=snap.cash,
+                open_positions_count=effective_open_count,
+            )
+
+        if valid_fill_price is not None and valid_fill_qty is not None:
+            effective_notional = round(valid_fill_qty * valid_fill_price, 2)
+            reason_msg = (
+                f"Filled Paper BUY {valid_fill_qty:g} sh @ ${valid_fill_price:,.2f} "
+                f"(${effective_notional:,.2f})"
+            )
+        else:
+            effective_notional = submitted_notional
+            if (
+                effective_notional is None
+                and submitted_qty is not None
+                and reference_price
+            ):
+                effective_notional = round(submitted_qty * reference_price, 2)
+            if effective_notional is None:
+                effective_notional = target_notional
+            reason_msg = f"Submitted Paper BUY ~${effective_notional:,.2f}"
 
         return TradeExecutionResult(
             action="BUY_SUBMITTED",
@@ -512,12 +622,15 @@ class AlpacaPaperTrader:
             executed=True,
             order_id=str(order.get("id") or ""),
             client_order_id=str(order.get("client_order_id") or client_order_id),
-            status=str(order.get("status") or "accepted"),
-            notional=submitted_notional,
-            qty=submitted_qty,
-            reason=f"Submitted Paper BUY ~${submitted_notional:,.2f}",
+            status=order_status,
+            notional=effective_notional,
+            qty=valid_fill_qty if valid_fill_qty is not None else submitted_qty,
+            filled_avg_price=valid_fill_price,
+            filled_qty=valid_fill_qty,
+            reference_price=reference_price,
+            reason=reason_msg,
             account_equity=snap.equity,
-            account_cash=max(0.0, snap.cash - submitted_notional),
+            account_cash=max(0.0, snap.cash - effective_notional),
             open_positions_count=effective_open_count + 1,
         )
 
@@ -633,6 +746,7 @@ class AlpacaPaperTrader:
                 client_order_id=client_order_id,
                 qty=pos.qty,
                 notional=pos.market_value,
+                reference_price=pos.current_price if pos.current_price > 0 else None,
                 unrealized_pl=pos.unrealized_pl,
                 unrealized_plpc=pos.unrealized_plpc,
                 reason=str(exc),
@@ -640,6 +754,47 @@ class AlpacaPaperTrader:
                 account_cash=snap.cash,
                 open_positions_count=len(snap.positions),
             )
+        order = self._wait_for_order_fill(order)
+        order_status = str(order.get("status") or "accepted")
+        filled_avg_price = _optional_float(order.get("filled_avg_price"))
+        filled_qty = _optional_float(order.get("filled_qty"))
+        valid_fill_price = (
+            filled_avg_price
+            if (filled_avg_price is not None and filled_avg_price > 0)
+            else None
+        )
+        valid_fill_qty = (
+            filled_qty if (filled_qty is not None and filled_qty > 0) else None
+        )
+        ref_price = pos.current_price if pos.current_price > 0 else None
+        if (
+            order_status.strip().lower() in UNFILLED_TERMINAL_ORDER_STATUSES
+            and valid_fill_qty is None
+        ):
+            return TradeExecutionResult(
+                action="FAILED",
+                symbol=clean_sym,
+                side="SELL",
+                executed=False,
+                order_id=str(order.get("id") or ""),
+                client_order_id=str(order.get("client_order_id") or client_order_id),
+                status=order_status,
+                qty=pos.qty,
+                notional=pos.market_value,
+                reference_price=ref_price,
+                unrealized_pl=pos.unrealized_pl,
+                unrealized_plpc=pos.unrealized_plpc,
+                reason=f"Order {order_status}",
+                account_equity=snap.equity,
+                account_cash=snap.cash,
+                open_positions_count=len(snap.positions),
+            )
+        exit_qty = valid_fill_qty or _optional_float(order.get("qty")) or pos.qty
+        exit_notional = (
+            round(valid_fill_qty * valid_fill_price, 2)
+            if (valid_fill_qty is not None and valid_fill_price is not None)
+            else pos.market_value
+        )
         return TradeExecutionResult(
             action=action_label,
             symbol=clean_sym,
@@ -647,14 +802,17 @@ class AlpacaPaperTrader:
             executed=True,
             order_id=str(order.get("id") or ""),
             client_order_id=str(order.get("client_order_id") or client_order_id),
-            status=str(order.get("status") or "accepted"),
-            qty=_optional_float(order.get("qty")) or pos.qty,
-            notional=pos.market_value,
+            status=order_status,
+            qty=exit_qty,
+            notional=exit_notional,
+            filled_avg_price=valid_fill_price,
+            filled_qty=valid_fill_qty,
+            reference_price=ref_price,
             unrealized_pl=pos.unrealized_pl,
             unrealized_plpc=pos.unrealized_plpc,
             reason=f"{reason} (est. P&L ${pos.unrealized_pl:+.2f} / {pos.unrealized_plpc * 100:+.2f}%)",
             account_equity=snap.equity,
-            account_cash=snap.cash + pos.market_value,
+            account_cash=snap.cash + exit_notional,
             open_positions_count=max(0, len(snap.positions) - 1),
         )
 

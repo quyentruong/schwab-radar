@@ -199,6 +199,9 @@ def test_scanner_embeds_localized_en_and_vi() -> None:
         trend_deviation_pct=-3.21,
         entry_threshold=-1.5,
         regime=regime,
+        kalman_prior_trend=141.50,
+        kalman_trend_slope_pct=-0.35,
+        kalman_zscore_window=20,
     )
     trade = TradeExecutionResult(
         symbol="NVDA",
@@ -208,6 +211,7 @@ def test_scanner_embeds_localized_en_and_vi() -> None:
         order_id="ord-1234567890abcdef",
         status="accepted",
         notional=5000.0,
+        reference_price=135.50,
         account_equity=100000.0,
         account_cash=95000.0,
         open_positions_count=1,
@@ -217,9 +221,81 @@ def test_scanner_embeds_localized_en_and_vi() -> None:
     embed_vi = scanner_notifier.build_signal_embed(event, trade_result=trade, lang="vi")
     assert "BUY ALERT: NVDA" in embed_en["title"]
     assert "Calm Growth" in embed_en["fields"][2]["value"]
+    assert "Close vs Kalman Prior" in embed_en["fields"][3]["value"]
+    assert "Pending fill" in embed_en["fields"][4]["value"]
     assert "CẢNH BÁO MUA: NVDA" in embed_vi["title"]
     assert "Tăng trưởng êm đềm" in embed_vi["fields"][2]["value"]
+    assert "Đóng nến vs Dự báo Kalman" in embed_vi["fields"][3]["value"]
     assert "Thực thi Alpaca Paper" == embed_vi["fields"][4]["name"]
+    assert "Đang chờ khớp" in embed_vi["fields"][4]["value"]
+
+    trade_filled = TradeExecutionResult(
+        symbol="NVDA",
+        action="BUY_SUBMITTED",
+        side="BUY",
+        executed=True,
+        order_id="ord-1234567890abcdef",
+        status="filled",
+        notional=1999.96,
+        qty=14.75,
+        filled_avg_price=135.59,
+        filled_qty=14.75,
+        reference_price=135.50,
+        account_equity=100000.0,
+        account_cash=98000.04,
+        open_positions_count=1,
+    )
+    filled_en = scanner_notifier.build_signal_embed(event, trade_result=trade_filled, lang="en")
+    filled_vi = scanner_notifier.build_signal_embed(event, trade_result=trade_filled, lang="vi")
+    assert "Avg Fill Price" in filled_en["fields"][4]["value"]
+    assert "$135.59" in filled_en["fields"][4]["value"]
+    assert "Filled Qty" in filled_en["fields"][4]["value"]
+    assert "Giá khớp TB" in filled_vi["fields"][4]["value"]
+    assert "$135.59" in filled_vi["fields"][4]["value"]
+    assert "Khối lượng khớp" in filled_vi["fields"][4]["value"]
+
+    # Unfilled terminal status (rejected) must NOT show "Pending fill" / "Đang chờ khớp"
+    trade_rejected = TradeExecutionResult(
+        symbol="NVDA",
+        action="FAILED",
+        side="BUY",
+        executed=False,
+        order_id="ord-rej-1",
+        status="rejected",
+        notional=2000.0,
+        reference_price=135.50,
+        reason="Order rejected",
+    )
+    rej_en = scanner_notifier.build_signal_embed(event, trade_result=trade_rejected, lang="en")
+    rej_vi = scanner_notifier.build_signal_embed(event, trade_result=trade_rejected, lang="vi")
+    assert "Pending fill" not in rej_en["fields"][4]["value"]
+    assert "Đang chờ khớp" not in rej_vi["fields"][4]["value"]
+
+    # Emergency exit must NOT display the "Stretch vs 20-bar pace" / "Bật tăng mạnh" hint
+    crash_event = scanner_models.SignalEvent(
+        symbol="NVDA",
+        signal_type="EXIT",
+        timeframe="1h",
+        bar_timestamp=pd.Timestamp("2026-01-05T15:30:00Z"),
+        current_price=130.0,
+        bar_close_price=130.0,
+        daily_change_pct=-5.0,
+        kalman_trend=134.0,
+        kalman_zscore=-2.80,
+        trend_deviation_pct=-2.99,
+        entry_threshold=1.0,
+        regime=regime,
+        exit_reason="hmm_crash_exit",
+        base_exit_threshold=1.0,
+        kalman_prior_trend=138.0,
+        kalman_trend_slope_pct=-0.85,
+        kalman_zscore_window=20,
+    )
+    crash_en = scanner_notifier.build_signal_embed(crash_event, lang="en")
+    crash_vi = scanner_notifier.build_signal_embed(crash_event, lang="vi")
+    # Field index 4 holds Tier 2 because field 2 is "Exit Trigger" for non-kalman exits
+    assert "Stretch vs" not in crash_en["fields"][4]["value"]
+    assert "Bật tăng mạnh" not in crash_vi["fields"][4]["value"]
 
     exec_vi = scanner_notifier.build_trade_execution_embed(trade, regime, lang="vi")
     assert "LỆNH PAPER BUY: NVDA" in exec_vi["title"]

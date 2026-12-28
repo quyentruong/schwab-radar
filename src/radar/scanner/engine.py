@@ -434,6 +434,8 @@ class SignalScanner:
         news_assessment: NewsRiskAssessment | None,
         macro_news_assessment: NewsRiskAssessment | None,
         bad_news_headline: str | None,
+        prior_trend: float | None = None,
+        trend_slope_pct: float | None = None,
     ) -> _SymbolEvalDetail:
         """Evaluate Bull-Regime Dynamic Exit & Profit-Ride lock for an owned position."""
         bull_df = self.bull_exit_evaluator.transform_causal(
@@ -559,6 +561,9 @@ class SignalScanner:
                 exit_reason=resolved_reason,
                 base_exit_threshold=kp.exit_zscore,
                 bull_exit_active=bull_dec.bull_active,
+                kalman_prior_trend=prior_trend,
+                kalman_trend_slope_pct=trend_slope_pct,
+                kalman_zscore_window=kp.kalman_zscore_window,
             )
             return _detail(
                 DECISION_EXIT_SENT,
@@ -645,6 +650,26 @@ class SignalScanner:
         last_row = kalman_out.iloc[-1]
         zscore = float(last_row["kalman_zscore"])
         trend = float(last_row["kalman_trend"])
+        prior_trend_raw = (
+            float(last_row["kalman_prior_trend"])
+            if "kalman_prior_trend" in kalman_out.columns
+            else None
+        )
+        prior_trend = (
+            prior_trend_raw
+            if prior_trend_raw is not None
+            and math.isfinite(prior_trend_raw)
+            and prior_trend_raw > 0
+            else None
+        )
+        slope_raw = (
+            float(last_row["kalman_trend_slope_pct"])
+            if "kalman_trend_slope_pct" in kalman_out.columns
+            else None
+        )
+        trend_slope_pct = (
+            slope_raw if slope_raw is not None and math.isfinite(slope_raw) else None
+        )
         bar_close = float(symbol_df["close"].iloc[-1])
         bar_ts = symbol_df.index[-1]
         bar_close_utc = get_bar_close_time_utc(bar_ts, self.config.timeframe)
@@ -832,6 +857,9 @@ class SignalScanner:
                     exit_reason=crash_exit_reason or "hmm_crash_exit",
                     base_exit_threshold=kp.exit_zscore,
                     bull_exit_active=False,
+                    kalman_prior_trend=prior_trend,
+                    kalman_trend_slope_pct=trend_slope_pct,
+                    kalman_zscore_window=kp.kalman_zscore_window,
                 )
                 return _make_detail(
                     DECISION_EXIT_SENT,
@@ -928,6 +956,9 @@ class SignalScanner:
                 entry_threshold=kp.entry_zscore,
                 regime=regime,
                 param_source=resolved_k.source,
+                kalman_prior_trend=prior_trend,
+                kalman_trend_slope_pct=trend_slope_pct,
+                kalman_zscore_window=kp.kalman_zscore_window,
             )
             return _make_detail(DECISION_BUY_SENT, signal_event=event)
 
@@ -958,6 +989,8 @@ class SignalScanner:
                 news_assessment=news_assessment,
                 macro_news_assessment=macro_news_assessment,
                 bad_news_headline=bad_news_headline,
+                prior_trend=prior_trend,
+                trend_slope_pct=trend_slope_pct,
             )
 
         if not self.config.dry_run:
@@ -981,6 +1014,9 @@ class SignalScanner:
                 exit_reason="kalman_exit",
                 base_exit_threshold=kp.exit_zscore,
                 bull_exit_active=False,
+                kalman_prior_trend=prior_trend,
+                kalman_trend_slope_pct=trend_slope_pct,
+                kalman_zscore_window=kp.kalman_zscore_window,
             )
             return _make_detail(
                 DECISION_EXIT_SENT,
@@ -1231,12 +1267,30 @@ class SignalScanner:
         new_cash = snapshot.cash
 
         if trade_result.side == "BUY":
-            spent = trade_result.notional or 0.0
+            if (
+                trade_result.filled_qty is not None
+                and trade_result.filled_qty > 0
+                and trade_result.filled_avg_price is not None
+                and trade_result.filled_avg_price > 0
+            ):
+                spent = trade_result.filled_qty * trade_result.filled_avg_price
+            else:
+                spent = trade_result.notional or 0.0
             new_cash = max(0.0, snapshot.cash - spent)
             updated_orders.add(sym)
         elif trade_result.side == "SELL":
             pos = updated_positions.pop(sym, None)
-            if pos is not None:
+            if (
+                trade_result.filled_qty is not None
+                and trade_result.filled_qty > 0
+                and trade_result.filled_avg_price is not None
+                and trade_result.filled_avg_price > 0
+            ):
+                new_cash = (
+                    snapshot.cash
+                    + trade_result.filled_qty * trade_result.filled_avg_price
+                )
+            elif pos is not None:
                 new_cash = snapshot.cash + pos.market_value
             updated_orders.add(sym)
 

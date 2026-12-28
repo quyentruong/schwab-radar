@@ -1236,11 +1236,32 @@ def test_scanner_hot_reloads_symbol_params_and_badges_embed(tmp_path: Path) -> N
     assert buy_detail.signal_event.signal_type == "BUY"
     assert buy_detail.signal_event.param_source == "manual"
     assert buy_detail.signal_event.entry_threshold == pytest.approx(-0.1)
+    assert buy_detail.signal_event.kalman_prior_trend is not None
+    assert buy_detail.signal_event.kalman_trend_slope_pct is not None
+    assert buy_detail.signal_event.kalman_zscore_window == 20
 
     embed = ss_notifier.build_signal_embed(buy_detail.signal_event, lang="en")
     tier2_val = embed["fields"][3]["value"]
     assert "Manual Override" in tier2_val
+    assert "Close vs Kalman Prior" in tier2_val
+    assert "Kalman Trend (post-bar)" in tier2_val
     _ = spy_df
+
+
+def test_kalman_prior_and_slope_are_strictly_causal() -> None:
+    from radar.quant import KalmanSignalGenerator
+
+    idx = pd.date_range("2026-01-02 14:30", periods=60, freq="1h", tz="UTC")
+    close = pd.Series(100.0 + np.sin(np.arange(60) * 0.35) * 4.0 + np.arange(60) * 0.1, index=idx)
+    gen = KalmanSignalGenerator(process_var=1e-4, measurement_var=1e-3, zscore_window=20)
+    full = gen.transform_causal(close)
+    cut = 40
+    partial = gen.transform_causal(close.iloc[:cut])
+    pd.testing.assert_series_equal(full["kalman_prior_trend"].iloc[:cut], partial["kalman_prior_trend"])
+    pd.testing.assert_series_equal(
+        full["kalman_trend_slope_pct"].iloc[:cut], partial["kalman_trend_slope_pct"]
+    )
+    assert full["kalman_prior_trend"].iloc[1] == pytest.approx(full["kalman_trend"].iloc[0])
 
 
 def test_scanner_cli_explicit_kalman_override_disables_symbol_params(

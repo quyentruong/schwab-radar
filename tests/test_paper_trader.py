@@ -68,7 +68,7 @@ def test_execute_buy_default_2000_notional_and_fractional_fallback() -> None:
     ]
     trader = pt.AlpacaPaperTrader(
         alpaca_config=_alpaca_cfg(),
-        trading_config=pt.PaperTradingConfig(enabled=True),
+        trading_config=pt.PaperTradingConfig(enabled=True, fill_poll_timeout_seconds=0.0),
         session=session,
     )
     snap = _sample_snapshot(equity=100_000.0, cash=25_000.0)
@@ -160,7 +160,11 @@ def test_handle_crash_regime_profitable_only_vs_all() -> None:
     # Default policy: profitable only
     trader_tp = pt.AlpacaPaperTrader(
         alpaca_config=_alpaca_cfg(),
-        trading_config=pt.PaperTradingConfig(enabled=True, crash_exit_policy="profitable"),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            crash_exit_policy="profitable",
+            fill_poll_timeout_seconds=0.0,
+        ),
         session=session,
     )
     bar_ts = pd.Timestamp("2026-12-16T15:30:00Z")
@@ -178,7 +182,11 @@ def test_handle_crash_regime_profitable_only_vs_all() -> None:
     session.request.return_value = _make_response(200, {"id": "sell-any", "status": "accepted", "qty": "10"})
     trader_all = pt.AlpacaPaperTrader(
         alpaca_config=_alpaca_cfg(),
-        trading_config=pt.PaperTradingConfig(enabled=True, crash_exit_policy="all"),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            crash_exit_policy="all",
+            fill_poll_timeout_seconds=0.0,
+        ),
         session=session,
     )
     results_all = trader_all.handle_crash_regime(watchlist=("NVDA", "AAPL"), bar_timestamp=bar_ts, snapshot=snap)
@@ -250,3 +258,208 @@ def test_paper_trader_auth_fail_fast_429_retry_and_invalid_json(monkeypatch: pyt
     assert res_bad_json.action == "FAILED"
     assert "Invalid JSON" in (res_bad_json.reason or "")
     assert session.request.call_count == 2
+
+
+def test_execute_buy_polls_for_fill_avg_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pt_impl.time, "sleep", lambda _s: None)
+    session = MagicMock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "ord-fill-1", "status": "accepted", "notional": "2000"}),
+        _make_response(200, {"id": "ord-fill-1", "status": "new"}),
+        _make_response(
+            200,
+            {
+                "id": "ord-fill-1",
+                "status": "filled",
+                "filled_qty": "8.1426",
+                "filled_avg_price": "245.62",
+            },
+        ),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=_alpaca_cfg(),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            fill_poll_timeout_seconds=5.0,
+            fill_poll_interval_seconds=0.1,
+        ),
+        session=session,
+    )
+    res = trader.execute_buy(
+        symbol="NVDA",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        reference_price=245.50,
+        snapshot=_sample_snapshot(equity=100_000.0, cash=25_000.0),
+    )
+
+    assert res.executed is True
+    assert res.action == "BUY_SUBMITTED"
+    assert res.status == "filled"
+    assert res.filled_avg_price == pytest.approx(245.62)
+    assert res.filled_qty == pytest.approx(8.1426)
+    assert res.qty == pytest.approx(8.1426)
+    assert res.reference_price == pytest.approx(245.50)
+    assert res.notional == pytest.approx(round(8.1426 * 245.62, 2))
+    assert "Filled Paper BUY" in (res.reason or "")
+    assert "245.62" in (res.reason or "")
+    assert session.request.call_count == 3
+    assert session.request.call_args_list[2].kwargs["method"] == "GET"
+    assert session.request.call_args_list[2].kwargs["url"].endswith("/v2/orders/ord-fill-1")
+
+
+def test_execute_buy_fill_poll_timeout_and_error_fail_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pt_impl.time, "sleep", lambda _s: None)
+    clock = {"t": 0.0}
+
+    def _fake_monotonic() -> float:
+        clock["t"] += 0.6
+        return clock["t"]
+
+    monkeypatch.setattr(pt_impl.time, "monotonic", _fake_monotonic)
+
+    # 1. Timeout while still accepted -> keeps submitted result without failing
+    session = MagicMock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "ord-slow", "status": "accepted", "notional": "2000"}),
+        _make_response(200, {"id": "ord-slow", "status": "accepted", "notional": "2000"}),
+        _make_response(200, {"id": "ord-slow", "status": "accepted", "notional": "2000"}),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=_alpaca_cfg(),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            fill_poll_timeout_seconds=1.0,
+            fill_poll_interval_seconds=0.5,
+        ),
+        session=session,
+    )
+    res_timeout = trader.execute_buy(
+        symbol="AAPL",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        reference_price=210.0,
+        snapshot=_sample_snapshot(),
+    )
+    assert res_timeout.executed is True
+    assert res_timeout.status == "accepted"
+    assert res_timeout.filled_avg_price is None
+    assert res_timeout.reference_price == pytest.approx(210.0)
+
+    # 2. HTTP error during fill poll -> fail-open, still returns executed=True
+    clock["t"] = 0.0
+    session.reset_mock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "ord-err", "status": "accepted", "notional": "2000"}),
+        _make_response(500, {"message": "temporary error"}),
+    ]
+    res_err = trader.execute_buy(
+        symbol="MSFT",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        reference_price=420.0,
+        snapshot=_sample_snapshot(),
+    )
+    assert res_err.executed is True
+    assert res_err.action == "BUY_SUBMITTED"
+    assert res_err.status == "accepted"
+    assert res_err.filled_avg_price is None
+
+
+def test_execute_exit_polls_for_fill_avg_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pt_impl.time, "sleep", lambda _s: None)
+    session = MagicMock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "sell-fill-1", "status": "accepted", "qty": "10"}),
+        _make_response(
+            200,
+            {
+                "id": "sell-fill-1",
+                "status": "filled",
+                "filled_qty": "10",
+                "filled_avg_price": "221.40",
+            },
+        ),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=_alpaca_cfg(),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            fill_poll_timeout_seconds=4.0,
+            fill_poll_interval_seconds=0.1,
+        ),
+        session=session,
+    )
+    snap = _sample_snapshot(
+        positions={
+            "NVDA": pt.PaperPosition("NVDA", 10.0, 2200.0, 200.0, 220.0, 200.0, 0.10),
+        }
+    )
+    res = trader.execute_exit(
+        symbol="NVDA",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        snapshot=snap,
+    )
+    assert res is not None
+    assert res.executed is True
+    assert res.status == "filled"
+    assert res.filled_avg_price == pytest.approx(221.40)
+    assert res.filled_qty == pytest.approx(10.0)
+    assert res.reference_price == pytest.approx(220.0)
+    assert res.notional == pytest.approx(2214.0)
+
+
+def test_execute_buy_and_exit_unfilled_terminal_status_marks_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pt_impl.time, "sleep", lambda _s: None)
+    session = MagicMock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "ord-rej", "status": "accepted", "notional": "2000"}),
+        _make_response(200, {"id": "ord-rej", "status": "rejected"}),
+    ]
+    trader = pt.AlpacaPaperTrader(
+        alpaca_config=_alpaca_cfg(),
+        trading_config=pt.PaperTradingConfig(
+            enabled=True,
+            fill_poll_timeout_seconds=4.0,
+            fill_poll_interval_seconds=0.1,
+        ),
+        session=session,
+    )
+    snap = _sample_snapshot(
+        equity=100_000.0,
+        cash=25_000.0,
+        positions={
+            "NVDA": pt.PaperPosition("NVDA", 10.0, 2200.0, 200.0, 220.0, 200.0, 0.10),
+        },
+    )
+    buy_res = trader.execute_buy(
+        symbol="AAPL",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        reference_price=210.0,
+        snapshot=snap,
+    )
+    assert buy_res.action == "FAILED"
+    assert buy_res.executed is False
+    assert buy_res.status == "rejected"
+    assert buy_res.account_cash == pytest.approx(25_000.0)
+    assert buy_res.open_positions_count == 1
+    assert "rejected" in (buy_res.reason or "").lower()
+
+    session.reset_mock()
+    session.request.side_effect = [
+        _make_response(200, {"id": "sell-can", "status": "accepted", "qty": "10"}),
+        _make_response(200, {"id": "sell-can", "status": "canceled"}),
+    ]
+    exit_res = trader.execute_exit(
+        symbol="NVDA",
+        bar_timestamp=pd.Timestamp("2026-12-16T15:30:00Z"),
+        snapshot=snap,
+    )
+    assert exit_res is not None
+    assert exit_res.action == "FAILED"
+    assert exit_res.executed is False
+    assert exit_res.status == "canceled"
+    assert exit_res.account_cash == pytest.approx(25_000.0)
+    assert exit_res.open_positions_count == 1
+    assert "canceled" in (exit_res.reason or "").lower()
