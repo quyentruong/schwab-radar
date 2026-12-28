@@ -15,6 +15,7 @@ TIMEFRAME="1h"
 PROVIDER=""
 ENABLE_PAPER_TRADE="false"
 ORDER_NOTIONAL="2000"
+MAX_OPEN_POSITIONS="5"
 CRASH_POLICY="profitable"
 SKIP_PREFLIGHT="false"
 SKIP_DISCORD_BOT="false"
@@ -30,6 +31,7 @@ Options:
   --provider NAME         Market data provider: alpaca or schwab [default: from .env]
   --enable-paper-trade    Enable Alpaca Paper auto-trading (paper-api.alpaca.markets only)
   --order-notional USD    Fixed dollar notional per BUY order [default: 2000]
+  --max-open-positions N  Maximum concurrent Paper positions/orders [default: 5]
   --crash-policy POLICY   Crash State 2 policy: profitable | all | none [default: profitable]
   --skip-preflight        Skip preflight API check before enabling service
   --skip-discord-bot      Skip auto-installing schwab-radar-bot even if DISCORD_BOT_TOKEN is set
@@ -45,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --provider) PROVIDER="${2:?Missing value for --provider}"; shift 2 ;;
     --enable-paper-trade) ENABLE_PAPER_TRADE="true"; shift ;;
     --order-notional) ORDER_NOTIONAL="${2:?Missing value for --order-notional}"; shift 2 ;;
+    --max-open-positions) MAX_OPEN_POSITIONS="${2:?Missing value for --max-open-positions}"; shift 2 ;;
     --crash-policy) CRASH_POLICY="${2:?Missing value for --crash-policy}"; shift 2 ;;
     --skip-preflight) SKIP_PREFLIGHT="true"; shift ;;
     --skip-discord-bot) SKIP_DISCORD_BOT="true"; shift ;;
@@ -72,6 +75,11 @@ esac
 
 if ! [[ "${ORDER_NOTIONAL}" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "${ORDER_NOTIONAL}" == "0" ]]; then
   echo "ERROR: Invalid --order-notional '${ORDER_NOTIONAL}' (expected positive number)." >&2
+  exit 1
+fi
+
+if ! [[ "${MAX_OPEN_POSITIONS}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: Invalid --max-open-positions '${MAX_OPEN_POSITIONS}' (expected positive integer >= 1)." >&2
   exit 1
 fi
 
@@ -125,7 +133,7 @@ if [[ -n "${PROVIDER}" ]]; then
   SCANNER_ARGS+=("--provider" "${PROVIDER}")
 fi
 if [[ "${ENABLE_PAPER_TRADE}" == "true" ]]; then
-  SCANNER_ARGS+=("--enable-paper-trade" "--order-notional" "${ORDER_NOTIONAL}" "--crash-exit-policy" "${CRASH_POLICY}")
+  SCANNER_ARGS+=("--enable-paper-trade" "--order-notional" "${ORDER_NOTIONAL}" "--max-open-positions" "${MAX_OPEN_POSITIONS}" "--crash-exit-policy" "${CRASH_POLICY}")
 fi
 
 BOT_SERVICE_NAME="${SERVICE_NAME}-bot"

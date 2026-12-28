@@ -256,8 +256,8 @@ Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự độn
 # Chạy 1 chu kỳ quét ngay lập tức (Alert-Only)
 .venv/bin/python main.py scan --run-once --max-bar-lag 0
 
-# Chạy daemon liên tục với Alpaca Paper Auto-Trade ($2,000/lệnh, chốt lời vị thế đang lãi khi Crash)
-.venv/bin/python main.py scan --provider alpaca --timeframe 1h --enable-paper-trade --order-notional 2000
+# Chạy daemon liên tục với Alpaca Paper Auto-Trade ($2,000/lệnh, tối đa 5 vị thế mở mặc định, chốt lời vị thế đang lãi khi Crash)
+.venv/bin/python main.py scan --provider alpaca --timeframe 1h --enable-paper-trade --order-notional 2000 --max-open-positions 5
 
 # Tùy chọn ghi đè ngôn ngữ Discord cho scanner (auto | en | vi; nếu bỏ qua sẽ đọc data/state/language.json / RADAR_LANG)
 .venv/bin/python main.py scan --run-once --lang vi
@@ -275,8 +275,8 @@ Gửi cảnh báo thật lên Discord (và tùy chọn đặt lệnh tự độn
 Script `deploy/install_systemd.sh` tự động tạo `.venv`, cài `requirements.txt`, chạy `main.py scan --preflight` và bật `systemd` service (`schwab-radar.service`). Nếu `.env` có cấu hình `DISCORD_BOT_TOKEN`, script sẽ **tự động** cài thêm `schwab-radar-bot.service` (`main.py bot`) chạy song song:
 
 ```bash
-# Cài user-level service (không cần sudo) kèm Paper Auto-Trading
-bash deploy/install_systemd.sh --user --timeframe 1h --provider alpaca --enable-paper-trade --order-notional 2000
+# Cài user-level service (không cần sudo) kèm Paper Auto-Trading (mặc định tối đa 5 vị thế/lệnh mở đồng thời)
+bash deploy/install_systemd.sh --user --timeframe 1h --provider alpaca --enable-paper-trade --order-notional 2000 --max-open-positions 5
 
 # Xem trạng thái & log realtime
 systemctl --user status schwab-radar schwab-radar-bot
