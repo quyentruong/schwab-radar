@@ -1216,9 +1216,12 @@ class QuantRadarService:
             if not isinstance(quotes_df, pd.DataFrame) or quotes_df.empty:
                 return {}
             parsed: dict[str, tuple[float | None, float | None, pd.Timestamp | None]] = {}
-            for row_idx in range(len(quotes_df)):
-                row = quotes_df.iloc[row_idx]
-                sym = str(row.get("symbol", "")).strip().upper()
+            has_symbol_col = "symbol" in quotes_df.columns
+            for idx_key, row in quotes_df.iterrows():
+                raw_sym: object = row["symbol"] if has_symbol_col else idx_key
+                if not isinstance(raw_sym, str):
+                    continue
+                sym = raw_sym.strip().upper()
                 if not sym:
                     continue
                 last_px = _coerce_finite_float(row.get("last_price"))
@@ -1237,7 +1240,7 @@ class QuantRadarService:
                 parsed[sym] = (last_px, chg_pct, q_ts)
             return parsed
         except Exception as exc:
-            logger.warning("Live quote fetch for /radar failed; using cache-only: %s", exc)
+            logger.warning("Live quote fetch failed; falling back gracefully: %s", exc)
             return {}
         finally:
             if owned_loader is not None:

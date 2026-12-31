@@ -2506,11 +2506,32 @@ def build_macro_status_embed(
             if stress.tlt_change_pct is not None
             else "N/A"
         )
-        stress_state = (
-            "⚠️ " + ", ".join(stress.trigger_reasons)
-            if stress.is_stressed
-            else "✅ Normal"
-        )
+        missing_signals: list[str] = []
+        if stress.vix_level is None:
+            missing_signals.append("VIX")
+        elif stress.vix_change_pct is None:
+            missing_signals.append("VIX%")
+        if stress.spy_change_pct is None:
+            missing_signals.append("SPY")
+        if stress.tlt_change_pct is None:
+            missing_signals.append("TLT")
+
+        if stress.is_stressed:
+            stress_state = "⚠️ " + ", ".join(stress.trigger_reasons)
+        elif (
+            stress.vix_level is None
+            and stress.spy_change_pct is None
+            and stress.tlt_change_pct is None
+        ):
+            stress_state = t("bot.embed.macro.stress_no_data", lang=clean_lang)
+        elif missing_signals:
+            stress_state = t(
+                "bot.embed.macro.stress_partial",
+                lang=clean_lang,
+                missing=", ".join(missing_signals),
+            )
+        else:
+            stress_state = t("bot.embed.macro.stress_normal", lang=clean_lang)
         embed.add_field(
             name=t("bot.embed.macro.field_stress", lang=clean_lang),
             value=f"VIX: {vix_str} | SPY: {spy_str} | TLT: {tlt_str}\n{stress_state}",

@@ -228,14 +228,20 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     parser.add_argument(
         "--vix-threshold",
         type=float,
-        default=25.0,
-        help="Absolute VIX level threshold triggering Market Stress (default: 25.0)",
+        default=MarketStressConfig.vix_high_threshold,
+        help=(
+            "Absolute VIX level threshold triggering Market Stress "
+            f"(default: {MarketStressConfig.vix_high_threshold})"
+        ),
     )
     parser.add_argument(
         "--vix-jump-pct",
         type=float,
-        default=12.0,
-        help="Daily VIX %% jump triggering Market Stress (default: 12.0)",
+        default=MarketStressConfig.vix_daily_jump_pct,
+        help=(
+            "Daily VIX %% jump triggering Market Stress "
+            f"(default: {MarketStressConfig.vix_daily_jump_pct})"
+        ),
     )
     parser.add_argument(
         "--macro-shield-path",
@@ -605,8 +611,12 @@ def run_from_args(args: argparse.Namespace) -> int:
     )
     market_stress_cfg = MarketStressConfig(
         enabled=stress_enabled,
-        vix_high_threshold=float(getattr(args, "vix_threshold", 25.0)),
-        vix_daily_jump_pct=float(getattr(args, "vix_jump_pct", 12.0)),
+        vix_high_threshold=float(
+            getattr(args, "vix_threshold", MarketStressConfig.vix_high_threshold)
+        ),
+        vix_daily_jump_pct=float(
+            getattr(args, "vix_jump_pct", MarketStressConfig.vix_daily_jump_pct)
+        ),
     )
 
     config = ScannerConfig(

@@ -103,10 +103,13 @@ def test_market_stress_vix_and_hawkish_bond_stock_shock(tmp_path: Path) -> None:
         fetch_count[0] += 1
         return vix_payload[0]
 
+    # Default VIX jump threshold is 10%.
+    assert MarketStressConfig().vix_daily_jump_pct == 10.0
+
     monitor = MarketStressMonitor(
         config=MarketStressConfig(
             vix_high_threshold=25.0,
-            vix_daily_jump_pct=12.0,
+            vix_daily_jump_pct=10.0,
             spy_drop_pct=1.2,
             tlt_drop_pct=1.0,
             cache_ttl_seconds=300.0,
@@ -116,16 +119,24 @@ def test_market_stress_vix_and_hawkish_bond_stock_shock(tmp_path: Path) -> None:
         clock=lambda: clock_val[0],
     )
 
-    # VIX jump >= 12% triggers stress even when VIX < 25.
+    # VIX jump >= 10% triggers stress even when VIX < 25.
     snap = monitor.evaluate(spy_change_pct=-0.5, tlt_change_pct=-0.2)
     assert snap.is_stressed is True
     assert any("vix_spike" in r for r in snap.trigger_reasons)
     assert fetch_count[0] == 1
 
+    # Screenshot regression case: VIX=18.8 (+11.6%) triggers vix_spike with default threshold.
+    clock_val[0] += 301.0
+    vix_payload[0] = (18.8, 11.6)
+    snap_11_6 = monitor.evaluate(spy_change_pct=None, tlt_change_pct=None)
+    assert snap_11_6.is_stressed is True
+    assert any("vix_spike" in r for r in snap_11_6.trigger_reasons)
+    assert fetch_count[0] == 2
+
     # Within TTL uses cache (no extra network call).
     snap_cached = monitor.evaluate(spy_change_pct=-0.5, tlt_change_pct=-0.2)
     assert snap_cached.source == "cache"
-    assert fetch_count[0] == 1
+    assert fetch_count[0] == 2
 
     # After TTL: calm VIX, only SPY drops -> NOT stressed.
     clock_val[0] += 301.0
@@ -220,6 +231,12 @@ def test_heartbeat_embed_and_bot_macro_embeds(tmp_path: Path) -> None:
     ov = service.get_macro_overview(days=7, now_utc=fomc_day, allow_network=False)
     status_emb = build_macro_status_embed(ov, lang="vi")
     assert status_emb.title is not None and "BẢO VỆ" in status_emb.title
+    # allow_network=False -> VIX, SPY, TLT are all None -> must show No Data, NOT Normal.
+    stress_field_vi = next(
+        f.value or "" for f in status_emb.fields if "Stress" in (f.name or "")
+    )
+    assert "Không có dữ liệu" in stress_field_vi
+    assert "Bình thường" not in stress_field_vi
 
     on_state = service.enable_manual_macro_shield(
         hours=12.0, reason="Fed rumor", now_utc=fomc_day
@@ -228,6 +245,105 @@ def test_heartbeat_embed_and_bot_macro_embeds(tmp_path: Path) -> None:
 
     ev = service.add_custom_macro_event(date(2026, 12, 18), "Policy speech")
     assert build_macro_event_embed("add", event=ev, lang="en").title is not None
+
+
+def test_macro_overview_reads_symbol_indexed_quotes_and_partial_states(
+    tmp_path: Path,
+) -> None:
+    import pandas as pd
+
+    from radar.data import MarketStressSnapshot
+    from radar.bot.services import MacroOverviewSnapshot
+
+    store = MacroShieldStore(state_path=tmp_path / "macro_shield.json")
+    ref_utc = datetime(2026, 12, 31, 17, 0, tzinfo=timezone.utc)
+
+    class _IndexedQuoteLoader:
+        def update_symbol_history(
+            self,
+            symbol: str,
+            timeframe: str = "1d",
+            extended_hours: bool = False,
+            force_full: bool = False,
+        ) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def get_realtime_quotes(self, symbols: tuple[str, ...]) -> pd.DataFrame:
+            # Mirrors _finalize_quotes_df(): 'symbol' is the DataFrame index, NOT a column.
+            rows = []
+            for sym in symbols:
+                rows.append(
+                    {
+                        "last_price": 590.0 if sym == "SPY" else 90.0,
+                        "net_percent_change": -0.45 if sym == "SPY" else 0.25,
+                    }
+                )
+            return pd.DataFrame(rows, index=pd.Index(symbols, name="symbol"))
+
+        def close(self) -> None:
+            pass
+
+    bot_cfg = BotConfig(
+        bot_token="tok",
+        allowed_user_ids=frozenset({1}),
+        data_dir=tmp_path,
+        macro_shield_path=tmp_path / "macro_shield.json",
+        market_stress_cache_path=tmp_path / "market_stress.json",
+    )
+    service = QuantRadarService(
+        bot_cfg,
+        loader_factory=lambda _store: _IndexedQuoteLoader(),
+        macro_shield_store=store,
+        market_stress_monitor=MarketStressMonitor(
+            cache_path=tmp_path / "market_stress.json",
+            vix_fetcher=lambda: (18.8, 2.5),
+        ),
+    )
+    ov_full = service.get_macro_overview(days=7, now_utc=ref_utc, allow_network=True)
+    assert ov_full.stress is not None
+    assert ov_full.stress.spy_change_pct == -0.45
+    assert ov_full.stress.tlt_change_pct == 0.25
+    emb_full_en = build_macro_status_embed(ov_full, lang="en")
+    stress_full_en = next(
+        f.value or "" for f in emb_full_en.fields if "Stress" in (f.name or "")
+    )
+    assert "Normal" in stress_full_en
+    assert "-0.45%" in stress_full_en
+    assert "+0.25%" in stress_full_en
+
+    # Partial state: VIX present, SPY & TLT missing -> must show Partial, NOT Normal.
+    ov_partial = MacroOverviewSnapshot(
+        status=ov_full.status,
+        events=(),
+        days=7,
+        stress=MarketStressSnapshot(
+            is_stressed=False,
+            trigger_reasons=(),
+            vix_level=18.8,
+            vix_change_pct=5.2,
+            spy_change_pct=None,
+            tlt_change_pct=None,
+            source="yahoo_vix",
+            checked_at_utc=ref_utc,
+        ),
+        macro_news=(),
+        generated_at_utc=ref_utc,
+    )
+    emb_partial_vi = build_macro_status_embed(ov_partial, lang="vi")
+    stress_partial_vi = next(
+        f.value or "" for f in emb_partial_vi.fields if "Stress" in (f.name or "")
+    )
+    assert "Thiếu dữ liệu" in stress_partial_vi
+    assert "SPY, TLT" in stress_partial_vi
+    assert "Bình thường" not in stress_partial_vi
+
+    emb_partial_en = build_macro_status_embed(ov_partial, lang="en")
+    stress_partial_en = next(
+        f.value or "" for f in emb_partial_en.fields if "Stress" in (f.name or "")
+    )
+    assert "Partial" in stress_partial_en
+    assert "SPY, TLT" in stress_partial_en
+    assert "Normal" not in stress_partial_en
 
 
 def test_scanner_blocks_buy_and_disables_bull_ride_on_macro_and_stress(

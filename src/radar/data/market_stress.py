@@ -43,7 +43,7 @@ class MarketStressConfig:
 
     enabled: bool = True
     vix_high_threshold: float = 25.0
-    vix_daily_jump_pct: float = 12.0
+    vix_daily_jump_pct: float = 10.0
     spy_drop_pct: float = 1.2
     tlt_drop_pct: float = 1.0
     cache_ttl_seconds: float = DEFAULT_MARKET_STRESS_TTL_SECONDS
