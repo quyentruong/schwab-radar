@@ -14,6 +14,7 @@ from typing import Any, Callable, Sequence
 import pandas as pd
 
 from radar.data import (
+    DEFAULT_MACRO_NEWS_SYMBOLS,
     SUPPORTED_PROVIDERS,
     TIMEZONE_ET,
     AuthenticationError,
@@ -24,7 +25,11 @@ from radar.data import (
     HoldingRecord,
     HoldingsStore,
     KalmanParamSet,
+    MacroShieldStatus,
+    MacroShieldStore,
     MarketSession,
+    MarketStressMonitor,
+    MarketStressSnapshot,
     NetworkConnectionError,
     NewsRiskAssessment,
     NewsRiskMonitor,
@@ -34,6 +39,7 @@ from radar.data import (
     WatchlistStore,
     get_refresh_token_remaining,
     normalize_symbols,
+    select_macro_news_for_symbol,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, TradeExecutionResult
 from radar.i18n import (
@@ -79,6 +85,8 @@ from radar.telemetry import (
     DECISION_BLOCKED_BAD_NEWS,
     DECISION_BLOCKED_EARNINGS_BLACKOUT,
     DECISION_BLOCKED_HMM_CRASH,
+    DECISION_BLOCKED_MACRO_SHIELD,
+    DECISION_BLOCKED_MARKET_STRESS,
     DECISION_BLOCKED_SHOCK_GUARD,
     DECISION_BUY_DRY_RUN,
     DECISION_BUY_SENT,
@@ -170,6 +178,8 @@ class SignalScanner:
         paper_trader: AlpacaPaperTrader | None = None,
         earnings_store: EarningsCalendarStore | None = None,
         news_monitor: NewsRiskMonitor | None = None,
+        macro_shield_store: MacroShieldStore | None = None,
+        market_stress_monitor: MarketStressMonitor | None = None,
     ) -> None:
         if config.timeframe not in SUPPORTED_SCANNER_TIMEFRAMES:
             raise ValueError(
@@ -217,6 +227,25 @@ class SignalScanner:
             )
         else:
             self.news_monitor = None
+        if macro_shield_store is not None:
+            self.macro_shield_store: MacroShieldStore | None = macro_shield_store
+        elif config.macro_shield_enabled and config.macro_shield_state_path is not None:
+            self.macro_shield_store = MacroShieldStore(
+                state_path=config.macro_shield_state_path
+            )
+        else:
+            self.macro_shield_store = None
+        if market_stress_monitor is not None:
+            self.market_stress_monitor: MarketStressMonitor | None = (
+                market_stress_monitor
+            )
+        elif config.market_stress.enabled and config.market_stress_cache_path is not None:
+            self.market_stress_monitor = MarketStressMonitor(
+                config=config.market_stress,
+                cache_path=config.market_stress_cache_path,
+            )
+        else:
+            self.market_stress_monitor = None
         self.cooldown_manager = cooldown_manager or AlertCooldownManager(
             cooldown_hours=config.cooldown_hours,
             state_path=config.cooldown_state_path,
@@ -434,6 +463,9 @@ class SignalScanner:
         news_assessment: NewsRiskAssessment | None,
         macro_news_assessment: NewsRiskAssessment | None,
         bad_news_headline: str | None,
+        macro_status: MacroShieldStatus | None = None,
+        market_stress: MarketStressSnapshot | None = None,
+        macro_event_label: str | None = None,
         prior_trend: float | None = None,
         trend_slope_pct: float | None = None,
     ) -> _SymbolEvalDetail:
@@ -460,7 +492,18 @@ class SignalScanner:
         macro_news_bad = bool(
             macro_news_assessment is not None and macro_news_assessment.is_high_risk
         )
-        news_clean = not (sym_news_bad or macro_news_bad)
+        macro_shield_blocked = bool(
+            macro_status is not None and macro_status.is_blocked
+        )
+        market_stress_active = bool(
+            market_stress is not None and market_stress.is_stressed
+        )
+        news_clean = not (
+            sym_news_bad
+            or macro_news_bad
+            or macro_shield_blocked
+            or market_stress_active
+        )
         news_veto_reason: str | None = None
         if sym_news_bad and news_assessment is not None:
             news_veto_reason = (
@@ -469,6 +512,12 @@ class SignalScanner:
         elif macro_news_bad and macro_news_assessment is not None:
             news_veto_reason = (
                 f"macro_news:{macro_news_assessment.symbol}(score={macro_news_assessment.score})"
+            )
+        elif macro_shield_blocked and macro_status is not None:
+            news_veto_reason = macro_status.reason or "macro_shield"
+        elif market_stress_active and market_stress is not None:
+            news_veto_reason = (
+                f"market_stress:{','.join(market_stress.trigger_reasons)}"
             )
 
         unrealized_gain_pct: float | None = None
@@ -538,6 +587,7 @@ class SignalScanner:
                 guard_reason=guard_reason,
                 bad_news_headline=bad_news_headline,
                 earnings_date=earnings_date_str,
+                macro_event=macro_event_label,
             )
 
         if bull_dec.should_exit:
@@ -620,6 +670,8 @@ class SignalScanner:
         earnings_status: EarningsBlackoutStatus | None = None,
         news_assessment: NewsRiskAssessment | None = None,
         macro_news_assessment: NewsRiskAssessment | None = None,
+        macro_status: MacroShieldStatus | None = None,
+        market_stress: MarketStressSnapshot | None = None,
     ) -> _SymbolEvalDetail:
         """Compute Tier 2 Kalman metrics, bar freshness, and decision for ``symbol``."""
         is_owned_position = bool(has_open_paper_position or is_manual_holding)
@@ -761,6 +813,11 @@ class SignalScanner:
             if earnings_status is not None and earnings_status.earnings_date is not None
             else None
         )
+        macro_event_label: str | None = None
+        if macro_status is not None and macro_status.is_blocked:
+            macro_event_label = macro_status.reason
+        elif market_stress is not None and market_stress.is_stressed:
+            macro_event_label = ", ".join(market_stress.trigger_reasons)
         bad_news_headline = (
             news_assessment.top_headline
             if news_assessment is not None and news_assessment.is_high_risk
@@ -803,6 +860,7 @@ class SignalScanner:
                 guard_reason=guard_reason,
                 bad_news_headline=headline,
                 earnings_date=earnings_date_str,
+                macro_event=macro_event_label,
             )
 
         # Emergency exit checks:
@@ -942,6 +1000,38 @@ class SignalScanner:
                     headline=active_bad_news.top_headline,
                 )
 
+            if macro_status is not None and macro_status.is_blocked:
+                macro_reason = macro_status.reason or "macro_shield"
+                logger.info(
+                    "Blocked BUY on %s (Z=%.2f <= %.2f): %s.",
+                    symbol,
+                    zscore,
+                    kp.entry_zscore,
+                    macro_reason,
+                )
+                return _make_detail(
+                    DECISION_BLOCKED_MACRO_SHIELD,
+                    guard_reason=macro_reason,
+                    headline=bad_news_headline,
+                )
+
+            if market_stress is not None and market_stress.is_stressed:
+                stress_reason = (
+                    "market_stress:" + ",".join(market_stress.trigger_reasons)
+                )
+                logger.info(
+                    "Blocked BUY on %s (Z=%.2f <= %.2f): %s.",
+                    symbol,
+                    zscore,
+                    kp.entry_zscore,
+                    stress_reason,
+                )
+                return _make_detail(
+                    DECISION_BLOCKED_MARKET_STRESS,
+                    guard_reason=stress_reason,
+                    headline=bad_news_headline,
+                )
+
             event = SignalEvent(
                 symbol=symbol,
                 signal_type="BUY",
@@ -989,6 +1079,9 @@ class SignalScanner:
                 news_assessment=news_assessment,
                 macro_news_assessment=macro_news_assessment,
                 bad_news_headline=bad_news_headline,
+                macro_status=macro_status,
+                market_stress=market_stress,
+                macro_event_label=macro_event_label,
                 prior_trend=prior_trend,
                 trend_slope_pct=trend_slope_pct,
             )
@@ -1166,6 +1259,7 @@ class SignalScanner:
             guard_reason=detail.guard_reason if detail is not None else None,
             bad_news_headline=detail.bad_news_headline if detail is not None else None,
             earnings_date=detail.earnings_date if detail is not None else None,
+            macro_event=detail.macro_event if detail is not None else None,
             base_exit_zscore=(
                 detail.base_exit_zscore if detail is not None else self.config.exit_zscore
             ),
@@ -1327,6 +1421,8 @@ class SignalScanner:
         earnings_status: EarningsBlackoutStatus | None = None,
         news_assessment: NewsRiskAssessment | None = None,
         macro_news_assessment: NewsRiskAssessment | None = None,
+        macro_status: MacroShieldStatus | None = None,
+        market_stress: MarketStressSnapshot | None = None,
         manual_holding: HoldingRecord | None = None,
     ) -> tuple[bool, PaperAccountSnapshot | None]:
         """Evaluate one symbol in a scan cycle."""
@@ -1388,6 +1484,8 @@ class SignalScanner:
                 earnings_status=earnings_status,
                 news_assessment=news_assessment,
                 macro_news_assessment=macro_news_assessment,
+                macro_status=macro_status,
+                market_stress=market_stress,
             )
         except Exception as exc:
             err = f"Error evaluating {sym}: {exc}"
@@ -1678,7 +1776,13 @@ class SignalScanner:
                 timeframes=(self.config.timeframe,),
                 extended_hours=self.config.extended_hours,
             )
-            quotes_map = self._fetch_live_quotes_map(watchlist)
+            quote_targets = (
+                normalize_symbols((*watchlist, "SPY", "TLT"))
+                if self.config.market_stress.enabled
+                and self.market_stress_monitor is not None
+                else watchlist
+            )
+            quotes_map = self._fetch_live_quotes_map(quote_targets)
         except AuthenticationError as exc:
             logger.error("Market data authentication error during scan: %s", exc)
             self._notify_auth_failure(exc, ref_utc)
@@ -1782,16 +1886,61 @@ class SignalScanner:
                 logger.warning("Earnings blackout check failed (fail-open): %s", exc)
 
         news_map: dict[str, NewsRiskAssessment] = {}
+        macro_news_symbols = normalize_symbols(
+            (*all_symbols, *DEFAULT_MACRO_NEWS_SYMBOLS)
+        )
         if self.config.news_guard_enabled and self.news_monitor is not None:
             try:
                 news_map = self.news_monitor.assess_symbols(
-                    all_symbols,
+                    macro_news_symbols,
                     now_utc=ref_utc,
                     lookback_hours=self.config.news_lookback_hours,
                     severity_threshold=self.config.news_severity_threshold,
                 )
             except Exception as exc:
                 logger.warning("News risk check failed (fail-open): %s", exc)
+
+        macro_status: MacroShieldStatus | None = None
+        if self.config.macro_shield_enabled and self.macro_shield_store is not None:
+            try:
+                macro_status = self.macro_shield_store.evaluate(
+                    ref_utc, lookahead_days=1
+                )
+                if macro_status.is_blocked:
+                    logger.info(
+                        "Macro Shield ACTIVE during scan: %s", macro_status.reason
+                    )
+            except Exception as exc:
+                logger.warning("Macro shield check failed (fail-open): %s", exc)
+
+        market_stress: MarketStressSnapshot | None = None
+        if self.config.market_stress.enabled and self.market_stress_monitor is not None:
+            spy_chg = quotes_map.get("SPY", (None, None))[1]
+            tlt_chg = quotes_map.get("TLT", (None, None))[1]
+            try:
+                market_stress = self.market_stress_monitor.evaluate(
+                    ref_utc,
+                    spy_change_pct=spy_chg,
+                    tlt_change_pct=tlt_chg,
+                )
+                if market_stress.is_stressed:
+                    logger.warning(
+                        "Market Stress ACTIVE during scan: %s",
+                        ", ".join(market_stress.trigger_reasons),
+                    )
+                    if self.cooldown_manager.can_alert(
+                        "MACRO", "MARKET_STRESS", now_utc=ref_utc
+                    ):
+                        if self.notifier.send_market_stress_alert(
+                            market_stress,
+                            cooldown_hours=self.config.cooldown_hours,
+                        ):
+                            if not self.config.dry_run:
+                                self.cooldown_manager.record_alert(
+                                    "MACRO", "MARKET_STRESS", now_utc=ref_utc
+                                )
+            except Exception as exc:
+                logger.warning("Market stress check failed (fail-open): %s", exc)
 
         regime_closed_dfs: dict[str, pd.DataFrame] = {}
         for rsym in regime_snapshots:
@@ -1804,7 +1953,10 @@ class SignalScanner:
         # Emit bad-news alerts for macro/sector regime ETFs not already in the watchlist
         # so operators know why downstream BUYs were blocked by macro_news.
         watchlist_set = set(watchlist)
-        for rsym in unique_regime_symbols:
+        alerted_macro_syms = normalize_symbols(
+            (*unique_regime_symbols, *DEFAULT_MACRO_NEWS_SYMBOLS)
+        )
+        for rsym in alerted_macro_syms:
             if rsym in watchlist_set:
                 continue
             rsym_news = news_map.get(rsym)
@@ -1831,7 +1983,12 @@ class SignalScanner:
             sym_regime_stale = regime_stale_map.get(eff_rsym, False)
             raw_df = (history.get(sym) or {}).get(self.config.timeframe)
             sym_news = news_map.get(sym)
-            macro_news = news_map.get(eff_rsym) or news_map.get(default_regime_sym)
+            macro_news = select_macro_news_for_symbol(
+                news_map,
+                symbol=sym,
+                regime_symbol=eff_rsym,
+                default_regime_symbol=default_regime_sym,
+            )
             if (
                 sym_news is not None
                 and sym_news.is_high_risk
@@ -1877,6 +2034,8 @@ class SignalScanner:
                     if macro_news is not None and macro_news.symbol != sym
                     else None
                 ),
+                macro_status=macro_status,
+                market_stress=market_stress,
                 manual_holding=manual_holdings.get(sym),
             )
             if ok:
@@ -1999,6 +2158,22 @@ class SignalScanner:
                         "Heartbeat could not read Alpaca Paper account: %s", exc
                     )
 
+            hb_macro: MacroShieldStatus | None = None
+            if self.config.macro_shield_enabled and self.macro_shield_store is not None:
+                try:
+                    hb_macro = self.macro_shield_store.evaluate(
+                        ref_utc, lookahead_days=1
+                    )
+                except Exception as exc:
+                    logger.warning("Heartbeat macro shield check failed: %s", exc)
+
+            hb_stress: MarketStressSnapshot | None = None
+            if self.config.market_stress.enabled and self.market_stress_monitor is not None:
+                try:
+                    hb_stress = self.market_stress_monitor.evaluate(ref_utc)
+                except Exception as exc:
+                    logger.warning("Heartbeat market stress check failed: %s", exc)
+
             report = HeartbeatReport(
                 checked_at_utc=ref_utc,
                 healthy=True,
@@ -2011,6 +2186,8 @@ class SignalScanner:
                 token_expiring_soon=token_expiring_soon,
                 session_close_et=session_close_et,
                 paper_snapshot=paper_snapshot,
+                macro_status=hb_macro,
+                market_stress=hb_stress,
             )
         except (AuthenticationError, NetworkConnectionError, DataLoaderError) as exc:
             logger.error("Heartbeat check FAILED: %s", exc)

@@ -46,14 +46,16 @@ class DataPaths:
         │   ├── language.json
         │   ├── alert_cooldowns.json
         │   ├── autodelete.json
-        │   └── autotune_schedules.json
+        │   ├── autotune_schedules.json
+        │   └── macro_shield.json
         └── cache/                      # Regenerable market & feed caches
             ├── ohlcv/
             │   ├── 1d/{SYMBOL}_1d.{parquet|csv}
             │   ├── 1h/{SYMBOL}_1h.{parquet|csv}
             │   └── 15m/{SYMBOL}_15m.{parquet|csv}
             ├── earnings_calendar.json
-            └── news_cache.json
+            ├── news_cache.json
+            └── market_stress.json
     """
 
     root: Path = DEFAULT_DATA_DIR
@@ -107,12 +109,20 @@ class DataPaths:
         return self.state_dir / "autotune_schedules.json"
 
     @property
+    def macro_shield(self) -> Path:
+        return self.state_dir / "macro_shield.json"
+
+    @property
     def earnings_calendar(self) -> Path:
         return self.cache_dir / "earnings_calendar.json"
 
     @property
     def news_cache(self) -> Path:
         return self.cache_dir / "news_cache.json"
+
+    @property
+    def market_stress_cache(self) -> Path:
+        return self.cache_dir / "market_stress.json"
 
     def ohlcv_dir_for(self, timeframe: str) -> Path:
         clean_tf = timeframe.strip().lower()

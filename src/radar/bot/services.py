@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
@@ -36,6 +36,7 @@ from radar.bot.config import (
     _validate_single_symbol,
 )
 from radar.data import (
+    DEFAULT_MACRO_NEWS_SYMBOLS,
     SUPPORTED_PROVIDERS,
     SUPPORTED_TIMEFRAMES,
     TIMEZONE_ET,
@@ -46,7 +47,13 @@ from radar.data import (
     HoldingRecord,
     HoldingsStore,
     KalmanParamSet,
+    MacroEvent,
+    MacroShieldStatus,
+    MacroShieldStore,
+    ManualShieldState,
     MarketDataStore,
+    MarketStressMonitor,
+    MarketStressSnapshot,
     NewsRiskMonitor,
     RegimeMapping,
     RegimeMapStore,
@@ -58,6 +65,7 @@ from radar.data import (
     load_alpaca_config_from_env,
     normalize_symbols,
     parse_symbol_tokens,
+    select_macro_news_for_symbol,
 )
 from radar.execution import AlpacaPaperTrader, PaperAccountSnapshot, PaperTradingConfig
 from radar.i18n import DEFAULT_LANGUAGE, get_regime_label, normalize_language, t
@@ -191,6 +199,22 @@ class RadarSnapshot:
     bars_refreshed: bool = False
     shock_gap_down_pct: float = 0.07
     hmm_crash_prob_threshold: float = 0.40
+    macro_status: MacroShieldStatus | None = None
+    market_stress: MarketStressSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class MacroOverviewSnapshot:
+    """Combined snapshot powering ``/macro status``."""
+
+    status: MacroShieldStatus
+    events: tuple[MacroEvent, ...]
+    stress: MarketStressSnapshot | None
+    macro_news: tuple[Any, ...] = ()
+    days: int = 14
+    generated_at_utc: datetime = field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
 
 
 @dataclass(frozen=True)
@@ -912,6 +936,8 @@ class QuantRadarService:
         loader_factory: Callable[[MarketDataStore], _HistoryDataLoader] | None = None,
         earnings_store: EarningsCalendarStore | None = None,
         news_monitor: NewsRiskMonitor | None = None,
+        macro_shield_store: MacroShieldStore | None = None,
+        market_stress_monitor: MarketStressMonitor | None = None,
         cooldown_manager: AlertCooldownManager | None = None,
     ) -> None:
         self.config = config
@@ -963,6 +989,29 @@ class QuantRadarService:
             )
         else:
             self.news_monitor = None
+
+        if macro_shield_store is not None:
+            self.macro_shield_store: MacroShieldStore | None = macro_shield_store
+        elif config.macro_shield_enabled:
+            macro_path = config.macro_shield_path or data_paths.macro_shield
+            self.macro_shield_store = MacroShieldStore(state_path=macro_path)
+        else:
+            self.macro_shield_store = None
+
+        if market_stress_monitor is not None:
+            self.market_stress_monitor: MarketStressMonitor | None = (
+                market_stress_monitor
+            )
+        elif config.market_stress.enabled:
+            stress_path = (
+                config.market_stress_cache_path or data_paths.market_stress_cache
+            )
+            self.market_stress_monitor = MarketStressMonitor(
+                config=config.market_stress,
+                cache_path=stress_path,
+            )
+        else:
+            self.market_stress_monitor = None
 
         self._loader_factory = loader_factory or _default_loader_factory
         self._fetch_lock = threading.Lock()
@@ -1238,6 +1287,8 @@ class QuantRadarService:
         allow_network: bool,
         news_assessments: dict[str, Any],
         default_regime_symbol: str,
+        macro_status: MacroShieldStatus | None = None,
+        market_stress: MarketStressSnapshot | None = None,
     ) -> tuple[str, str | None, str | None]:
         """Mirror SignalScanner's entry/exit guard chain for a single /radar row."""
         if zscore <= entry_zscore:
@@ -1274,10 +1325,11 @@ class QuantRadarService:
                     logger.warning("Earnings check failed for %s in /radar: %s", symbol, exc)
 
             sym_news = news_assessments.get(symbol)
-            macro_news = (
-                news_assessments.get(default_regime_symbol)
-                if default_regime_symbol != symbol
-                else None
+            macro_news = select_macro_news_for_symbol(
+                news_assessments,
+                symbol=symbol,
+                regime_symbol=regime.symbol,
+                default_regime_symbol=default_regime_symbol,
             )
             active_bad_news = (
                 sym_news
@@ -1294,6 +1346,17 @@ class QuantRadarService:
                     f"bad_news:{active_bad_news.symbol}",
                     str(active_bad_news.top_headline or ""),
                 )
+
+            if macro_status is not None and macro_status.is_blocked:
+                return (
+                    "BLOCKED_MACRO",
+                    macro_status.reason or "macro_shield",
+                    macro_status.reason,
+                )
+
+            if market_stress is not None and market_stress.is_stressed:
+                detail = ", ".join(market_stress.trigger_reasons)
+                return ("BLOCKED_STRESS", "market_stress", detail)
 
             remaining = self.cooldown_manager.remaining_cooldown(
                 symbol, "BUY", now_utc=ref_utc
@@ -1438,8 +1501,11 @@ class QuantRadarService:
                             fetch_errors[sym] = str(exc)
 
             if shared_loader is not None and use_live_quotes:
+                quote_targets = list(
+                    dict.fromkeys([*active_watchlist, "SPY", "TLT"])
+                )
                 live_quotes = self._fetch_live_quotes(
-                    active_watchlist, loader=shared_loader
+                    quote_targets, loader=shared_loader
                 )
         finally:
             if shared_loader is not None:
@@ -1683,7 +1749,14 @@ class QuantRadarService:
                 if item.symbol in candidate_set
             ]
             news_query_symbols = list(
-                dict.fromkeys([*news_candidates, *candidate_regimes, params.regime_symbol])
+                dict.fromkeys(
+                    [
+                        *news_candidates,
+                        *candidate_regimes,
+                        params.regime_symbol,
+                        *DEFAULT_MACRO_NEWS_SYMBOLS,
+                    ]
+                )
             )
             try:
                 news_assessments = self.news_monitor.assess_symbols(
@@ -1694,6 +1767,29 @@ class QuantRadarService:
                 )
             except Exception as exc:
                 logger.warning("News risk check failed in /radar: %s", exc)
+
+        macro_status: MacroShieldStatus | None = None
+        if self.config.macro_shield_enabled and self.macro_shield_store is not None:
+            try:
+                macro_status = self.macro_shield_store.evaluate(
+                    ref_utc, lookahead_days=1
+                )
+            except Exception as exc:
+                logger.warning("Macro shield check failed in /radar: %s", exc)
+
+        market_stress: MarketStressSnapshot | None = None
+        if self.config.market_stress.enabled and self.market_stress_monitor is not None:
+            spy_chg = live_quotes.get("SPY", (None, None, None))[1]
+            tlt_chg = live_quotes.get("TLT", (None, None, None))[1]
+            try:
+                market_stress = self.market_stress_monitor.evaluate(
+                    ref_utc,
+                    spy_change_pct=spy_chg,
+                    tlt_change_pct=tlt_chg,
+                    allow_network=use_live_quotes,
+                )
+            except Exception as exc:
+                logger.warning("Market stress check failed in /radar: %s", exc)
 
         ok_rows: list[RadarSymbolRow] = []
         for item in prelim_rows:
@@ -1718,8 +1814,11 @@ class QuantRadarService:
                     except Exception:
                         e_blocked = False
                 sym_n = news_assessments.get(item.symbol)
-                mac_n = news_assessments.get(sym_regime.symbol) or news_assessments.get(
-                    params.regime_symbol
+                mac_n = select_macro_news_for_symbol(
+                    news_assessments,
+                    symbol=item.symbol,
+                    regime_symbol=sym_regime.symbol,
+                    default_regime_symbol=params.regime_symbol,
                 )
                 sym_bad = bool(
                     sym_n is not None
@@ -1729,6 +1828,10 @@ class QuantRadarService:
                     mac_n is not None
                     and mac_n.symbol != item.symbol
                     and mac_n.is_high_risk
+                )
+                macro_bad = bool(
+                    (macro_status is not None and macro_status.is_blocked)
+                    or (market_stress is not None and market_stress.is_stressed)
                 )
                 px_for_gain = (
                     item.live_price
@@ -1757,7 +1860,7 @@ class QuantRadarService:
                     entry_atr=item.entry_atr,
                     profit_ride_armed=item.wave_crossed_base,
                     unrealized_gain_pct=gain_pct,
-                    news_clean=not (sym_bad or mac_bad),
+                    news_clean=not (sym_bad or mac_bad or macro_bad),
                     earnings_blocked=e_blocked,
                 )
                 eff_exit_z = bull_dec.effective_exit_zscore
@@ -1780,6 +1883,8 @@ class QuantRadarService:
                 allow_network=use_live_quotes,
                 news_assessments=news_assessments,
                 default_regime_symbol=params.regime_symbol,
+                macro_status=macro_status,
+                market_stress=market_stress,
             )
             if item.is_owned and gate_status == "NONE":
                 if bull_should_exit:
@@ -1837,6 +1942,129 @@ class QuantRadarService:
             bars_refreshed=refresh,
             shock_gap_down_pct=self.config.crash_guard.shock_gap_down_pct,
             hmm_crash_prob_threshold=self.config.crash_guard.hmm_crash_prob_threshold,
+            macro_status=macro_status,
+            market_stress=market_stress,
+        )
+
+    def _ensure_macro_store(self) -> MacroShieldStore:
+        if self.macro_shield_store is None:
+            path = self.config.macro_shield_path or DataPaths.from_root(
+                self.config.data_dir
+            ).macro_shield
+            self.macro_shield_store = MacroShieldStore(state_path=path)
+        return self.macro_shield_store
+
+    def get_macro_overview(
+        self,
+        *,
+        days: int = 14,
+        now_utc: datetime | None = None,
+        allow_network: bool = True,
+    ) -> MacroOverviewSnapshot:
+        """Return Macro Shield status, upcoming calendar, VIX/TLT-SPY stress, and macro news."""
+        ref_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        ref_date = ref_utc.astimezone(TIMEZONE_ET).date()
+        bounded_days = max(1, min(int(days), 90))
+        macro_store = self._ensure_macro_store()
+        status = macro_store.evaluate(ref_utc, lookahead_days=1)
+        events = macro_store.list_upcoming(ref_date, days=bounded_days)
+
+        spy_chg: float | None = None
+        tlt_chg: float | None = None
+        if allow_network:
+            try:
+                loader = self._loader_factory(self.store)
+                try:
+                    q_map = self._fetch_live_quotes(["SPY", "TLT"], loader=loader)
+                    spy_chg = q_map.get("SPY", (None, None, None))[1]
+                    tlt_chg = q_map.get("TLT", (None, None, None))[1]
+                finally:
+                    close_fn = getattr(loader, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            except Exception as exc:
+                logger.debug("Live SPY/TLT quote fetch skipped in /macro: %s", exc)
+
+        stress_snap: MarketStressSnapshot | None = None
+        if self.market_stress_monitor is not None:
+            try:
+                stress_snap = self.market_stress_monitor.evaluate(
+                    ref_utc,
+                    spy_change_pct=spy_chg,
+                    tlt_change_pct=tlt_chg,
+                    allow_network=allow_network,
+                )
+            except Exception as exc:
+                logger.warning("Market stress check failed in /macro: %s", exc)
+
+        macro_news_items: list[Any] = []
+        if allow_network and self.news_monitor is not None:
+            try:
+                assessments = self.news_monitor.assess_symbols(
+                    DEFAULT_MACRO_NEWS_SYMBOLS,
+                    now_utc=ref_utc,
+                    lookback_hours=self.config.news_lookback_hours,
+                    severity_threshold=self.config.news_severity_threshold,
+                )
+                for sym in DEFAULT_MACRO_NEWS_SYMBOLS:
+                    item = assessments.get(sym)
+                    if item is not None and item.score > 0:
+                        macro_news_items.append(item)
+            except Exception as exc:
+                logger.warning("Macro news check failed in /macro: %s", exc)
+
+        return MacroOverviewSnapshot(
+            status=status,
+            events=events,
+            stress=stress_snap,
+            macro_news=tuple(macro_news_items),
+            days=bounded_days,
+            generated_at_utc=ref_utc,
+        )
+
+    def enable_manual_macro_shield(
+        self,
+        *,
+        hours: float | None = 24.0,
+        reason: str = "",
+        now_utc: datetime | None = None,
+    ) -> ManualShieldState:
+        """Enable persistent manual/timed rumor shield in ``macro_shield.json``."""
+        return self._ensure_macro_store().set_manual_shield(
+            hours=hours,
+            reason=reason,
+            now_utc=now_utc,
+        )
+
+    def clear_manual_macro_shield(self) -> ManualShieldState:
+        """Disable any active manual rumor shield."""
+        return self._ensure_macro_store().clear_manual_shield()
+
+    def add_custom_macro_event(
+        self,
+        event_date: date,
+        name: str,
+        *,
+        impact: str = "HIGH",
+        time_et: str | None = None,
+    ) -> MacroEvent:
+        """Add or update a custom sensitive date in ``macro_shield.json``."""
+        return self._ensure_macro_store().add_custom_event(
+            event_date=event_date,
+            name=name,
+            impact=impact,
+            time_et=time_et,
+        )
+
+    def remove_custom_macro_event(
+        self,
+        event_date: date,
+        name: str | None = None,
+    ) -> int:
+        """Remove custom event(s) matching ``event_date``."""
+        return self._ensure_macro_store().remove_custom_event(
+            event_date=event_date,
+            name=name,
         )
 
     def render_symbol_chart(

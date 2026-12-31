@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import requests
 
@@ -28,6 +28,7 @@ DEFAULT_NEWS_TIMEOUT: float = 5.0
 DEFAULT_NEWS_LOOKBACK_HOURS: float = 12.0
 DEFAULT_NEWS_SEVERITY_THRESHOLD: int = 3
 DEFAULT_NEWS_CRITICAL_THRESHOLD: int = 5
+DEFAULT_MACRO_NEWS_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "TLT")
 
 _YAHOO_RSS_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline"
 _RSS_HEADERS = {
@@ -102,8 +103,74 @@ _HIGH_KEYWORDS: tuple[tuple[str, int], ...] = (
     ("warns", 2),
     ("short seller", 3),
     ("recession", 2),
-    ("rate hike", 2),
+    ("rate hike", 3),
 )
+
+_MACRO_CRITICAL_KEYWORDS: tuple[tuple[str, int], ...] = (
+    ("interest rate hike", 4),
+    ("emergency rate", 4),
+    ("powell warns", 4),
+    ("stagflation", 4),
+    ("credit downgrade", 4),
+    ("sovereign downgrade", 4),
+    ("retaliatory tariffs", 4),
+    ("emergency tariffs", 4),
+    ("chip ban", 4),
+)
+
+_MACRO_HIGH_KEYWORDS: tuple[tuple[str, int], ...] = (
+    ("raise rates", 3),
+    ("raising rates", 3),
+    ("rate increase", 3),
+    ("higher for longer", 3),
+    ("hawkish", 3),
+    ("fed warns", 3),
+    ("hotter than expected", 3),
+    ("inflation surges", 3),
+    ("sticky inflation", 3),
+    ("treasury yields surge", 3),
+    ("bond selloff", 3),
+    ("government shutdown", 3),
+    ("debt ceiling", 3),
+    ("trade war", 3),
+    ("new tariffs", 3),
+    ("export controls", 3),
+)
+
+_RUMOR_CUES: tuple[str, ...] = (
+    "rumor",
+    "rumors",
+    "reportedly",
+    "sources say",
+    "weighs",
+    "mulls",
+    "considers",
+    "leaked",
+    "fears of",
+    "braces for",
+    "signals possible",
+    "could hike",
+    "may hike",
+)
+
+_MACRO_SUBJECT_CUES: tuple[str, ...] = (
+    "fed",
+    "fomc",
+    "powell",
+    "federal reserve",
+    "interest rate",
+    "rates",
+    "tariff",
+    "tariffs",
+    "white house",
+    "treasury",
+    "cpi",
+    "inflation",
+    "sanctions",
+    "export",
+)
+
+_MACRO_RUMOR_BONUS: int = 3
 
 # Positive/negating cues that reduce false positives when a headline resolves risk.
 _POSITIVE_NEGATORS: tuple[tuple[str, int], ...] = (
@@ -168,10 +235,23 @@ def score_headline(
     score = 0
     matched: list[str] = []
 
-    for phrase, weight in (*_CRITICAL_KEYWORDS, *_HIGH_KEYWORDS):
+    for phrase, weight in (
+        *_CRITICAL_KEYWORDS,
+        *_HIGH_KEYWORDS,
+        *_MACRO_CRITICAL_KEYWORDS,
+        *_MACRO_HIGH_KEYWORDS,
+    ):
         if _contains_phrase(combined, phrase):
             score += weight
             matched.append(phrase)
+
+    has_rumor_cue = any(_contains_phrase(combined, cue) for cue in _RUMOR_CUES)
+    has_macro_subject = any(
+        _contains_phrase(combined, subj) for subj in _MACRO_SUBJECT_CUES
+    )
+    if has_rumor_cue and has_macro_subject:
+        score += _MACRO_RUMOR_BONUS
+        matched.append("macro_rumor")
 
     if score > 0:
         for phrase, delta in _POSITIVE_NEGATORS:
@@ -179,6 +259,47 @@ def score_headline(
                 score += delta
 
     return max(0, score), tuple(dict.fromkeys(matched))
+
+
+def select_highest_risk_news(
+    *assessments: NewsRiskAssessment | None,
+) -> NewsRiskAssessment | None:
+    """Return the highest-risk non-None ``NewsRiskAssessment`` (preferring ``is_high_risk``)."""
+    best: NewsRiskAssessment | None = None
+    best_rank: tuple[int, int, int] = (-1, -1, -1)
+    for item in assessments:
+        if item is None:
+            continue
+        if not item.is_high_risk and item.score <= 0:
+            continue
+        rank = (1 if item.is_high_risk else 0, 1 if item.is_critical else 0, item.score)
+        if rank > best_rank:
+            best = item
+            best_rank = rank
+    return best
+
+
+def select_macro_news_for_symbol(
+    news_map: Mapping[str, NewsRiskAssessment | None],
+    *,
+    symbol: str,
+    regime_symbol: str,
+    default_regime_symbol: str,
+    macro_symbols: Sequence[str] = DEFAULT_MACRO_NEWS_SYMBOLS,
+) -> NewsRiskAssessment | None:
+    """Select the highest-risk macro/sector news assessment excluding ``symbol`` itself."""
+    clean_sym = symbol.strip().upper()
+    candidate_keys = dict.fromkeys(
+        key.strip().upper()
+        for key in (regime_symbol, default_regime_symbol, *macro_symbols)
+        if key and key.strip()
+    )
+    candidates = [
+        cand
+        for key in candidate_keys
+        if key != clean_sym and (cand := news_map.get(key)) is not None
+    ]
+    return select_highest_risk_news(*candidates)
 
 
 def _parse_iso_utc(raw: object) -> datetime | None:

@@ -25,6 +25,7 @@ from radar.data import (
     DEFAULT_DATA_DIR,
     DEFAULT_REGIME_MODE,
     DataPaths,
+    MarketStressConfig,
     SUPPORTED_FORMATS,
     SUPPORTED_REGIME_MODES,
     SUPPORTED_TIMEFRAMES,
@@ -178,6 +179,10 @@ class BotConfig:
     news_lookback_hours: float = 12.0
     news_severity_threshold: int = 3
     news_cache_path: Path | None = None
+    macro_shield_enabled: bool = True
+    macro_shield_path: Path | None = None
+    market_stress: MarketStressConfig = field(default_factory=MarketStressConfig)
+    market_stress_cache_path: Path | None = None
     language_mode: str = DEFAULT_LANGUAGE_MODE
     language_path: Path | None = None
     symbol_params_path: Path | None = None
@@ -538,6 +543,8 @@ def load_bot_config_from_env(
         use_symbol_params=True,
         autodelete_path=data_paths.autodelete,
         autotune_schedule_path=data_paths.autotune_schedules,
+        macro_shield_path=data_paths.macro_shield,
+        market_stress_cache_path=data_paths.market_stress_cache,
     )
     ResolvedQuantParams.from_config(config)
     return config

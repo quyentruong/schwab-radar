@@ -973,12 +973,13 @@ def test_scanner_hot_reloads_watchlist_overlay_between_cycles(tmp_path: Path) ->
             return {sym: {timeframes[0]: frames[sym]} for sym in symbols if sym in frames}
 
         def get_realtime_quotes(self, symbols: tuple[str, ...]) -> pd.DataFrame:
+            available = [s for s in symbols if s in frames]
             return pd.DataFrame(
                 {
-                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in symbols],
-                    "net_percent_change": [0.0 for _ in symbols],
+                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in available],
+                    "net_percent_change": [0.0 for _ in available],
                 },
-                index=pd.Index(symbols, name="symbol"),
+                index=pd.Index(available, name="symbol"),
             )
 
     cfg = ss.ScannerConfig(
@@ -1025,12 +1026,13 @@ def test_scanner_hot_reloads_language_state_between_cycles(tmp_path: Path) -> No
             return {sym: {timeframes[0]: frames[sym]} for sym in symbols if sym in frames}
 
         def get_realtime_quotes(self, symbols: tuple[str, ...]) -> pd.DataFrame:
+            available = [s for s in symbols if s in frames]
             return pd.DataFrame(
                 {
-                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in symbols],
-                    "net_percent_change": [0.0 for _ in symbols],
+                    "last_price": [float(frames[s]["close"].iloc[-1]) for s in available],
+                    "net_percent_change": [0.0 for _ in available],
                 },
-                index=pd.Index(symbols, name="symbol"),
+                index=pd.Index(available, name="symbol"),
             )
 
     cfg = ss.ScannerConfig(

@@ -19,6 +19,7 @@ from radar.data import (
     ConfigurationError,
     DataPaths,
     MarketDataStore,
+    MarketStressConfig,
     NetworkConnectionError,
     _parse_env_bool,
     create_data_loader,
@@ -213,6 +214,33 @@ def configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=float,
         default=12.0,
         help="Lookback hours for live bad-news scanning (default: 12.0)",
+    )
+    parser.add_argument(
+        "--no-macro-shield",
+        action="store_true",
+        help="Disable Layer 2c US Macro Event Calendar & Manual Rumor Shield",
+    )
+    parser.add_argument(
+        "--no-market-stress",
+        action="store_true",
+        help="Disable Layer 2d VIX & TLT/SPY hawkish Market Stress sensor",
+    )
+    parser.add_argument(
+        "--vix-threshold",
+        type=float,
+        default=25.0,
+        help="Absolute VIX level threshold triggering Market Stress (default: 25.0)",
+    )
+    parser.add_argument(
+        "--vix-jump-pct",
+        type=float,
+        default=12.0,
+        help="Daily VIX %% jump triggering Market Stress (default: 12.0)",
+    )
+    parser.add_argument(
+        "--macro-shield-path",
+        default=None,
+        help="Optional override path for macro_shield.json (default: data/state/macro_shield.json)",
     )
     parser.add_argument(
         "--no-bull-exit",
@@ -568,6 +596,18 @@ def run_from_args(args: argparse.Namespace) -> int:
     )
     earnings_enabled = not args.no_earnings_blackout
     news_enabled = not args.no_news_guard
+    macro_enabled = not bool(getattr(args, "no_macro_shield", False))
+    stress_enabled = not bool(getattr(args, "no_market_stress", False))
+    macro_shield_path = (
+        Path(args.macro_shield_path)
+        if getattr(args, "macro_shield_path", None)
+        else data_paths.macro_shield
+    )
+    market_stress_cfg = MarketStressConfig(
+        enabled=stress_enabled,
+        vix_high_threshold=float(getattr(args, "vix_threshold", 25.0)),
+        vix_daily_jump_pct=float(getattr(args, "vix_jump_pct", 12.0)),
+    )
 
     config = ScannerConfig(
         watchlist=initial_watchlist,
@@ -598,6 +638,12 @@ def run_from_args(args: argparse.Namespace) -> int:
         news_guard_enabled=news_enabled,
         news_lookback_hours=float(args.news_lookback_hours),
         news_cache_path=(data_paths.news_cache if news_enabled else None),
+        macro_shield_enabled=macro_enabled,
+        macro_shield_state_path=(macro_shield_path if macro_enabled else None),
+        market_stress=market_stress_cfg,
+        market_stress_cache_path=(
+            data_paths.market_stress_cache if stress_enabled else None
+        ),
         provider=provider,
         discord_webhook_url=webhook_url,
         cooldown_hours=args.cooldown_hours,

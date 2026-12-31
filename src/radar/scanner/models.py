@@ -17,6 +17,9 @@ from radar.data import (
     DEFAULT_REGIME_MODE,
     ConfigurationError,
     DataPaths,
+    MacroShieldStatus,
+    MarketStressConfig,
+    MarketStressSnapshot,
     load_default_watchlist,
     normalize_regime_mode,
 )
@@ -119,6 +122,10 @@ class ScannerConfig:
     news_severity_threshold: int = 3
     news_exit_price_drop_pct: float = 2.0
     news_cache_path: Path | None = None
+    macro_shield_enabled: bool = True
+    macro_shield_state_path: Path | None = None
+    market_stress: MarketStressConfig = field(default_factory=MarketStressConfig)
+    market_stress_cache_path: Path | None = None
 
     # Alerting, Anti-Spam & Schedule
     provider: str = "schwab"
@@ -211,6 +218,8 @@ class HeartbeatReport:
     token_expiring_soon: bool = False
     session_close_et: time | None = None
     paper_snapshot: PaperAccountSnapshot | None = None
+    macro_status: MacroShieldStatus | None = None
+    market_stress: MarketStressSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -252,3 +261,4 @@ class _SymbolEvalDetail:
     guard_reason: str | None = None
     bad_news_headline: str | None = None
     earnings_date: str | None = None
+    macro_event: str | None = None

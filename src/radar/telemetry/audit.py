@@ -86,6 +86,7 @@ class SymbolEvaluationRecord:
     guard_reason: str | None = None
     bad_news_headline: str | None = None
     earnings_date: str | None = None
+    macro_event: str | None = None
     base_exit_zscore: float | None = None
     bull_exit_active: bool = False
     is_owned_position: bool = False

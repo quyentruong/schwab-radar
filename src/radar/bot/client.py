@@ -6,7 +6,7 @@ import asyncio
 import io
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Sequence
 
 import discord
@@ -37,6 +37,9 @@ from radar.bot.embeds import (
     build_holdings_mutation_embed,
     build_holdings_status_embed,
     build_language_embed,
+    build_macro_event_embed,
+    build_macro_shield_embed,
+    build_macro_status_embed,
     build_multi_backtest_embed,
     build_params_reset_embed,
     build_params_set_embed,
@@ -1944,6 +1947,169 @@ class SchwabRadarBot(discord.Client):
             await interaction.followup.send(embed=embed, ephemeral=ephemeral)
 
         self.tree.add_command(autodelete_group)
+
+        macro_group = app_commands.Group(
+            name="macro",
+            description=_ls("bot.cmd.macro.desc"),
+        )
+
+        @macro_group.command(
+            name="status",
+            description=_ls("bot.cmd.macro.status.desc"),
+        )
+        @app_commands.describe(days=_ls("bot.cmd.macro.status.param.days"))
+        async def macro_status_cmd(
+            interaction: discord.Interaction,
+            days: app_commands.Range[int, 1, 90] = 14,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=False)
+            await interaction.response.defer(ephemeral=ephemeral, thinking=True)
+            try:
+                overview = await asyncio.to_thread(
+                    self.quant_service.get_macro_overview,
+                    days=int(days),
+                    allow_network=True,
+                )
+                embed = build_macro_status_embed(overview, lang=lang)
+                await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+            except Exception as exc:
+                safe_err = redact_secrets(str(exc), extra_secrets=(self.config.bot_token,))
+                logger.exception("Error handling /macro status: %s", safe_err)
+                await interaction.followup.send(
+                    f"❌ {safe_err[:1500]}",
+                    ephemeral=True,
+                )
+
+        @macro_group.command(
+            name="shield",
+            description=_ls("bot.cmd.macro.shield.desc"),
+        )
+        @app_commands.describe(
+            hours=_ls("bot.cmd.macro.shield.param.hours"),
+            reason=_ls("bot.cmd.macro.shield.param.reason"),
+        )
+        async def macro_shield_cmd(
+            interaction: discord.Interaction,
+            hours: app_commands.Range[float, 0.0, 720.0] = 24.0,
+            reason: str = "rumor / sensitive news",
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            eff_hours = float(hours) if float(hours) > 0.0 else None
+            state = await asyncio.to_thread(
+                self.quant_service.enable_manual_macro_shield,
+                hours=eff_hours,
+                reason=reason,
+            )
+            embed = build_macro_shield_embed(state, lang=lang)
+            await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+
+        @macro_group.command(
+            name="clear",
+            description=_ls("bot.cmd.macro.clear.desc"),
+        )
+        async def macro_clear_cmd(interaction: discord.Interaction) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            state = await asyncio.to_thread(
+                self.quant_service.clear_manual_macro_shield
+            )
+            embed = build_macro_shield_embed(state, lang=lang)
+            await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+
+        @macro_group.command(
+            name="add",
+            description=_ls("bot.cmd.macro.add.desc"),
+        )
+        @app_commands.describe(
+            event_date=_ls("bot.cmd.macro.add.param.date"),
+            name=_ls("bot.cmd.macro.add.param.name"),
+            impact=_ls("bot.cmd.macro.add.param.impact"),
+            time_et=_ls("bot.cmd.macro.add.param.time_et"),
+        )
+        @app_commands.choices(
+            impact=[
+                app_commands.Choice(name="HIGH", value="HIGH"),
+                app_commands.Choice(name="MEDIUM", value="MEDIUM"),
+            ]
+        )
+        async def macro_add_cmd(
+            interaction: discord.Interaction,
+            event_date: str,
+            name: str,
+            impact: app_commands.Choice[str] | None = None,
+            time_et: str | None = None,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            try:
+                parsed_date = date.fromisoformat(event_date.strip())
+            except ValueError:
+                await interaction.response.send_message(
+                    t("bot.err.macro_date_invalid", lang=lang, raw=event_date),
+                    ephemeral=True,
+                )
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            imp_val = impact.value if impact is not None else "HIGH"
+            try:
+                ev = await asyncio.to_thread(
+                    self.quant_service.add_custom_macro_event,
+                    parsed_date,
+                    name,
+                    impact=imp_val,
+                    time_et=time_et,
+                )
+            except ValueError as exc:
+                await interaction.response.send_message(
+                    f"⚠️ {exc}", ephemeral=True
+                )
+                return
+            embed = build_macro_event_embed("add", event=ev, lang=lang)
+            await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+
+        @macro_group.command(
+            name="remove",
+            description=_ls("bot.cmd.macro.remove.desc"),
+        )
+        @app_commands.describe(event_date=_ls("bot.cmd.macro.remove.param.date"))
+        async def macro_remove_cmd(
+            interaction: discord.Interaction,
+            event_date: str,
+        ) -> None:
+            if not await self._authorize(interaction):
+                return
+            lang = self._lang_for(interaction)
+            try:
+                parsed_date = date.fromisoformat(event_date.strip())
+            except ValueError:
+                await interaction.response.send_message(
+                    t("bot.err.macro_date_invalid", lang=lang, raw=event_date),
+                    ephemeral=True,
+                )
+                return
+            ephemeral = self.config.resolve_ephemeral(is_ops=True)
+            removed = await asyncio.to_thread(
+                self.quant_service.remove_custom_macro_event,
+                parsed_date,
+            )
+            embed = build_macro_event_embed(
+                "remove",
+                removed_count=removed,
+                date_str=parsed_date.isoformat(),
+                lang=lang,
+            )
+            await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+
+        self.tree.add_command(macro_group)
 
     async def _sync_commands(self) -> int:
         """Sync slash commands (and localized descriptions) to guild or globally."""

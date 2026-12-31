@@ -11,7 +11,12 @@ from typing import Any, Sequence
 import pandas as pd
 import requests
 
-from radar.data import TIMEZONE_ET, ConfigurationError, NewsRiskAssessment
+from radar.data import (
+    TIMEZONE_ET,
+    ConfigurationError,
+    MarketStressSnapshot,
+    NewsRiskAssessment,
+)
 from radar.execution import UNFILLED_TERMINAL_ORDER_STATUSES, TradeExecutionResult
 from radar.i18n import (
     DEFAULT_LANGUAGE,
@@ -474,7 +479,11 @@ def build_heartbeat_embed(
         )
         color = (
             DISCORD_COLOR_NOISY
-            if report.token_expiring_soon
+            if (
+                report.token_expiring_soon
+                or (report.macro_status is not None and report.macro_status.is_blocked)
+                or (report.market_stress is not None and report.market_stress.is_stressed)
+            )
             else DISCORD_COLOR_HEARTBEAT_OK
         )
         title = (
@@ -533,6 +542,62 @@ def build_heartbeat_embed(
                 "inline": False,
             }
         )
+        macro_lines: list[str] = []
+        ms = report.macro_status
+        if ms is not None:
+            if ms.manual_shield.active:
+                reason_txt = ms.manual_shield.reason or "manual"
+                macro_lines.append(
+                    t("scanner.hb.macro_manual_on", lang=clean_lang, reason=reason_txt)
+                )
+            if ms.active_events:
+                ev_txt = ", ".join(
+                    f"**{ev.name}**" + (f" ({ev.time_et} ET)" if ev.time_et else "")
+                    for ev in ms.active_events
+                )
+                macro_lines.append(
+                    t("scanner.hb.macro_today", lang=clean_lang, events=ev_txt)
+                )
+            if ms.upcoming_events:
+                up_txt = ", ".join(
+                    f"{ev.event_date.isoformat()} {ev.name}"
+                    + (f" ({ev.time_et} ET)" if ev.time_et else "")
+                    for ev in ms.upcoming_events[:3]
+                )
+                macro_lines.append(
+                    t("scanner.hb.macro_tomorrow", lang=clean_lang, events=up_txt)
+                )
+        st = report.market_stress
+        if st is not None and st.is_stressed:
+            macro_lines.append(
+                t(
+                    "scanner.hb.macro_stress",
+                    lang=clean_lang,
+                    reasons=", ".join(st.trigger_reasons),
+                )
+            )
+        elif st is not None and st.vix_level is not None:
+            chg_txt = (
+                f" ({st.vix_change_pct:+.1f}%)"
+                if st.vix_change_pct is not None
+                else ""
+            )
+            macro_lines.append(
+                t(
+                    "scanner.hb.macro_vix_ok",
+                    lang=clean_lang,
+                    vix=f"{st.vix_level:.1f}",
+                    chg=chg_txt,
+                )
+            )
+        if macro_lines:
+            fields.append(
+                {
+                    "name": t("scanner.hb.field_macro", lang=clean_lang),
+                    "value": "\n".join(macro_lines)[:1024],
+                    "inline": False,
+                }
+            )
         mode_footer = (
             t("scanner.signal.mode_paper", lang=clean_lang)
             if report.paper_snapshot is not None
@@ -646,6 +711,73 @@ def build_bad_news_embed(
             "text": t("scanner.news.footer", lang=clean_lang, source=assessment.source)
         },
         "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def build_market_stress_embed(
+    snapshot: MarketStressSnapshot,
+    *,
+    cooldown_hours: float = 4.0,
+    lang: str = DEFAULT_LANGUAGE,
+) -> dict[str, Any]:
+    """Build a Discord Embed alerting operators about VIX / Bond-Stock market stress."""
+    clean_lang = normalize_language(lang)
+    vix_str = (
+        f"`{snapshot.vix_level:.1f}`"
+        + (f" (`{snapshot.vix_change_pct:+.1f}%`)" if snapshot.vix_change_pct is not None else "")
+        if snapshot.vix_level is not None
+        else "N/A"
+    )
+    spy_str = (
+        f"`{snapshot.spy_change_pct:+.2f}%`"
+        if snapshot.spy_change_pct is not None
+        else "N/A"
+    )
+    tlt_str = (
+        f"`{snapshot.tlt_change_pct:+.2f}%`"
+        if snapshot.tlt_change_pct is not None
+        else "N/A"
+    )
+    reasons_str = "\n".join(f"• `{r}`" for r in snapshot.trigger_reasons) or "-"
+    return {
+        "title": t("scanner.stress.title", lang=clean_lang),
+        "description": t("scanner.stress.description", lang=clean_lang),
+        "color": DISCORD_COLOR_ALERT_RED,
+        "fields": [
+            {
+                "name": t("scanner.stress.field_triggers", lang=clean_lang),
+                "value": reasons_str[:1024],
+                "inline": False,
+            },
+            {
+                "name": "VIX",
+                "value": vix_str,
+                "inline": True,
+            },
+            {
+                "name": "SPY",
+                "value": spy_str,
+                "inline": True,
+            },
+            {
+                "name": "TLT",
+                "value": tlt_str,
+                "inline": True,
+            },
+            {
+                "name": t("scanner.stress.field_action", lang=clean_lang),
+                "value": t(
+                    "scanner.stress.action_value",
+                    lang=clean_lang,
+                    cooldown=f"{cooldown_hours:g}",
+                ),
+                "inline": False,
+            },
+        ],
+        "footer": {
+            "text": t("scanner.stress.footer", lang=clean_lang, source=snapshot.source)
+        },
+        "timestamp": snapshot.checked_at_utc.isoformat(),
     }
 
 
@@ -819,6 +951,22 @@ class DiscordNotifier:
             build_bad_news_embed(
                 assessment,
                 triggered_exit=triggered_exit,
+                cooldown_hours=cooldown_hours,
+                lang=lang if lang is not None else self._language,
+            )
+        )
+
+    def send_market_stress_alert(
+        self,
+        snapshot: MarketStressSnapshot,
+        *,
+        cooldown_hours: float = 4.0,
+        lang: str | None = None,
+    ) -> bool:
+        """Format and send a VIX / Bond-Stock Market Stress warning Embed."""
+        return self.send_embed(
+            build_market_stress_embed(
+                snapshot,
                 cooldown_hours=cooldown_hours,
                 lang=lang if lang is not None else self._language,
             )

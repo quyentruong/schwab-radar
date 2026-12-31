@@ -31,6 +31,7 @@ from radar.bot.services import (
     BacktestCommandResult,
     HoldingsMutationResult,
     HoldingsStatusSnapshot,
+    MacroOverviewSnapshot,
     MultiBacktestCommandResult,
     ParamsTuneCommandResult,
     RadarSnapshot,
@@ -40,7 +41,7 @@ from radar.bot.services import (
     WatchlistRegimeResult,
     WatchlistStatusSnapshot,
 )
-from radar.data import TIMEZONE_ET, SymbolParamProfile
+from radar.data import TIMEZONE_ET, MacroEvent, ManualShieldState, SymbolParamProfile
 from radar.execution import PaperAccountSnapshot
 from radar.i18n import (
     DEFAULT_LANGUAGE,
@@ -218,6 +219,10 @@ def _radar_row_note(
         return t("bot.embed.radar.note_blocked_earnings", lang=lang)
     if status == "BLOCKED_NEWS":
         return t("bot.embed.radar.note_blocked_news", lang=lang)
+    if status == "BLOCKED_MACRO":
+        return t("bot.embed.radar.note_blocked_macro", lang=lang)
+    if status == "BLOCKED_STRESS":
+        return t("bot.embed.radar.note_blocked_stress", lang=lang)
     if status == "COOLDOWN":
         return t("bot.embed.radar.note_cooldown", lang=lang)
 
@@ -336,6 +341,24 @@ def _format_radar_signal_reason(
             z=z_str,
             entry_z=entry_str,
             detail=headline or (row.gate_reason or "bad_news"),
+        )
+    if status == "BLOCKED_MACRO":
+        return t(
+            "bot.embed.radar.reason_macro",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            detail=row.gate_detail or (row.gate_reason or "macro_shield"),
+        )
+    if status == "BLOCKED_STRESS":
+        return t(
+            "bot.embed.radar.reason_stress",
+            lang=lang,
+            symbol=row.symbol,
+            z=z_str,
+            entry_z=entry_str,
+            detail=row.gate_detail or "market_stress",
         )
     if status == "COOLDOWN":
         rem_sec = 0
@@ -462,6 +485,30 @@ def build_radar_embed(
                 )[:1020],
                 inline=False,
             )
+
+    macro_banner_lines: list[str] = []
+    if snapshot.macro_status is not None and snapshot.macro_status.is_blocked:
+        macro_banner_lines.append(
+            t(
+                "bot.embed.radar.banner_macro",
+                lang=clean_lang,
+                reason=snapshot.macro_status.reason or "macro_shield",
+            )
+        )
+    if snapshot.market_stress is not None and snapshot.market_stress.is_stressed:
+        macro_banner_lines.append(
+            t(
+                "bot.embed.radar.banner_stress",
+                lang=clean_lang,
+                reasons=", ".join(snapshot.market_stress.trigger_reasons),
+            )
+        )
+    if macro_banner_lines:
+        embed.add_field(
+            name=t("bot.embed.radar.field_macro_shield", lang=clean_lang),
+            value="\n".join(macro_banner_lines)[:1024],
+            inline=False,
+        )
 
     if is_multi_regime:
         header = t("bot.embed.radar.table_header_etf", lang=clean_lang)
@@ -2381,4 +2428,206 @@ def build_holdings_mutation_embed(
             inline=False,
         )
     embed.set_footer(text=t("bot.embed.holdings.footer", lang=clean_lang))
+    return embed
+
+
+def build_macro_status_embed(
+    overview: MacroOverviewSnapshot,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build the Discord Embed for ``/macro status``."""
+    clean_lang = normalize_language(lang)
+    st = overview.status
+    stress = overview.stress
+    is_alert = bool(st.is_blocked or (stress is not None and stress.is_stressed))
+    color = DISCORD_COLOR_ALERT_RED if is_alert else DISCORD_COLOR_CALM
+    state_label = (
+        t("bot.embed.macro.state_blocked", lang=clean_lang)
+        if is_alert
+        else t("bot.embed.macro.state_clear", lang=clean_lang)
+    )
+    embed = discord.Embed(
+        title=t("bot.embed.macro.title_status", lang=clean_lang, state=state_label),
+        description=t(
+            "bot.embed.macro.desc_status",
+            lang=clean_lang,
+            days=overview.days,
+            reason=st.reason or (
+                ", ".join(stress.trigger_reasons)
+                if stress is not None and stress.is_stressed
+                else t("bot.embed.macro.none", lang=clean_lang)
+            ),
+        ),
+        color=color,
+        timestamp=overview.generated_at_utc,
+    )
+
+    if st.manual_shield.active:
+        exp_str = (
+            st.manual_shield.expires_at_utc.astimezone(TIMEZONE_ET).strftime(
+                "%Y-%m-%d %H:%M ET"
+            )
+            if st.manual_shield.expires_at_utc is not None
+            else t("bot.embed.macro.until_cleared", lang=clean_lang)
+        )
+        manual_val = t(
+            "bot.embed.macro.manual_active",
+            lang=clean_lang,
+            reason=st.manual_shield.reason or "manual",
+            expires=exp_str,
+        )
+    else:
+        manual_val = t("bot.embed.macro.manual_inactive", lang=clean_lang)
+    embed.add_field(
+        name=t("bot.embed.macro.field_manual", lang=clean_lang),
+        value=manual_val,
+        inline=False,
+    )
+
+    if stress is not None:
+        vix_str = (
+            f"`{stress.vix_level:.1f}`"
+            + (
+                f" (`{stress.vix_change_pct:+.1f}%`)"
+                if stress.vix_change_pct is not None
+                else ""
+            )
+            if stress.vix_level is not None
+            else "N/A"
+        )
+        spy_str = (
+            f"`{stress.spy_change_pct:+.2f}%`"
+            if stress.spy_change_pct is not None
+            else "N/A"
+        )
+        tlt_str = (
+            f"`{stress.tlt_change_pct:+.2f}%`"
+            if stress.tlt_change_pct is not None
+            else "N/A"
+        )
+        stress_state = (
+            "⚠️ " + ", ".join(stress.trigger_reasons)
+            if stress.is_stressed
+            else "✅ Normal"
+        )
+        embed.add_field(
+            name=t("bot.embed.macro.field_stress", lang=clean_lang),
+            value=f"VIX: {vix_str} | SPY: {spy_str} | TLT: {tlt_str}\n{stress_state}",
+            inline=False,
+        )
+
+    if overview.events:
+        ev_lines: list[str] = []
+        for ev in overview.events[:10]:
+            tag = f"[{ev.category}]"
+            t_part = f" {ev.time_et} ET" if ev.time_et else ""
+            src_mark = " ★" if ev.source == "custom" else ""
+            ev_lines.append(
+                f"• `{ev.event_date.isoformat()}{t_part}` {tag} **{ev.name}** ({ev.impact}){src_mark}"
+            )
+        embed.add_field(
+            name=t(
+                "bot.embed.macro.field_calendar",
+                lang=clean_lang,
+                count=len(overview.events),
+            ),
+            value="\n".join(ev_lines)[:1024],
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name=t("bot.embed.macro.field_calendar", lang=clean_lang, count=0),
+            value=t("bot.embed.macro.calendar_empty", lang=clean_lang),
+            inline=False,
+        )
+
+    if overview.macro_news:
+        news_lines: list[str] = []
+        for item in overview.macro_news[:4]:
+            icon = "🚨" if item.is_critical else ("⚠️" if item.is_high_risk else "ℹ️")
+            hl = (item.top_headline or "-")[:95]
+            news_lines.append(f"{icon} `{item.symbol}` (score={item.score}): {hl}")
+        embed.add_field(
+            name=t("bot.embed.macro.field_news", lang=clean_lang),
+            value="\n".join(news_lines)[:1024],
+            inline=False,
+        )
+
+    embed.set_footer(text=t("bot.embed.macro.footer", lang=clean_lang))
+    return embed
+
+
+def build_macro_shield_embed(
+    state: ManualShieldState,
+    *,
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build confirmation embed for ``/macro shield`` and ``/macro clear``."""
+    clean_lang = normalize_language(lang)
+    if state.active:
+        exp_str = (
+            state.expires_at_utc.astimezone(TIMEZONE_ET).strftime("%Y-%m-%d %H:%M ET")
+            if state.expires_at_utc is not None
+            else t("bot.embed.macro.until_cleared", lang=clean_lang)
+        )
+        embed = discord.Embed(
+            title=t("bot.embed.macro.title_shield_on", lang=clean_lang),
+            description=t(
+                "bot.embed.macro.desc_shield_on",
+                lang=clean_lang,
+                reason=state.reason or "manual",
+                expires=exp_str,
+            ),
+            color=DISCORD_COLOR_NOISY,
+            timestamp=datetime.now(timezone.utc),
+        )
+    else:
+        embed = discord.Embed(
+            title=t("bot.embed.macro.title_shield_off", lang=clean_lang),
+            description=t("bot.embed.macro.desc_shield_off", lang=clean_lang),
+            color=DISCORD_COLOR_CALM,
+            timestamp=datetime.now(timezone.utc),
+        )
+    embed.set_footer(text=t("bot.embed.macro.footer", lang=clean_lang))
+    return embed
+
+
+def build_macro_event_embed(
+    action: str,
+    *,
+    event: MacroEvent | None = None,
+    removed_count: int = 0,
+    date_str: str = "",
+    lang: str = DEFAULT_LANGUAGE,
+) -> discord.Embed:
+    """Build confirmation embed for ``/macro add`` and ``/macro remove``."""
+    clean_lang = normalize_language(lang)
+    if action == "add" and event is not None:
+        embed = discord.Embed(
+            title=t("bot.embed.macro.title_event_added", lang=clean_lang),
+            description=t(
+                "bot.embed.macro.desc_event_added",
+                lang=clean_lang,
+                date=event.event_date.isoformat(),
+                name=event.name,
+                impact=event.impact,
+                time_et=event.time_et or "-",
+            ),
+            color=DISCORD_COLOR_HEARTBEAT_OK,
+            timestamp=datetime.now(timezone.utc),
+        )
+    else:
+        embed = discord.Embed(
+            title=t("bot.embed.macro.title_event_removed", lang=clean_lang),
+            description=t(
+                "bot.embed.macro.desc_event_removed",
+                lang=clean_lang,
+                count=removed_count,
+                date=date_str,
+            ),
+            color=0x95A5A6,
+            timestamp=datetime.now(timezone.utc),
+        )
+    embed.set_footer(text=t("bot.embed.macro.footer", lang=clean_lang))
     return embed
